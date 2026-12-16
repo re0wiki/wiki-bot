@@ -1,9 +1,13 @@
 """FxTwitter v2 时间线采集（离线）。"""
 
+import json
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
+from requests.adapters import HTTPAdapter
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 from src.nekoquote import fxtwitter
@@ -47,6 +51,47 @@ def page(results, *, bottom=None, code=200):
     return FakeResponse(
         200, {"code": code, "results": results, "cursor": {"bottom": bottom}}
     )
+
+
+def test_session_retries_transient_http_errors():
+    statuses = [404, 500, 200]
+    user_agents = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            status_code = statuses[len(user_agents)]
+            user_agents.append(self.headers.get("User-Agent"))
+            body = json.dumps(
+                {"code": status_code, "results": [], "cursor": {"bottom": None}}
+            ).encode()
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    session = fxtwitter.make_session()
+    adapter = session.get_adapter(fxtwitter.TIMELINE_URL)
+    assert isinstance(adapter, HTTPAdapter)
+    adapter.max_retries.backoff_factor = 0
+    session.mount(origin, adapter)
+    try:
+        response = session.get(origin, timeout=5)
+        assert response.status_code == 200
+        assert response.json()["code"] == 200
+        assert user_agents == ["wiki-bot"] * 3
+    finally:
+        session.close()
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 def test_fetch_quotes_accepts_author_originals_and_long_text():

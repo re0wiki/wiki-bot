@@ -1,7 +1,27 @@
 """FxTwitter v2 时间线采集：长月原创（含 Note Tweet 长文）。"""
 
-TIMELINE_URL = "https://api.fxtwitter.com/2/profile/nezumiironyanko/statuses"
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+API_ORIGIN = "https://api.fxtwitter.com"
+TIMELINE_URL = f"{API_ORIGIN}/2/profile/nezumiironyanko/statuses"
 AUTHOR = "nezumiironyanko"
+
+
+def make_session() -> requests.Session:
+    """公共实例的临时错误有界重试；耗尽后仍返回错误响应并响亮失败。"""
+    session = requests.Session()
+    session.headers.update({"User-Agent": "wiki-bot"})
+    retries = Retry(
+        total=5,
+        backoff_factor=10,
+        status_forcelist=(404, 429, 500, 502, 503, 504),
+        allowed_methods=frozenset({"GET"}),
+        raise_on_status=False,
+    )
+    session.mount(f"{API_ORIGIN}/", HTTPAdapter(max_retries=retries))
+    return session
 
 
 def _is_original(item: dict) -> bool:
