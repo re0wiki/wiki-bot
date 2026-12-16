@@ -173,12 +173,20 @@ r = http.request(site, uri, method="POST",  # 复用 pywikibot 已登录会话
   则先经 userinfo 比对触发自愈重登、返回新会话 token（re0_image 的
   `fresh_csrf()`）。token 类失败重取后重试一次即可恢复。
 
-## 图片原图下载（static CDN）
+## 图片下载与上传（static CDN）
 
 - `static.wikia.nocookie.net` 会对脚本客户端间歇返回 Cloudflare 403 challenge。原图下载把
-  URL 主机改为 **`images.wikia.com`**，路径与 `format=original` 不变，直接复用
-  pywikibot 并保留 SHA-1 校验；实现见 `re0_image.download_original()`。URL 服务端上传
-  仍返回 `copyuploaddisabled`，不可用。稳定性对照与异常样本见
+  URL 主机改为 **`images.wikia.com`**，路径不变，并同时携带 `format=original` 与
+  `cb=<文件修订时间戳>`；pywikibot `FileInfo` 会剥掉原 URL 的全部查询串，缺 `cb`
+  时 images 可能返回旧版。实现见 `re0_image.download_original()`。
+- 保留 SHA-1 校验。CDN 可能剥掉 JPG 的 18 字节 JFIF APP0；按合法 JFIF 候选
+  恢复后必须仍与 API 原始 SHA-1 完全一致才接受，未知候选继续失败，不放宽校验。
+- PNG 原图上传失败时，经 Pillow 无损重编码后重试（Cloudflare 可能对压缩字节
+  误报）。只处理 IHDR 位深为 8 的静态 PNG，重新解码核对 RGBA 像素及
+  sRGB/gAMA/DPI；其他位深与 APNG 响亮失败。输出使用同目录独占临时文件，
+  原文件及同名候选均不被覆盖，但 zh 重编码文件的压缩字节与 SHA-1 可与 en
+  不同。见 `re0_image.upload_one()`。
+- URL 服务端上传仍返回 `copyuploaddisabled`，不可用。稳定性对照与异常样本见
   [references/image-download.md](references/image-download.md)。
 
 ## 实测结论与坑
