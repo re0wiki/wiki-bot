@@ -15,8 +15,6 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-import requests
-
 import pywikibot as pwb
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,7 +22,7 @@ sys.path.insert(0, str(ROOT))
 
 from src.nekoquote import DATA, bootstrap
 from src.nekoquote.chain import run_chain
-from src.nekoquote.fxtwitter import fetch_quotes, latest_original_id
+from src.nekoquote.fxtwitter import fetch_quotes, latest_original_id, make_session
 from src.nekoquote.state import (
     PENDING,
     clear_pending,
@@ -75,8 +73,7 @@ def _next_state(state: dict, newest: str | None) -> dict:
 
 def _main() -> None:
     pwb.handle_args()  # 吞掉 pwb 全局参数（-always 等）
-    session = requests.Session()
-    session.headers.update({"User-Agent": "wiki-bot"})
+    session = make_session()
 
     _ensure_baseline(session)
     state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}

@@ -17,13 +17,15 @@ api.php 上传）。创建的文件页标题与正文自动取自 YouTube 当前
 空间无有效扩展名的标题有硬性跳过。
 """
 
+import hashlib
 import time
 from http import HTTPStatus
 from os import path
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import urlencode
 
+from PIL import Image, PngImagePlugin
 from tqdm import tqdm
 
 import pywikibot as pwb
@@ -156,17 +158,51 @@ def import_videos(site, videos: dict[str, str]) -> None:
     pwb.logging.info("Imported %d/%d videos.", ok, len(videos))
 
 
+def _restore_jfif_app0(
+    data: bytes, expected_size: int, expected_sha1: str
+) -> bytes | None:
+    """还原 CDN 剥掉的 JFIF APP0；仅接受与 API 原始 SHA-1 一致的结果。"""
+    if (
+        not data.startswith(b"\xff\xd8")
+        or data.startswith(b"\xff\xd8\xff\xe0")
+        or len(data) + 18 != expected_size
+    ):
+        return None
+    for minor in (0, 1, 2):
+        for units in (0, 1, 2):
+            for x_density in (1, 72, 96, 150, 300, 600):
+                for y_density in (1, 72, 96, 150, 300, 600):
+                    app0 = (
+                        b"\xff\xe0\x00\x10JFIF\x00"
+                        + bytes((1, minor, units))
+                        + x_density.to_bytes(2, "big")
+                        + y_density.to_bytes(2, "big")
+                        + b"\x00\x00"
+                    )
+                    restored = data[:2] + app0 + data[2:]
+                    if (
+                        hashlib.sha1(restored, usedforsecurity=False).hexdigest()
+                        == expected_sha1
+                    ):
+                        return restored
+    return None
+
+
 def download_original(image: pwb.FilePage, filename: str) -> bool:
     """经 images.wikia.com 下载原图并校验 SHA-1。
 
     static.wikia.nocookie.net 会对脚本客户端间歇返回 Cloudflare 403 challenge；
     images.wikia.com 提供相同内容，且接受 pywikibot 的默认 HTTP 客户端。
+    pywikibot 会剥掉 URL 的 cb；必须按修订时间补回，否则 images 可能返回旧版。
+    CDN 剥掉 JPG 的 JFIF APP0 时，只允许恢复后与 API SHA-1 完全一致的候选。
     """
     revision = image.latest_file_info
     url = revision.url.replace(
         "https://static.wikia.nocookie.net", "https://images.wikia.com", 1
     )
-    url += ("&" if "?" in url else "?") + "format=original"
+    url += (
+        "&" if "?" in url else "?"
+    ) + f"cb={revision.timestamp.totimestampformat()}&format=original"
     throttle = image.site.throttle
     throttle.set_delays(delay=25 * throttle.delay)
     throttle()
@@ -182,7 +218,15 @@ def download_original(image: pwb.FilePage, filename: str) -> bool:
             return False
         with Path(filename).open("wb") as f:
             f.writelines(response.iter_content(chunk_size=100 * 1024))
-    return compute_file_hash(filename) == revision.sha1
+    if compute_file_hash(filename) == revision.sha1:
+        return True
+    restored = _restore_jfif_app0(
+        Path(filename).read_bytes(), revision.size, revision.sha1
+    )
+    if restored is None:
+        return False
+    Path(filename).write_bytes(restored)
+    return True
 
 
 def download_one(image: pwb.FilePage, tmp_dir: str) -> bool:
@@ -198,20 +242,94 @@ def download_one(image: pwb.FilePage, tmp_dir: str) -> bool:
     return False
 
 
-def upload_one(image: pwb.FilePage, tmp_dir: str) -> bool:
-    """从临时目录上传一张图片文件到 zh。"""
-    filename = path.join(tmp_dir, image.title(with_ns=False, as_filename=True))
+def _recompress_png(filename: str) -> str | None:
+    """无损重编码 8 位静态 PNG；像素或关键元数据不一致时拒绝返回。"""
+    source_path = Path(filename)
+    with Image.open(source_path) as source:
+        if source.format != "PNG" or getattr(source, "is_animated", False):
+            return None
+        # IHDR 的位深在第 24 字节；Pillow 会把 16 位真彩静默降为 8 位。
+        with source_path.open("rb") as png_file:
+            png_file.seek(24)
+            if png_file.read(1) != b"\x08":
+                return None
+        source.load()
+        info = dict(source.info)
+        source_size = source.size
+        source_rgba = source.convert("RGBA").tobytes()
+        pnginfo = PngImagePlugin.PngInfo()
+        if "gamma" in info:
+            pnginfo.add(b"gAMA", round(info["gamma"] * 100000).to_bytes(4, "big"))
+        if "srgb" in info:
+            pnginfo.add(b"sRGB", bytes([info["srgb"]]))
+        with NamedTemporaryFile(
+            dir=source_path.parent,
+            prefix=f"{source_path.stem}.",
+            suffix=".recompressed.png",
+            delete=False,
+        ) as target_file:
+            target_path = Path(target_file.name)
+        keep_output = False
+        try:
+            source.save(
+                target_path,
+                format="PNG",
+                pnginfo=pnginfo,
+                compress_level=6,
+                dpi=info.get("dpi"),
+                icc_profile=info.get("icc_profile"),
+                exif=info.get("exif"),
+            )
+            with Image.open(target_path) as target:
+                target.load()
+                valid = (
+                    target.size == source_size
+                    and target.convert("RGBA").tobytes() == source_rgba
+                )
+                for key in ("gamma", "srgb", "dpi"):
+                    valid = valid and target.info.get(key) == info.get(key)
+            if not valid:
+                return None
+            keep_output = True
+            return str(target_path)
+        finally:
+            if not keep_output:
+                target_path.unlink(missing_ok=True)
+
+
+def _upload_file(image: pwb.FilePage, filename: str) -> bool:
     title = image.title()
     text = f"[[en:{title}]]"
+    return pwb.FilePage(pwb.Site("zh", "re0"), title).upload(
+        filename,
+        comment=text,
+        text=text,
+        report_success=False,
+        ignore_warnings=True,
+    )
 
+
+def upload_one(image: pwb.FilePage, tmp_dir: str) -> bool:
+    """上传一张图片；原图失败时以逐像素一致的 8 位静态 PNG 重编码文件重试。
+
+    兜底保留像素与 sRGB/gAMA/DPI，但 zh 文件压缩字节和 SHA-1 可与 en 不同。
+    """
+    filename = path.join(tmp_dir, image.title(with_ns=False, as_filename=True))
     try:
-        return pwb.FilePage(pwb.Site("zh", "re0"), title).upload(
-            filename,
-            comment=text,
-            text=text,
-            report_success=False,
-            ignore_warnings=True,
-        )
+        if _upload_file(image, filename):
+            return True
+    except Exception as e:  # noqa: BLE001 - 继续尝试下述无损重编码兜底
+        pwb.logging.error(e)
+    try:
+        recompressed = _recompress_png(filename)
+    except Exception as e:  # noqa: BLE001 - 整批完成后统一非零报告
+        pwb.logging.error(e)
+        return False
+    if recompressed is None:
+        return False
+    pwb.logging.info("Retrying upload of %s with recompressed PNG", image.title())
+    try:
+        return _upload_file(image, recompressed)
     except Exception as e:  # noqa: BLE001 - 整批完成后统一非零报告
         pwb.logging.error(e)
         return False
