@@ -261,4 +261,8 @@ def test_agent_rules_discover_candidates_before_name_counting():
     counting = section.index("scripts/count_names.py")
     assert discovery < counting
     assert "--direction en:zh-CN" in section
+    assert "--direction en:zh-TW" in section
+    for authority in ("official", "official-derived", "fan-translation"):
+        assert f"--target-authority {authority}" in section
+    assert "官方简体（天闻角川） > 官方繁体（青文） > 民间译名" in section
     assert "不替代计数与裁决" in section
