@@ -31,6 +31,8 @@ refresh（重建选页队列）→ prepare（取队首、机械转换备料）�
 
 译名归一不在转换层——LLM 按译名表翻译，残留别名由主循环的 fix:translation 对成稿机械兜底。已裁决专名（译名表 en 字段=英文写法）由 prepare 词边界匹配 en 正文（专名大小写敏感；`{{Seirei}}`/`{{Elf}}` 等模板条目的 en 是普通名词，大小写不敏感，复数等变形不展开——漏网形态由 fix:translation 的占位模板兜底），命中且该 en 面未作为骨架内链显示文字出现（内链已覆盖的不重复注入）的写入 `{slug}.nouns.txt` 并在 stdout 列出（stdout 注入 agent prompt），译文须使用——这是 agent 新登记专名回灌后续 tick 的通道。未登记专名候选（en 正文的大写词序列减去译名表 en——整串命中或组成词全部已登记——与句首虚词/标题词）同样注入 stdout，每条附 wiki 线索（候选命中骨架内链/en 链目标的给 zh 目标页及其信息框 name_ja，否则给 zh 站搜索 top1 标题与摘要）——agent 裁决登记（agent 规则 7）所需的 ja 与 wiki 既有写法证据随备料给出。
 
+表外专名的跨语料发现不在 prepare 自动执行：agent 按规则 7 对当前页候选按需调用 re0-corpus 的 `scripts/find_translation.py`，复用其固定模型运行时与持久缓存，再把发现候选交回既有精确计数和裁决登记流程。该工具只补充证据，不改写 `translations.py`，其运行产物也不是本管线的同步状态。
+
 ## 选页：编辑者冷度
 
 冷度键为以下时间中**最近**者：
@@ -86,8 +88,9 @@ prepare 的 wip 自动收尾：`work/` 里有上轮残留项时先按 wiki 最�
 6. 仅当 en 无增量（对照 en 全文判定，含发售日期/封面/出处等字段——zh 已是中文不代表无增量）且 zh 无英文残留时才不编辑：`skip <slug> "en 无增量"`，然后直接进报告步。
 7. **未登记专名当场自行裁决并登记进 `translations.py`**（一次登记全管线复利，下轮 prepare 自动注入）。prepare 注入的「未登记专名候选」节已附 wiki 线索（zh 目标页 name_ja / zh 搜索命中摘要），ja 与 wiki 既有写法直接从线索取；候选节未覆盖到的专名按同一流程自行取证：
    - 先 grep `translations.py`（std/en/aliases）确认查无；
+   - 跨语料发现：对本页待登记源名一次调用 `cd ../re0-corpus && python scripts/find_translation.py 候选1 候选2 ... --direction en:zh-CN`。工具默认执行 prompt v2、必要的源名恢复、本地/Qwen 双路场景检索及 10/20 窗口候选并集；hosted embedding 配置缺失时失败，不退回基础路线。stdout 每行给出源名、状态、候选、官方精确计数与分资源明细，审查产物路径在 stderr；五列单元格的 `\\`、`\t`、`\r`、`\n` 反斜杠转义须先逐字解码，再交给 `count_names.py` 计数或登记，不得把转义文本当作名称本身；`no-source-hit`、歧义或空候选只表示本次未发现，不证明译名不存在，继续原有 wiki/计数流程。工具自身报错时记录错误并回退原有流程，不伪称已完成发现。发现候选只提供对齐证据，**不替代计数与裁决**，不得直接把最高计数候选登记入库；
    - 姓与名分开登记（如 蕾拉妮、阿尔奈尔 各一条），全名不另登记条目——组成词全部已登记的候选 prepare 已查重滤除，若仍遇漏网（如异序全名）同此处理；
-   - 语料核验：全部候选写法一次出齐精确计数——re0-corpus 仓库根 `python scripts/count_names.py 候选1 候选2 ...`（单趟扫 corpus/merged+ex，输出总数与分卷明细）；官方简中内部不一致按出现次数最多裁决。全部候选零命中 → 自拟（参考表内同音节既有用字）。判「wiki 写法 ≠ 官方写法」前先确认两者是否同词——衍生简称/别名不构成冲突（如 普勒阿得斯监视塔 vs 贤者塔），同词异写才是冲突；确为冲突时 std 取官方（译名规则官方简中优先），wiki 写法记进 note 并在报告说明；
+   - 语料核验：把发现候选、wiki 写法与其他异写全部一次出齐精确计数——re0-corpus 仓库根 `python scripts/count_names.py 候选1 候选2 ...`（单趟扫 corpus/merged+ex，输出总数与分卷明细）；官方简中内部不一致按出现次数最多裁决。全部候选零命中 → 自拟（参考表内同音节既有用字）。判「wiki 写法 ≠ 官方写法」前先确认两者是否同词——衍生简称/别名不构成冲突（如 普勒阿得斯监视塔 vs 贤者塔），同词异写才是冲突；确为冲突时 std 取官方（译名规则官方简中优先），wiki 写法记进 note 并在报告说明；
    - 登记：按 en 忽略大小写的字典序插入 `Entry(std=..., en=..., ja=..., note=...)`（空 en 置尾按 std 排序）；ja 用注入线索的 name_ja，线索没有的省略；note 写裁决依据（「官方：N 处」或「LLM 自拟，语料无据（候选 X/Y/Z 均 0）」）；
    - 别名一并自动登记：裁决中遇到的异写（wiki 旧写法、语料异写候选等）直接写进 `aliases`（只写简体，p2st 自动补繁；guard/字符类直接作为写法文本，如 `"(?<!梅)裘斯"`）；
    - 验收：`uv run pytest tests/test_translation.py -q` 全绿；每 tick 一个 commit `feat(translation): add X, Y（<页面>）`——commit 消息用 write_file 写 `scratch/_msg_<slug>.txt` 再 `git commit -F`（文件名带 slug，防止沿用旧消息文件）。官方出版覆盖滞后的条目由 re0-corpus names 管线新卷重跑兜底复审。
