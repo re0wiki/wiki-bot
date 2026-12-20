@@ -252,3 +252,17 @@ def test_agent_rules_injectable():
     """agent 规则小节必须能从 docs/llm-translation.md 抽出（prepare 注入依赖它）。"""
     section = lt.agent_rules()
     assert "publish" in section and "translations.py" in section
+
+
+def test_agent_rules_discover_candidates_before_name_counting():
+    """表外专名先走跨语料发现，再沿用精确计数与人工裁决登记。"""
+    section = lt.agent_rules()
+    discovery = section.index("scripts/find_translation.py")
+    counting = section.index("scripts/count_names.py")
+    assert discovery < counting
+    assert "--direction en:zh-CN" in section
+    assert "--direction en:zh-TW" in section
+    for authority in ("official", "official-derived", "fan-translation"):
+        assert f"--target-authority {authority}" in section
+    assert "官方简体（天闻角川） > 官方繁体（青文） > 民间译名" in section
+    assert "不替代计数与裁决" in section

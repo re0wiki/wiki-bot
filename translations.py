@@ -1264,10 +1264,11 @@ ENTRIES: list[Entry] = [
         note="术语；十四年前讨伐白鲸失败之役。官方：20 处",
     ),
     Entry(
-        std="大灾",
+        std="大灾难",
         ja="大災",
         en="Great Disaster",
-        note="术语；第九章事件。语料无据（「大灾」语料命中均为泛指或四百年前大灾难，非该事件），wiki 既有写法",
+        aliases=("大灾(?!难|厄|害|祸)",),
+        note="术语；第九章事件。大灾 为 wiki 旧写法",
     ),
     Entry(
         std="大兔",
@@ -1970,7 +1971,13 @@ ENTRIES: list[Entry] = [
         aliases=("马科斯",),
         note="全名 马可仕·吉尔达克",
     ),
-    Entry(std="边境伯", ja="辺境伯", en="Margrave", note="术语。官方：98 处"),
+    Entry(
+        std="边境伯爵",
+        ja="辺境伯",
+        en="Margrave",
+        aliases=("边境伯(?!爵)",),
+        note="术语。边境伯 为 wiki 旧写法",
+    ),
     Entry(
         std="玛里乌里",
         ja="マリウリ",
@@ -4014,9 +4021,9 @@ ENTRIES: list[Entry] = [
         note="角色；姓：古恩·美列登",
     ),
     Entry(
-        std="艾黑亚湿地",
+        std="艾黑亚湿地带",
         ja="アイヒア湿地帯",
-        aliases=("艾西亚湿地",),
+        aliases=("艾黑亚湿地(?!带)", "艾西亚湿地"),
     ),
     Entry(
         std="芙拉",
