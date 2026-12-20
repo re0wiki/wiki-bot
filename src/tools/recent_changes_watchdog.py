@@ -1,46 +1,21 @@
 #!/usr/bin/env python3
-"""最近改动巡查 watchdog：为 Hermes cron job 提供「上次审查以来的新改动」清单 + 已解析 diff。
+"""最近改动巡查：只读 wiki，本地分别登记取数、逐组审查、报告投递。
 
-设计要点：
-- 用 rcid 水位线去重：状态存于 .cache/rc_watchdog.json（已 gitignore），
-  每次运行只输出 rcid 大于上次水位线的改动，随后推进水位线。
-  水位线按「拉取到的全部改动（含被过滤的 bot 编辑）」的最大 rcid 推进，
-  否则 bot 自己的编辑会永远卡住水位线。
-- 审查区间与触发时间解耦：拉取不设时间窗口，从最新向水位线翻页、碰到
-  rcid <= 水位线即停；只有实际抵达旧水位线才允许推进，数据耗尽仍未抵达
-  则保持状态并非零退出。因此漏触发（停机任意时长）、手动触发、改触发间隔
-  都不影响正确性；翻页也保证两次运行之间改动超过单页 500 条（如 bot 全站
-  任务）时不漏掉中间的人类编辑。
-- 排除 bot：EXCLUDE_USERS 里的账号（IchiSanNi）**全部**编辑都排除——无论是否带
-  bot 标记，因为该账号的编辑（含手动）在修改时已自查；其他账号带 bot 标记的编辑也排除。
-- 排除 User 空间（ns=2）：用户页/沙盒属个人试验场，不巡查。
-- 首次运行只播种水位线，不输出（避免把历史改动全部报一遍）。
-- diff 拉取/解析由本脚本固定完成（曾由 LLM 每次现写代码，踩过三个坑：
-  手工分组漏项、diff HTML 的 td class 是多值导致精确匹配抓空、
-  stdout 截断）。水位线在全部 diff 拉取成功后才推进——任何一步失败都
-  非零退出且不推进，下次运行重试，不静默漏审。
-
-输出（stdout，注入 cron job 的 prompt 作为上下文）：
-- 无新改动：NO_NEW_CHANGES，且末行输出 {"wakeAgent": false}——Hermes cron 的
-  唤醒门（scheduler_prompt._parse_wake_gate）：脚本 stdout 最后一个非空行是该 JSON 时
-  整个 agent 运行被抑制（无 LLM 调用、无投递）。只在无审查需求时输出此行。
-- 有新改动：两段
-  1. NEW_CHANGES：每行一条，含 rcid/revid/old_revid/标题/用户/时间/字节变化/摘要
-  2. MERGED_DIFFS：同用户同页的**相邻**连续编辑已合并（最早 old_revid→最晚 revid），
-     每节是提取出的增删行：行首 +/- 为整行增删，⟦…⟧ 为行内新增片段，〔…〕为行内删除片段。
-     单节超 MAX_GROUP_LINES 截断为头+尾并标注 [TRUNCATED]；type=new 给全文并标注。
-  （曾有第三段 RED_LINKS 红链实测，2026-08-06 移除：中文站有繁简自动转换，
-  繁体写法链接会被 MediaWiki 自动解析到简体页面，检测几乎只产误报。）
-
-只读脚本；API 拉取失败时非零退出（cron 会因此报错，不会静默漏审）。
+无参数供 cron 取增量并重放未完成组。组号为组内首条 rcid，不跨批合并。
+命令与恢复见 docs/recent-changes.md。脚本只生成报告，不发送消息。
 """
 
+import argparse
 import html
 import json
 import os
 import re
 import sys
 import time
+from contextlib import contextmanager
+from datetime import date
+from pathlib import Path
+from uuid import uuid4
 
 import requests
 
@@ -48,7 +23,13 @@ API = "https://rezero.fandom.com/zh/api.php"
 REPO_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 )  # src/tools/ 上三级才是仓库根
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from src.atomic_json import write_json
+
 STATE_FILE = os.path.join(REPO_ROOT, ".cache", "rc_watchdog.json")
+RULES = Path(REPO_ROOT) / "docs" / "recent-changes.md"
 
 EXCLUDE_USERS = {"IchiSanNi"}  # bot 账号
 UA = "re0wiki-rc-watchdog/1.0 (https://github.com/re0wiki/wiki-bot)"
@@ -217,7 +198,10 @@ def fetch_group_lines(g: dict) -> list[str]:
             "formatversion": "2",
         }
     )
-    pairs = parse_diff(data.get("compare", {}).get("body", ""))
+    body = data["compare"]["body"]
+    if body and not _DIFF_CELL_RE.search(body):
+        raise RuntimeError("compare 非空但未识别出增删单元，拒绝当作无差异")
+    pairs = parse_diff(body)
     return [f"{k} {v}" for k, v in pairs]
 
 
@@ -225,16 +209,31 @@ def _load_state() -> dict:
     if not os.path.exists(STATE_FILE):
         return {}
     with open(STATE_FILE, encoding="utf-8") as f:
-        return json.load(f)
+        state = json.load(f)
+    if type(state.get("last_rcid")) is not int:
+        raise TypeError("巡查水位缺失或损坏，拒绝重新播种")
+    return state
 
 
-def _save_state(last_rcid: int, now: float) -> None:
-    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump({"last_rcid": last_rcid, "last_run": now}, f)
+@contextmanager
+def _state_lock():
+    """runpy 环境没有项目的 filelock；用随进程退出释放的系统锁，重叠时拒绝操作。"""
+    path = Path(STATE_FILE).with_suffix(".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as lock:
+        if sys.platform == "win32":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
 
 
-def _seed_waterline(now: float) -> None:
+def _seed_waterline() -> int:
     """首次运行只取当前最大 rcid 播种水位线，不输出历史改动。"""
     latest = _get(
         {
@@ -247,7 +246,7 @@ def _seed_waterline(now: float) -> None:
             "formatversion": "2",
         }
     )["query"]["recentchanges"]
-    _save_state(max((c["rcid"] for c in latest), default=0), now)
+    return max(c["rcid"] for c in latest)
 
 
 def _pending_changes(changes: list[dict], last_rcid: int) -> list[dict]:
@@ -278,15 +277,15 @@ def _format_change(c: dict) -> str:
     )
 
 
-def _new_changes_output(pending: list[dict], last_rcid: int) -> list[str]:
-    out = [f"NEW_CHANGES count={len(pending)} (since rcid>{last_rcid}, UTC 时间)"]
+def _new_changes_output(pending: list[dict]) -> list[str]:
+    out = [f"NEW_CHANGES count={len(pending)} (含上轮未审，UTC 时间)"]
     out.extend(_format_change(c) for c in sorted(pending, key=lambda c: c["rcid"]))
     return out
 
 
-def _group_header(idx: int, g: dict) -> str:
+def _group_header(g: dict) -> str:
     header = (
-        f"### [{idx}] {g['title']} | {g['user']} | "
+        f"### [{g['rcids'][0]}] {g['title']} | {g['user']} | "
         f"rev {g['from_rev']}→{g['to_rev']} (rcid {','.join(map(str, g['rcids']))})"
     )
     if g["is_new"]:
@@ -300,61 +299,186 @@ def _truncate_group_lines(lines: list[str]) -> list[str]:
     omitted = len(lines) - GROUP_HEAD - GROUP_TAIL
     return (
         lines[:GROUP_HEAD]
-        + [f"… [TRUNCATED 省略 {omitted} 行；如需审查请用 compare API 拉全量] …"]
+        + [f"… [TRUNCATED 省略 {omitted} 行；须用 show 补拉] …"]
         + lines[-GROUP_TAIL:]
     )
 
 
-def _merged_diffs_output(pending: list[dict]) -> list[str]:
-    """合并 diff 段；任何拉取失败都抛出，阻止调用方推进水位线。"""
-    groups = group_consecutive(pending)
+def _merged_diffs_output(groups: list[dict]) -> list[str]:
+    """更新本轮提供的完整性；取数失败时不提交任何变动。"""
     sections = [f"\nMERGED_DIFFS count={len(groups)} (同用户同页相邻连续编辑已合并)"]
     total = 0
-    budget_exceeded = False
-    for idx, g in enumerate(groups, 1):
-        header = _group_header(idx, g)
-        if budget_exceeded:
-            sections.append(header)
-            sections.append("[超出输出预算，未拉取；请用 compare API 自行补拉本组]")
+    for g in groups:
+        sections.append(_group_header(g))
+        g["full"] = False
+        if total >= MAX_TOTAL_LINES:
+            sections.append("[超出输出预算，未拉取；须用 show 补拉]")
             continue
-        lines = _truncate_group_lines(fetch_group_lines(g))
-        total += len(lines)
-        if total > MAX_TOTAL_LINES:
-            budget_exceeded = True
-        sections.append(header)
-        sections.extend(lines if lines else ["(无文本差异)"])
+        lines = fetch_group_lines(g)
+        g["full"] = len(lines) <= MAX_GROUP_LINES
+        shown = _truncate_group_lines(lines) or ["(无文本差异)"]
+        total += len(shown)
+        sections.extend(shown)
     return sections
 
 
-def main() -> int:
-    state = _load_state()
-    now = time.time()
-    last_rcid = int(state.get("last_rcid", 0))
-    if last_rcid == 0:
-        _seed_waterline(now)
-        return 0
+def _poll(state: dict) -> str:
+    last = state.get("last_rcid")
+    groups = state.setdefault("groups", {})
+    if last is None:
+        state["last_rcid"] = _seed_waterline()
+    else:
+        changes = fetch_new_changes(last)
+        # 陈旧副本不能令水位倒退，否则会重开已审、甚至已投递的组。
+        state["last_rcid"] = max(last, max(c["rcid"] for c in changes))
+        fresh = {c["rcid"]: c for c in _pending_changes(changes, last)}
+        for g in group_consecutive(list(fresh.values())):
+            g["changes"] = [fresh[i] for i in g["rcids"]]
+            g["review"] = "pending"
+            groups[str(g["rcids"][0])] = g
+    state["last_run"] = time.time()
+    pending = [g for g in groups.values() if g["review"] == "pending"]
+    reports = [g for g in groups.values() if _open_delivery(g)]
+    if not pending and not reports:
+        return 'NO_NEW_CHANGES\n{"wakeAgent": false}'
+    out = _new_changes_output([c for g in pending for c in g["changes"]])
+    out.extend(_merged_diffs_output(pending))
+    if reports:
+        out.append("PENDING_REPORTS (已审，不要重审)")
+        out.extend(_status(g) for g in reports)
+    rules = RULES.read_text(encoding="utf-8").strip()
+    if not rules:
+        raise RuntimeError("缺少巡查规则")
+    return "\n".join([*out, rules])
 
-    changes = fetch_new_changes(last_rcid)
-    max_rcid = max((c["rcid"] for c in changes), default=last_rcid)
-    pending = _pending_changes(changes, last_rcid)
-    if not pending:
-        _save_state(max_rcid, now)
-        print("NO_NEW_CHANGES")
-        # 唤醒门：末行 JSON 让 cron 跳过本次 agent 运行，无改动时不调 LLM
-        print(json.dumps({"wakeAgent": False}))
-        return 0
 
-    out = _new_changes_output(pending, last_rcid)
-    sections = _merged_diffs_output(pending)
-    # 全部成功后才推进水位线
-    _save_state(max_rcid, now)
-    print("\n".join(out + sections))
+def _open_delivery(g: dict) -> bool:
+    return g.get("delivery") in {"ready", "unknown", "failed"}
+
+
+def _status(g: dict) -> str:
+    return json.dumps(
+        {k: v for k, v in g.items() if k != "changes"}, ensure_ascii=False
+    )
+
+
+def _select(groups: dict, ids: list[str]) -> list[dict]:
+    if not ids or len(set(ids)) != len(ids) or not set(ids) <= groups.keys():
+        raise ValueError("组号为空、重复或不存在；先查 status")
+    return [groups[i] for i in ids]
+
+
+def _review(selected: list[dict], note: str | None) -> None:
+    for g in selected:
+        if g["review"] != "pending":
+            raise ValueError("已审组不得重复确认")
+        if not g["full"]:
+            raise ValueError(f"请先用 show {g['rcids'][0]} 补拉并审完本组")
+        g.pop("full")
+        changes = g.pop("changes")
+        if note is None:
+            g.update(review="ok", delivery="none")
+        else:
+            if not note.strip():
+                raise ValueError("问题说明不能为空")
+            g.update(review="issue", note=note, delivery="ready")
+            g["start"] = changes[0]["timestamp"]
+            g["end"] = changes[-1]["timestamp"]
+            if g["user"] == "NiSanIchi":
+                g["delivery"] = "local"
+
+
+def _begin_report(selected: list[dict]) -> str:
+    """出具唯一报告，先持久化 unknown 再向调用者交付路径，未知结果不能重发。"""
+    if any(g.get("delivery") not in {"ready", "failed"} for g in selected):
+        raise ValueError("只能投递待发或已核实失败的组，未知结果须先核对")
+    attempt = uuid4().hex
+    path = Path(STATE_FILE).parent / "rc_reports" / f"{attempt}.md"
+    path.parent.mkdir(exist_ok=True)
+    n = sum(len(g["rcids"]) for g in selected)
+    start, end = min(g["start"] for g in selected), max(g["end"] for g in selected)
+    lines = [
+        f"🤖 **IchiSanNi 自动巡查报告** · {date.today()}",
+        f"**本报告涉及**：{n} 条改动，{start} 至 {end}",
+        "**发现问题与需人工复核项**：",
+    ]
+    for g in sorted(selected, key=lambda item: item["user"]):
+        lines.append(
+            f"- {g['user']} · {g['title']} · rev {g['from_rev']}→{g['to_rev']}：{g['note']}"
+        )
+        g.update(delivery="unknown", attempt=attempt)
+        g.pop("evidence", None)
+    lines.append(f"—— 本报告由自动巡查生成，最终处理请以人工复核为准 · {attempt}")
+    # 标题和用户名来自 wiki，不允许触发附件指令或群体提及。
+    text = re.sub("MEDIA:", "MEDIA：", "\n".join(lines), flags=re.IGNORECASE)
+    with path.open("x", encoding="utf-8") as f:
+        f.write(text.replace("@", "＠"))
+    return f"attempt={attempt} report={path}"
+
+
+def _command(state: dict, args: list[str]) -> str:
+    groups = state.get("groups", {})
+    match args:
+        case ["status", *ids]:
+            if ids:
+                selected = _select(groups, ids)
+            else:
+                selected = [
+                    g
+                    for g in groups.values()
+                    if g["review"] == "pending" or _open_delivery(g)
+                ]
+            return "\n".join(map(_status, selected)) or "本地无未完成组记录"
+        case ["show", group_id]:
+            (g,) = _select(groups, [group_id])
+            lines = fetch_group_lines(g) or ["(无文本差异)"]
+            print("\n".join([_group_header(g), *lines]), flush=True)
+            if g["review"] == "pending":
+                g["full"] = True
+            return f"完整输出 {len(lines)} 行，审查状态：{g['review']}"
+        case ["ok", *ids]:
+            selected = _select(groups, ids)
+            _review(selected, None)
+        case ["issue", group_id, note]:
+            selected = _select(groups, [group_id])
+            _review(selected, note)
+        case ["begin", *ids]:
+            return _begin_report(_select(groups, ids))
+        case ["sent" | "failed" as result, attempt, evidence]:
+            selected = [g for g in groups.values() if g.get("attempt") == attempt]
+            if (
+                not selected
+                or not evidence.strip()
+                or any(g["delivery"] != "unknown" for g in selected)
+            ):
+                raise ValueError("投递批号无效、已结算或缺少核对依据")
+            for g in selected:
+                g.update(delivery=result, evidence=evidence)
+        case _:
+            raise ValueError("参数错误，见 docs/recent-changes.md")
+    return "\n".join(map(_status, selected))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "args", nargs="*", help="status / show / ok / issue / begin / sent / failed"
+    )
+    args = parser.parse_args(argv or []).args
+    if args and args[0] == "status":
+        print(_command(_load_state(), args))
+        return 0
+    with _state_lock():
+        state = _load_state()
+        output = _command(state, args) if args else _poll(state)
+        write_json(Path(STATE_FILE), state)
+    print(output)
     return 0
 
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
+        sys.exit(main(sys.argv[1:]))
     except Exception as e:  # noqa: BLE001 - watchdog 任何异常都必须非零退出让 cron 告警
         print(f"rc_watchdog ERROR: {e!r}", file=sys.stderr)
         sys.exit(1)

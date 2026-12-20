@@ -8,34 +8,30 @@
 uv run python pwb/pwb.py <script> [生成器] [脚本选项] [-simulate]
 ```
 
-- 干跑一律先加 `-simulate`；`-always` 跳过逐页确认（`run_job` 会自动补）。
-- 目标站默认就是 `zh:re0`（user-config.py），读别的语言站用 `-lang:en` 等。
-- 例外：**transferbot 不接受 `-always`**（加了报错；它本来就会覆盖目标页）。
+- 写入边界与测试页范围见 `AGENTS.md`「读写 wiki」。默认目标是 zh，其他语言站只匿名读；跨站脚本另核写入目标，不能只看 `-lang:`。先用 `-simulate` 审查将要操作的页面与 diff。它拦截当前进程的 pywikibot 写请求，不保证裸请求或独立子进程无副作用。
+- `main.py` 是主仓入口，不是 pwb 脚本。任务和参数见 `src/jobs/jobs.py`、`src/jobs/run_job.py`：模拟追加 `-simulate`；正式 `interwiki` 追加 `-auto -force`，其他任务追加 `-always`。后两者是脚本选项，不是所有脚本都支持的全局开关。
+- 任务名不是脚本名。`transferbot`、`category`、`fixing-redirects` 分别跑 `re0_transferbot`、`re0_category`、`re0_fixing_redirects`。自带 `transferbot` 不接收 `-always`，默认跳过已存在的目标页，`-overwrite` 才允许覆盖。自定义入口按缺页及 en 链接覆盖情况建正文或重定向，使用 create-only。
 
-## jobs 里已在用的
-
-`transferbot` / `interwiki` / `replace -fix:*` / `category remove` / `template` / `fixing_redirects` / `redirect` / `cosmetic_changes` / `noreferences` / `touch`——见 `src/jobs/jobs.py`，不赘述。
-
-## 未入 jobs 但对常见任务有用的
+## 常见任务选用
 
 | 任务 | 脚本 | 说明与示例 |
 |---|---|---|
-| 批量移动页面（改前缀、整理英文前缀残留页） | `movepages` | `-from:X -to:Y` 单个；`-pairsfile:文件` 批量（每行 `旧名<Tab>新名`，也支持空格分隔）；`-noredirect` 不留重定向；`-notalkpage` / `-nosubpages`；`-prefix:角色` 给生成器选出的整批页加前缀（会先去掉旧前缀）。译名驱动的改名不需要它——re0_move + fix:translation 自动覆盖主命名空间标题与全站正文。 |
-| 批量在页首/页尾加文字 | `add_text` | `-text:"..."`（`\n` 表换行）或 `-textfile:路径`；`-up` 加到页首；`-create` 页面不存在则创建；`-createonly` 只建不改。例：给某分类所有页页首补模板：`add_text -cat:某分类 -text:"{{某模板}}" -up -always` |
-| 批量删除 / 恢复页面 | `delete` | 已实测可用（bot 账号在 zh 站有删除权限）。例：`delete -cat:单行本漫画 -titleregex:'第3章第.*卷' -summary:'删除以重新搬运'`；`-undelete` 反向操作；`-isorphan` 提示还有页面链入；`-always`。 |
-| 删除页面前先清掉全站链入 | `unlink` | `unlink "页面名" -namespace:0 -always`，把所有 `[[页面名]]` 变成纯文本。删页前置步骤。 |
-| 分类整理 | `category` | jobs 只用了 `remove`。还有 `add`（批量加分类，目标分类用 `-to:` 指定，不给生成器则默认交互式 `-links`）、`move`（整分类改名迁移）、`tidy`（收进子分类）、`tree`（打印分类树，只读）、`listify`（导出成员列表到文件）、`clean`（去掉冗余的孙分类）。 |
-| 模板盘点 | `templatecount` | `-count` 数引用次数 / `-list` 列引用页面，配 `-namespace:0` 过滤。改模板前先摸底。 |
-| 页面盘点（只读调查） | `listpages` | 按生成器列页面标题，`-format:3` 输出纯标题，`-save:文件` 存盘。排查问题页第一步。 |
+| 指定页面改名 | `movepages` | 可重复 `-from:X -to:Y`。`-pairsfile:文件` 按 `[[旧名]] [[新名]]` 交替读链接；无链接时每行一个标题，每两行一对，不是单行 TSV。先核对配对、目标站和冲突。按需用 `-noredirect`、`-notalkpage`、`-nosubpages`。`-prefix:角色:` 直接拼接前缀，伪命名空间不等于真实 namespace。 |
+| 批量在页首/页尾加文字 | `add_text` | `-text:"..."`（`\n` 表换行）或 `-textfile:路径`；`-up` 加到页首；`-create` 页面不存在则创建；`-createonly` 只建不改。例：给某分类所有页页首补模板：`add_text -cat:某分类 -text:"{{某模板}}" -up -simulate` |
+| 批量删除 / 恢复页面 | `delete` | `-summary:` 给出原因，`-undelete` 恢复。`-isorphan` 配合交互检查链入，`-always` 会跳过提示。删模板先走 **template-usage-audit**。 |
+| 解除链接 | `unlink` | `unlink "页面名" -namespace:0 -simulate` 检查主空间；按链入表发现，不能保证覆盖信息框等源码链接。 |
+| 分类整理 | `category` | `add`、`remove`、`move`、`tidy`、`tree`、`listify`、`clean` 等。受管分类改映射而非手改成员，先查 `docs/wiki-structure.md`。 |
+| 模板盘点 | `templatecount` | `-count` 统计或 `-list` 列出转置页，配 `-namespace:0` 过滤。不能单独判定零引用。 |
+| 页面盘点 | `listpages` | `-format:3` 输出纯标题，`-tofile:文件` 写标题清单，`-save:目录` 逐页保存正文；`-put:` 会写 wiki。 |
 | 图片替换/移除 | `image` | `image 旧图名 新图名` 全站换图；只给一个名字 = 移除。`-loose` 宽松匹配。 |
 | 从文本文件批量建页/覆盖页 | `pagefromfile` | UTF-8 文件，`-begin:`/`-end:` 标记页边界，`-notitle` + `-titlestart:`/`-titleend:` 指定标题来源。大批量导入翻译稿时可用。 |
-| 回退某用户（或自己）的近期编辑 | `revertbot` | `-username:X`（默认自己）、`-limit:n`、`-rollback` 用 rollback（无 diff 确认）。bot 出事故后的补救手段。 |
+| 回退近期编辑 | `revertbot` | `-username:X`、`-limit:n` 限定检查的账号和贡献数；`-rollback` 改用服务器回退。不是按批次或指定 revid 撤销。 |
 | 保护/解除保护 | `protect` | 需管理员。`-unprotect`、`-edit:autoconfirmed` 等。 |
-| 死链检查（只读报告） | `weblinkchecker` | 不改页面，死链记到 `deadlinks/` 目录，一周后二次确认才报。适合定期跑。 |
+| 死链检查 | `weblinkchecker` | 用 `-notalk` 禁止向讨论页报告。结果存于 `deadlinks/`，对照历史再次确认。 |
 | 交互式消歧义 | `solve_disambiguation` | 人工逐个选目标链接，交互式，不适合无人值守。 |
 | 沙盒复位 | `clean_sandbox` | `-text:"..."` 重置沙盒内容，`-hours:x` 周期运行。 |
 
-不适用的（Wikimedia 专属或本 wiki 无对应设施）：`interwikidata`/`claimit`/`newitem`/`illustrate_wikidata`（Wikibase）、`commonscat`/`nowcommons`/`imagetransfer`/`upload`（Commons 向；本 fork 已有 re0_image 做 en→zh 图片同步）、`welcome`/`patrol`/`archivebot`（社区流程类）、`misspelling`（需 wiki 侧拼写模板）、`reflinks`（需按站配置）。
+图片和外部视频的 en→zh 同步用 `re0_image`，见 **wiki-access**。依赖 Wikibase 或 Commons 的脚本不适用于本站的常规维护。
 
 ## 页面生成器（pagegenerators）速查
 
@@ -44,17 +40,17 @@ uv run python pwb/pwb.py <script> [生成器] [脚本选项] [-simulate]
 | 参数 | 作用 |
 |---|---|
 | `-page:"标题"` | 单个页面 |
-| `-file:路径` | 从文本文件读页面列表（每行一个 `[[标题]]`） |
+| `-file:路径` | 有 `[[标题]]` 时按链接提取，否则按行读标题；核对跨站前缀 |
 | `-cat:分类名` / `-catr:` | 分类成员（`-catr` 递归子分类） |
-| `-start:!` / `-start:某标题` | 按字母序遍历（jobs 的 `starts.py` 即拼 `-start:ns:!`） |
+| `-start:!` / `-start:某标题` | 字典序下界，不限标题前缀；上界用 `-until:`。多命名空间见 `src/jobs/starts.py` |
 | `-prefixindex:前缀` | 标题以某前缀开头的所有页（整理 `角色:` 等伪命名空间时最顺手） |
 | `-transcludes:模板名` | 引用了某模板的所有页 |
-| `-links:页面` / `-ref:页面` | 某页链出的 / 链入某页的所有页 |
-| `-search:"关键词"` | MediaWiki 搜索结果 |
+| `-links:页面` / `-ref:页面` | 按登记关系查链出 / 链入，查源码字面用法另扫正文 |
+| `-search:"关键词"` | 渲染文本搜索，限制见 `docs/wiki-search.md` |
 | `-newpages:x` / `-recentchanges:x` | 最新 x 个新页面 / 最近改动 |
 | `-random:x` / `-randomredirect:x` | 随机页面 / 随机重定向 |
 | `-lonelypages:x` / `-unusedfiles:x` / `-uncat` | 孤立页 / 未使用文件 / 未分类页 |
-| `-wantedpages:x` 等 | 被引用但不存在的页/分类/文件/模板 |
+| `-wantedpages:x` | 登记为缺失的目标；本站含模板存在性探测，实际显示红链用 `src/tools/redlinks_audit.py` |
 | `-usercontribs:用户名` | 某用户编辑过的页面 |
 | `-withoutinterwiki` | 缺跨语言链接的页 |
 
@@ -64,78 +60,46 @@ uv run python pwb/pwb.py <script> [生成器] [脚本选项] [-simulate]
 - `-grep:正则` / `-grepnot:正则` — 按正文过滤
 - `-titleregex:正则` / `-titleregexnot:` — 按标题过滤
 - `-limit:n` — 只取前 n 个
-- `-redirect` / `-redirect:no` — 只要/不要重定向
-- `-subpage:n` — 只要第 n 层子页面
+- `-redirect` / `-redirect:false` — 只要 / 排除重定向
+- `-subpage:n` — 最大子页深度为 n（含更浅页面）
 
-全局选项：`-simulate`（不写 wiki）、`-always`（免确认）、`-lang:`/`-family:`、`-summary:"..."`（多数脚本支持）。
+## 常用配方
 
-## 实战配方（来自实际操作历史，已验证可用）
+### 文本替换与译名上线
 
-### 手动译名/文本替换的固定配方
+译名变更按 `AGENTS.md`「译名维护工作流」走 `move` → `fix:translation`，审查与对账见 **wiki-access**。不要用普通字符串替换代替译名规则，也不要顺带移动文件页。
 
-user-fixes.py 收录之前的一次性替换，历史上反复使用的完整形态：
+其他一次性文本替换先限定一页模拟，核对保护区与作用域后再扩展到批准的页面集合：
 
 ```bash
-uv run python pwb/pwb.py replace -automaticsummary \
-  -exceptinside:'\[\[:?(zh|de|en|es|fr|it|nl|pl|pt-br|ru|uk|wp|wikipedia)\s?:[^\]]*\]\]' \
-  -start::! -start:project:! -start:template:! -start:category:! -start:module:! -start:mediawiki:! \
-  '旧文本' '新文本' -always
+uv run python pwb/pwb.py replace -automaticsummary -simulate \
+  -exceptinsidetag:keep -exceptinsidetag:interwiki \
+  -page:'User:IchiSanNi/沙盒' '旧文本' '新文本'
 ```
 
-- `-exceptinside:` 的正则跳过跨语言链接内部（`[[en:...]]` 等），避免把外语链接文本替换掉。
-- 六个 `-start:ns:!` = `src/jobs/starts.py` 的 starts_more（主/project/template/category/module/mediawiki 全扫）。`-start::!` 注意是**双冒号**（空 ns 名 = 主空间）。
-- 限定范围可用 `-transcludes:模板名` 或 `-page:X`（可多个）替代 `-start` 系列。
-- 先 `-page:某页` 单页验证 regex，再放开到全站——历史上删模板参数时 `[^}]*` 会跨行吃多，正确写法是 `[^}\n]*\n?`。
-- `-regex` 模式下替换串里 `\1` 引用捕获组；`-nocase` 对中文无意义可省。
+- `-exceptinsidetag:` 指定 textlib 异常类别，`-exceptinside:` 指定内部排除模式；`-regex` 下替换串可用 `\1`。删参数时须检查 diff 的完整上下文，避免跨行误删。
+- `<!--as-is-->…<!--/as-is-->` 只保护显式启用 `keep` 的规则，不是全局保护区。`fix:translation` 启用了它；`cosmetic_changes` 各方法自选异常，`noreferences` 的默认 `removeDisabledParts()` 也不含 `keep`。按实际任务验证，不能由一种 fix 推断其他脚本。
 
-### 译名改名三件套（标准顺序）
+### Tab 与导航
 
-1. `movepages` 移动页面 + 相关 file: 页面（**一条命令可带多对 `-from`/`-to`**）：
-   ```bash
-   pwb movepages -from:':角色:旧名' -to:':角色:新名' -from:'file:旧名头像.jpg' -to:'file:新名头像.jpg' -always
-   ```
-2. `replace` 按上面的固定配方全站替换正文文本。
-3. `redirect do` 修双重重定向；之后让 `main.py` 的 translation fix 任务收尾。
-
-### Tab 模板迁移工作流（大规模用过）
-
-1. `template 'X tab' 'Tab/X'` — 全站把旧模板引用换成新 Tab/ 子页模板（**一条命令可带多对**）。
-2. `add_text -up -text:'{{Tab/X}}' -links:Template:Tab/X` — 给引用页页首补 Tab 模板。
-3. 用 `Category:Temp` 当工作清单：`category add -to:Temp <生成器>` 入队，处理完 `category remove -from:Temp -links:Template:Tab/X` 出队。
-4. `touch -purge -transcludes:Module:X` — 改了 Module 后 purge 刷新引用页。
+系列挂载及缺项按 **series-nav-sync** 审计。改模板名用 `template`，`-links:` 取的是链出页，不是转置页；不能对整批链出页面无条件追加 Tab。改模块后先核对实际引用和缓存，需要刷新时再按批准范围处理。
 
 ### template 脚本进阶
 
 - 多对一次跑：`template "Re:Zero Ex Manga" "Infobox book" "Re:Zero Daisanshou Manga" "Infobox book" ...`
 - 多 `-page:` 限定页面集合（拆季替换 Tab/Anime → Tab/Anime S1/S2/S3 就是这么干的）。
 - `-titleregex:'第1章'` 按标题过滤引用页。
-- `-subst 模板名` 把模板 subst 展开进页面（用于弃用 Od/Laguna 这类小模板）。
-- `-remove` 全站移除模板。
+- `-subst 模板名` 展开给定模板；`-assubst` 则先替换为指定的新模板再展开。
+- `-remove` 在选定范围移除模板调用，不等于删除模板页。
 
-### 试错回退
+### 失败与回退
 
-每次 replace/movepages 出问题，立即 `revertbot -limit:N` 回退自己最近 N 次编辑（N 先小后大），修正命令再跑。历史上这是标准的安全网。
+`pwb.py` 某些用法错误只显示帮助就返回 0。核对脚本名、参数、实际遍历范围、保存回执与最终页面；不能把进程成功当成编辑成功。
 
-### 其他实测用法
+若结果异常，先停止后续写入，按日志和修订历史列出本批实际修改的页面、前后 revid、移动及联动子页，核对有无后续编辑。`revertbot -limit:N` 查的是用户最近的贡献，可能混入其他任务，也不会反向执行页面移动。仅在确认回退范围并获准后处理，保留他人后续编辑，逐页回读并复核重定向。
 
-- `imagetransfer -lang:en -page:File:X.png -tolang:zh -keepname` — 单张图片 en→zh。
-- `transferbot -lang:en -tolang:zh -start:Manga Arc 5` — `-start` 限定只搬运某字母段；配合先 `delete` 可「删除以重新搬运」。
-- `add_text -up -text:"{{To do}}" -start -grepnot:'\{\{To do'` — 给所有缺模板的页补模板（`-grepnot` 过滤已含页）。
-- `cosmetic_changes -async -ignore:method -page:'角色:X'` — 单页触发规范化（含修 `User:IchiSanNi/jobs`）。
-- `listpages -catr:页面状态 -format:3 > all.txt` — `-format:3` 输出纯标题，重定向到文件做对比（`-format` 必须带编号）。
-- `interwiki -quiet -async -auto -force -localonly -start::! ...` — 手敲 interwiki 必须带 `-auto -force`（run_job 会自动补，手敲不会）。
-- `login -all` — 一次登录全部 12 个语言站；`login -test` 验证；`pwb.py shell` 交互式调试。
+## 运行注意
 
-### 已踩过的坑（历史里的失败命令）
-
-- `python pwb/pwb.py main.py ...` 是错的——`main.py` 在仓库根，不是 pwb 脚本，直接 `uv run python main.py`。
-- `-always-from:X`（参数粘连）、`imagetrasfer`（拼写）、`revert_bot`（下划线）、`-assubst`（应为 `-subst`）都是真实出现过的笔误，脚本只会报 unknown argument 或 script not found。
-- PowerShell 里 `-grep:"require('Module:Tab')"` 会被剥引号剥坏，要整体加引号并转义：`"-grep:require\('Module:Tab'\)"`。git-bash 里用单引号即可。
-- `category remove -from:Sandbox` 会把名为 Sandbox 的**分类**清空，操作前 `-simulate` 确认范围，必要时 `-nodelete`。
-
-## 注意
-
-- pwb.py 对**用法级失败**（脚本名拼错、replace 缺替换对、未知 pwb 参数）退出码仍为 0——`wrapper.py` 的 `execute()` 返回 False 只打印用法文档；只有未捕获异常（崩溃类：网络断开/登录失败/脚本 bug）才非零退出。因此 `run_job` 的「失败即退出」覆盖的是崩溃类失败；用法级失败要靠 `-simulate` 干跑先看输出。
-- replace 系脚本（replace/cosmetic_changes/noreferences 等走 textlib 的）都尊重 fork 加的 `as-is` 注释对保护（`<!--as-is-->…<!--/as-is-->`），不想被 bot 动的内容包进这对注释（行内内容整词包裹即可）。
-- `run_job` 给子进程注入 `PYTHONIOENCODING=utf-8`、管道按 UTF-8 解码（见 AGENTS.md 架构地图 `run_job` 条目），勿移除。
-- 写入红线不变：测试只用 `User:IchiSanNi/沙盒`，批量写入需用户明确指示，绝不写 zh 以外语言站。
+- `category remove -from:Sandbox` 的目标是整个 Sandbox 分类而非沙盒页面。明确成员范围，保留分类页时加 `-nodelete`；清空不等于获准删页。
+- `interwiki` 在本站限定 `-localonly`。只给 zh 配账号，外站匿名读，避免跨站会话互踢。
+- Windows 管道依赖 `src/jobs/run_job.py` 的 `PYTHONIOENCODING=utf-8` 和 UTF-8 解码；传正则须核对当前 shell 的引号和转义。

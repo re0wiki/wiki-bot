@@ -6,8 +6,6 @@ from random import Random
 import pytest
 from repo_loader import load_module
 
-import translations
-
 lt = load_module("llm_translate", "src/tools/llm_translate.py")
 
 META = {
@@ -39,6 +37,8 @@ def test_known_nouns():
 
 def test_known_noun_hits_order_independent(monkeypatch):
     """全量英文面命中清单及其相对顺序不随条目排列变化。"""
+    import translations
+
     entries = list(translations.ENTRIES)
     body = "\n".join(e.en for e in entries if e.en and len(e.en) >= 3)
     expected = lt._known_noun_hits(body)
@@ -73,7 +73,7 @@ def stub_api(monkeypatch, rev):
     monkeypatch.setattr(lt, "api", lambda *a, **k: {"query": {"pages": [page]}})
 
 
-def make_rev(revid, user, content, comment=""):
+def make_rev(revid, user, content, comment="LLM(K3.1 Pro): revid 100（历史编辑）"):
     return {
         "revid": revid,
         "user": user,
@@ -109,7 +109,9 @@ def test_resolve_wip_missing_page_discards(tmp_path, monkeypatch, capsys):
     assert "页面已删除" in capsys.readouterr().out
 
 
-def test_resolve_wip_bad_marker_refuses(tmp_path, monkeypatch):
+@pytest.mark.parametrize("summary", ["K3翻译", "K3", "LLM(K3)", "LLM(K3.1 Pro)", "LLM"])
+@pytest.mark.parametrize("marker", ["", MARKER.replace("100;", "99;"), MARKER * 2])
+def test_resolve_wip_bad_marker_refuses(tmp_path, monkeypatch, summary, marker):
     """管线摘要的编辑却标记缺失/不匹配 → 怪异态，保留现场响亮退出。"""
     work = make_work(tmp_path, monkeypatch)
     stub_api(
@@ -117,8 +119,8 @@ def test_resolve_wip_bad_marker_refuses(tmp_path, monkeypatch):
         make_rev(
             101,
             lt.BOT,
-            "编辑了但没标记。",
-            comment="LLM(K3.1 Pro): revid 100（5.0 年无人类编辑）",
+            f"版本异常。\n{marker}",
+            comment=f"{summary}: revid 100（5.0 年无人类编辑）",
         ),
     )
     with pytest.raises(SystemExit, match="wip 异常"):
@@ -143,11 +145,16 @@ def test_resolve_wip_incidental_loop_edit_discards(tmp_path, monkeypatch, capsys
     assert "未编辑成" in capsys.readouterr().out
 
 
-def test_resolve_wip_done_crash_auto_verifies(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("summary", ["K3翻译", "K3", "LLM(K3)", "LLM(K3.1 Pro)", "LLM"])
+def test_resolve_wip_done_crash_auto_verifies(tmp_path, monkeypatch, capsys, summary):
     """编辑完成但 done 未跑（标记匹配）→ 自动补跑核验，通过则清场。"""
     work = make_work(tmp_path, monkeypatch)
     new_text = f"{{{{Init}}}}\n\n新文。\n\n[[Category:机翻待校对]]\n{MARKER}\n"
-    stub_api(monkeypatch, make_rev(101, lt.BOT, new_text))
+    if summary.startswith("K3"):
+        new_text = new_text.replace("<!-- LLM:", "<!-- K3:")
+    stub_api(
+        monkeypatch, make_rev(101, lt.BOT, new_text, f"{summary}: revid 100（更新）")
+    )
     lt.resolve_wip()
     assert not list(work.iterdir())
     assert "核验通过" in capsys.readouterr().out
@@ -165,17 +172,48 @@ def test_std_summary(monkeypatch):
         raise AssertionError(params)
 
     monkeypatch.setattr(lt, "api", fake_api)
-    s = lt.std_summary(META, tagged=False)
-    assert s.startswith("LLM(K3.1 Pro): revid 100（")
+    s = lt.std_summary(META, tagged=False, model="model-A")
+    assert s.startswith("LLM: revid 100（模型：model-A；")
     assert "无人类编辑，据 [[en:Test]] 自动更新；" in s
     assert "待修撰 100 条占全站 50.0%，机翻待校对 41 条占待修撰 41.0%）" in s
-    s = lt.std_summary(META, tagged=True)
+    s = lt.std_summary(META, tagged=True, model="model-B")
+    assert s.startswith("LLM: revid 100（模型：model-B；")
     assert "机翻待校对 40 条占待修撰 40.0%）" in s
 
 
 # ------------------------------------------------------------ verify_edit
 
 GOOD_NEW = f"{{{{Init}}}}\n\n新文。\n\n[[Category:机翻待校对]]\n{MARKER}\n"
+
+
+@pytest.mark.parametrize("comment", ["机器人：替换 LLM: revid 100", "LLM: 格式化", ""])
+def test_incidental_edit_with_marker_is_not_a_publication(
+    tmp_path, monkeypatch, capsys, comment
+):
+    make_work(tmp_path, monkeypatch)
+    stub_api(monkeypatch, make_rev(102, lt.BOT, GOOD_NEW, comment))
+    with pytest.raises(SystemExit, match="管线摘要"):
+        lt.cmd_done("角色_测试")
+    lt.resolve_wip()
+    assert "未编辑成" in capsys.readouterr().out
+
+
+def test_summary_source_conflict_preserves_wip(tmp_path, monkeypatch):
+    work = make_work(tmp_path, monkeypatch)
+    stub_api(monkeypatch, make_rev(102, lt.BOT, GOOD_NEW, "LLM(K3): revid 101"))
+    with pytest.raises(SystemExit, match="wip 异常"):
+        lt.resolve_wip()
+    assert list(work.iterdir())
+
+
+def test_marker_only_edit_is_not_translation(tmp_path, monkeypatch):
+    work = make_work(tmp_path, monkeypatch)
+    stamp = "LLM: revid 100 同步标记：无增量"
+    stub_api(monkeypatch, make_rev(101, lt.BOT, f"旧文。\n{MARKER}", stamp))
+    with pytest.raises(SystemExit, match="管线摘要"):
+        lt.cmd_done("角色_测试")
+    lt.resolve_wip()
+    assert not list(work.iterdir())
 
 
 def test_verify_edit_pass(tmp_path, monkeypatch):

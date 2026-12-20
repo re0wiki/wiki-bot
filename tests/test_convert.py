@@ -200,6 +200,11 @@ def test_split_en_body_strips_navigation():
     assert body == "正文。\n"
 
 
+def test_en_categories_outside_tail_are_not_content():
+    src = "[[Category:First|Z]]\n正文[[:Category:Link]]\n[[category:Second]]\n{{References}}\n"
+    assert lt.split_en_body(src) == "正文[[:Category:Link]]\n"
+
+
 def test_split_en_body_trailing_navbox_without_heading():
     body = lt.split_en_body("正文。\n\n{{LN Navigation}}\n")
     assert body == "正文。\n"

@@ -2,6 +2,10 @@
 
 import json
 import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from repo_loader import load_module
@@ -120,3 +124,256 @@ def test_main_refuses_to_advance_when_waterline_not_reached(tmp_path, monkeypatc
     with pytest.raises(RuntimeError, match="旧水位线"):
         wd.main()
     assert json.loads(state_file.read_text(encoding="utf-8")) == original
+
+
+@pytest.fixture
+def poll(tmp_path, monkeypatch):
+    path = tmp_path / "rc_watchdog.json"
+    path.write_text('{"last_rcid": 100, "last_run": 123}', encoding="utf-8")
+    monkeypatch.setattr(wd, "STATE_FILE", str(path))
+    changes = [
+        _change(100, "A", "甲", 10, 9),
+        _change(101, "A", "甲", 11, 10),
+        _change(102, "A", "甲", 12, 11),
+        _change(103, "B", "乙", 13, 0, "new"),
+        _change(104, "NiSanIchi", "丙", 14, 9),
+        _change(105, "IchiSanNi", "丁", 15, 9),
+        {**_change(106, "C", "戊", 16, 9), "bot": True},
+        {**_change(107, "D", "己", 17, 9), "ns": 2},
+    ]
+    calls = []
+
+    def api(params):
+        if params.get("list") == "recentchanges":
+            return {
+                "query": {
+                    "recentchanges": [
+                        {**c, "timestamp": "2026-01-02T00:00:00Z"}
+                        for c in reversed(changes)
+                    ]
+                }
+            }
+        if params.get("action") == "compare":
+            calls.append((params["fromrev"], params["torev"]))
+            return {"compare": {"body": '<td class="diff-addedline">新增</td>'}}
+        assert params["revids"] == 13
+        calls.append(13)
+        rev = {"slots": {"main": {"content": "新页全文"}}}
+        return {"query": {"pages": [{"revisions": [rev]}]}}
+
+    monkeypatch.setattr(wd, "_get", api)
+    return path, calls, changes
+
+
+def test_interruption_replays_open_groups_without_regrouping(poll, capsys):
+    path, calls, changes = poll
+    wd.main()
+    assert json.loads(path.read_bytes())["last_rcid"] == 107
+    assert calls == [(10, 12), 13, (9, 14)]
+    capsys.readouterr()  # agent 在确认任何组前中断
+    wd.main()
+    assert "MERGED_DIFFS count=3" in capsys.readouterr().out
+    wd.main(["ok", "103", "104"])
+    changes.append(_change(108, "A", "甲", 18, 12))
+    calls.clear()
+    wd.main()
+    assert calls == [(10, 12), (12, 18)]
+    wd.main(["ok", "101", "108"])
+    wd.main()
+    assert capsys.readouterr().out.splitlines()[-1] == '{"wakeAgent": false}'
+
+
+def test_budget_requires_successful_full_fetch(poll, monkeypatch, capsys):
+    path, calls, _ = poll
+    monkeypatch.setattr(wd, "MAX_TOTAL_LINES", 1)
+    wd.main()
+    assert calls == [(10, 12)]
+    assert "未拉取" in capsys.readouterr().out
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="补拉"):
+        wd.main(["ok", "101", "103"])
+    with monkeypatch.context() as m:
+        m.setattr(wd, "_get", lambda params: {"error": {"info": "failed"}})
+        with pytest.raises((KeyError, RuntimeError)):
+            wd.main(["show", "103"])
+    assert path.read_bytes() == before
+    wd.main(["show", "103"])
+    assert "新页全文" in capsys.readouterr().out
+    wd.main(["ok", "101", "103"])
+    wd.main()
+    assert "MERGED_DIFFS count=1" in capsys.readouterr().out
+
+
+def test_truncation_needs_full_review(poll, monkeypatch, capsys):
+    lines = [f"+ 行{i}" for i in range(wd.MAX_GROUP_LINES + 1)]
+    monkeypatch.setattr(wd, "fetch_group_lines", lambda group: lines)
+    wd.main()
+    assert "TRUNCATED" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="补拉"):
+        wd.main(["issue", "101", "语法损坏"])
+    wd.main(["show", "101"])
+    assert "行165" in capsys.readouterr().out
+    wd.main(["issue", "101", "语法损坏"])
+
+
+def test_delivery_is_separate_and_unknown_is_not_retried(poll, capsys):
+    path, calls, _ = poll
+    wd.main()
+    wd.main(["ok", "101"])
+    wd.main(["issue", "103", "语法损坏"])
+    wd.main(["issue", "104", "仅本地说明"])
+    capsys.readouterr()
+    calls.clear()
+    wd.main()  # 判定后、生成报告前中断
+    out = capsys.readouterr().out
+    assert "语法损坏" in out and "ready" in out and not calls
+    with pytest.raises(ValueError):
+        wd.main(["begin", "103", "104"])  # NiSanIchi 不能进报告
+    wd.main(["begin", "103"])
+    closed = json.loads(path.read_bytes())["groups"]
+    assert closed["104"]["delivery"] == "local"
+    assert closed["103"]["delivery"] == "unknown"
+    attempt = closed["103"]["attempt"]
+    report = (path.parent / "rc_reports" / f"{attempt}.md").read_text(encoding="utf-8")
+    assert "语法损坏" in report and "仅本地说明" not in report
+    assert "NiSanIchi" not in report and "乙" in report
+    capsys.readouterr()
+    wd.main()  # 发送后、收到回执前中断：不应重审或重新投递
+    assert "unknown" in capsys.readouterr().out and not calls
+    with pytest.raises(ValueError):
+        wd.main(["begin", "103"])
+    wd.main(["failed", attempt, "已核实未发出"])
+    wd.main()
+    assert "failed" in capsys.readouterr().out
+    wd.main(["begin", "103"])
+    retry = json.loads(path.read_bytes())["groups"]["103"]["attempt"]
+    assert retry != attempt
+    with pytest.raises(ValueError):
+        wd.main(["sent", attempt, "迟到回执"])
+    wd.main(["sent", retry, "channel/message"])
+    with pytest.raises(ValueError):
+        wd.main(["begin", "103"])
+    wd.main(["status", "103"])
+    assert "channel/message" in capsys.readouterr().out
+    wd.main()
+    assert capsys.readouterr().out.splitlines()[-1] == '{"wakeAgent": false}'
+    assert not calls
+
+
+def test_compare_error_does_not_advance_waterline(poll, monkeypatch):
+    path, _, _ = poll
+    before = path.read_bytes()
+    api = wd._get
+    monkeypatch.setattr(
+        wd,
+        "_get",
+        lambda p: {"error": {"info": "failed"}} if "fromrev" in p else api(p),
+    )
+    with pytest.raises((KeyError, RuntimeError)):
+        wd.main()
+    assert path.read_bytes() == before
+
+
+def test_seed_and_filtered_only_preserve_gate(poll, capsys):
+    path, calls, changes = poll
+    path.unlink()
+    wd.main()
+    assert json.loads(path.read_bytes())["last_rcid"] == 107
+    changes.append(_change(108, "IchiSanNi", "甲", 108, 12))
+    wd.main()
+    assert json.loads(path.read_bytes())["last_rcid"] == 108
+    assert not calls
+    assert capsys.readouterr().out.splitlines()[-1] == '{"wakeAgent": false}'
+
+
+def test_state_replace_failure_keeps_old_range(poll, monkeypatch):
+    path, _, _ = poll
+    before = path.read_bytes()
+
+    def fail_replace(src, dst):
+        assert Path(dst) == path
+        raise OSError("state write failed")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    with pytest.raises(OSError, match="state write failed"):
+        wd.main()
+    assert path.read_bytes() == before
+
+
+def test_stale_fetch_cannot_reopen_reviewed_groups(poll, capsys):
+    path, _, changes = poll
+    wd.main()
+    wd.main(["ok", "101", "103", "104"])
+    capsys.readouterr()
+    fresh = changes.copy()
+    changes[:] = changes[:1]
+    wd.main()
+    assert json.loads(path.read_bytes())["last_rcid"] == 107
+    changes[:] = fresh
+    wd.main()
+    assert capsys.readouterr().out.splitlines()[-1] == '{"wakeAgent": false}'
+
+
+def test_report_generation_failure_keeps_ready_groups(poll, monkeypatch):
+    path, _, _ = poll
+    wd.main()
+    wd.main(["issue", "101", "问题一"])
+    wd.main(["issue", "103", "问题二"])
+    before = path.read_bytes()
+    with monkeypatch.context() as m:
+        m.setattr(wd, "uuid4", lambda: SimpleNamespace(hex="occupied"))
+        reports = path.parent / "rc_reports"
+        reports.mkdir()
+        (reports / "occupied.md").touch()
+        with pytest.raises(FileExistsError):
+            wd.main(["begin", "101", "103"])
+    assert path.read_bytes() == before
+    wd.main(["begin", "101", "103"])
+    attempt = json.loads(path.read_bytes())["groups"]["101"]["attempt"]
+    wd.main(["sent", attempt, "已核对频道消息"])
+    groups = json.loads(path.read_bytes())["groups"]
+    assert all(groups[k]["delivery"] == "sent" for k in ("101", "103"))
+    assert groups["104"]["review"] == "pending"
+
+
+def test_poll_survives_output_interruption(poll, monkeypatch, capsys):
+    def broken_pipe(*args, **kwargs):
+        raise BrokenPipeError
+
+    with monkeypatch.context() as m:
+        m.setattr("builtins.print", broken_pipe)
+        with pytest.raises(BrokenPipeError):
+            wd.main()
+    wd.main()
+    output = capsys.readouterr().out
+    assert "NEW_CHANGES count=4" in output
+    assert "MERGED_DIFFS count=3" in output
+    assert "## 投递与恢复" in output
+
+
+def test_concurrent_claim_is_rejected_without_advancing(poll):
+    path, _, _ = poll
+    wd.main()
+    wd.main(["issue", "101", "待发"])
+    before = path.read_bytes()
+    with wd._state_lock():
+        child = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; from src.tools import recent_changes_watchdog as wd; "
+                    "wd.STATE_FILE = sys.argv[1]; wd.main(['begin', '101'])"
+                ),
+                str(path),
+            ],
+            cwd=wd.REPO_ROOT,
+            capture_output=True,
+            check=False,
+            timeout=20,
+        )
+    assert child.returncode != 0 and b"_state_lock" in child.stderr
+    assert path.read_bytes() == before
+    assert not (path.parent / "rc_reports").exists()
+    wd.main(["begin", "101"])
+    assert json.loads(path.read_bytes())["groups"]["101"]["delivery"] == "unknown"

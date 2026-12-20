@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pywikibot as pwb
+from pywikibot import config
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -72,7 +73,6 @@ def _next_state(state: dict, newest: str | None) -> dict:
 
 
 def _main() -> None:
-    pwb.handle_args()  # 吞掉 pwb 全局参数（-always 等）
     session = make_session()
 
     _ensure_baseline(session)
@@ -99,6 +99,11 @@ def _main() -> None:
 
 
 def main() -> None:
+    pwb.handle_args()
+    # 锁本身会创建数据目录，且翻译、部署子进程不继承 pwb 的模拟状态。
+    if config.simulate:
+        pwb.info("模拟：跳过 NekoQuote 采集、入库及翻译部署全链")
+        return
     with state_lock(DATA):
         _main()
 
