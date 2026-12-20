@@ -8,7 +8,7 @@ version: 1.0.0
 
 循环任务 `nekoquote`（`src/scripts/re0_nekoquote.py`）用 FxTwitter v2 采集长月原创（含 Note Tweet，剔除 RT），不依赖 Discord token。同步边界在 `.cache/nekoquote/sync_state.json`。Discord 导出仅作备份或排障；中英文 FBK 转发共用上游，不能互作独立兜底。
 
-**执行边界**：自动入口和手工合流都可能调用翻译服务、部署到 zh 正式页。先核对授权及基线；`-simulate` 没有传入全链子进程，不能用来试跑（见 `docs/todo.md`）。读写 wiki 遵守 `AGENTS.md` 和 **wiki-access**。
+**执行边界**：`main.py nekoquote -s` 和模拟循环中的 `re0_nekoquote -simulate` 在加锁前跳过整个任务，不预览新推。正式入口、手工合流与直接启动的全链都可能调用翻译服务、部署到 zh 正式页，先核对授权及基线。读写 wiki 遵守 `AGENTS.md` 和 **wiki-access**。
 
 ## 直连采集与备用来源
 

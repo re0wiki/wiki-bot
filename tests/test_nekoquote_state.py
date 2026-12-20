@@ -1,16 +1,108 @@
 """NekoQuote 入库后全链失败的重试语义（离线）。"""
 
 import json
+import os
+import runpy
 import sys
 import threading
 from pathlib import Path
+from subprocess import CompletedProcess
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 import src.scripts.re0_nekoquote as auto
+from src.jobs import run_job
+from src.jobs.jobs import jobs
 from src.nekoquote import bootstrap, chain, merge
 from src.nekoquote import state as nq_state
+
+
+@pytest.mark.parametrize("loop", [False, True])
+@pytest.mark.parametrize("case", ["bootstrap", "new", "pending"])
+def test_simulation_isolates_sync_and_preserves_next_run(
+    tmp_path, monkeypatch, loop, case
+):
+    data = tmp_path / "data"
+    state = data / "sync_state.json"
+    pending = data / "chain_pending.json"
+    tweets = data / "tweets.json"
+    calls = []
+
+    def init():
+        data.mkdir(exist_ok=True)
+        (data / "lua_base.complete").touch()
+        tweets.write_text("{}", encoding="utf-8")
+
+    if case != "bootstrap":
+        init()
+        nq_state.write_json(state, {"source": auto.SOURCE, "last_original_id": "100"})
+    if case == "pending":
+        pending.touch()
+        nq_state.write_json(tweets, {"200": {"text": "已入库"}})
+
+    def snapshot():
+        return {p: p.read_bytes() if p.is_file() else None for p in data.rglob("*")}
+
+    def fetch(session, *, stop_id, stop_before):
+        calls.append((stop_id, stop_before))
+        return ({"200": "新推"} if case == "new" else {}), "200"
+
+    monkeypatch.setattr(auto, "DATA", data)
+    monkeypatch.setattr(auto, "STATE", state)
+    monkeypatch.setattr(auto, "PENDING", pending)
+    monkeypatch.setattr(bootstrap, "needed", lambda: not tweets.exists())
+    monkeypatch.setattr(bootstrap, "run", init)
+    monkeypatch.setattr(auto, "latest_original_id", lambda session: "200")
+    monkeypatch.setattr(auto, "fetch_quotes", fetch)
+    monkeypatch.setattr(auto, "run_chain", lambda: calls.append("chain"))
+    monkeypatch.setattr(auto.pwb, "_sites", {})  # 子进程不继承其他测试创建的 Site
+    monkeypatch.setattr(auto.pwb, "Site", lambda: None)
+    monkeypatch.setattr(auto.pwb.bot, "writeToCommandLogFile", lambda: None)
+    monkeypatch.setattr(auto.pwb.bot, "init_handlers", lambda: None)
+    monkeypatch.setattr(auto.pwb, "info", lambda *a: None)
+    selected = [job for job in jobs if job.name == "nekoquote"]
+    assert len(selected) == 1
+    monkeypatch.setattr("src.jobs.jobs.jobs", selected)
+    commands = []
+
+    def launch(cmd, **kwargs):
+        commands.append(cmd[2:])
+        monkeypatch.setattr(auto.pwb, "argvu", cmd[2:])
+        monkeypatch.setattr(auto.config, "simulate", False)
+        auto.main()  # 真实 handle_args 解析 run_job 给子进程的参数
+        return CompletedProcess(cmd, 0)
+
+    def stop_after_cycle(seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(run_job, "run", launch)
+    monkeypatch.setattr("time.sleep", stop_after_cycle)
+    entry = str(auto.ROOT / "main.py")
+    before = snapshot()
+    monkeypatch.setattr(sys, "argv", [entry, "-s"] + ([] if loop else ["nekoquote"]))
+    if loop:
+        with pytest.raises(SystemExit) as exc:
+            runpy.run_path(entry, run_name="__main__")
+        assert exc.value.code == 130
+    else:
+        runpy.run_path(entry, run_name="__main__")
+    assert commands == [["re0_nekoquote", "-simulate"]]
+    assert calls == [] and snapshot() == before
+    assert data.exists() == (case != "bootstrap")
+
+    monkeypatch.setattr(sys, "argv", [entry, "nekoquote"])
+    runpy.run_path(entry, run_name="__main__")
+    assert calls == (
+        [("200", None)] if case == "bootstrap" else [("100", None), "chain"]
+    )
+    assert json.loads(state.read_text(encoding="utf-8"))["last_original_id"] == "200"
+    assert not pending.exists()
+    stored = json.loads(tweets.read_text(encoding="utf-8"))
+    if case == "bootstrap":
+        assert stored == {}
+    else:
+        assert stored["200"]["text"] == ("新推" if case == "new" else "已入库")
 
 
 def test_auto_retries_pending_chain_before_advancing(monkeypatch, tmp_path):
@@ -252,7 +344,7 @@ def test_write_json_is_atomic_on_replace_failure(monkeypatch, tmp_path):
     def fail_replace(src, dst):
         raise OSError("injected replace failure")
 
-    monkeypatch.setattr(nq_state.os, "replace", fail_replace)
+    monkeypatch.setattr(os, "replace", fail_replace)
     with pytest.raises(OSError, match="injected"):
         nq_state.write_json(path, {"new": 2})
     assert json.loads(path.read_text(encoding="utf-8")) == {"old": 1}

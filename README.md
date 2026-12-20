@@ -28,7 +28,7 @@
 
 - `uv run python main.py -h` 查看任务。`uv run python main.py <任务名或编号>...` 按指定顺序执行；任务名稳定，编号随列表调整。
 - `uv run python main.py` 不指定任务时循环执行全部维护任务，包含正式写入。
-- 仅对支持模拟的任务加 `-s`，例如 `uv run python main.py move fix:translation -s`。**不要用 `main.py -s` 或 `main.py nekoquote -s` 做只读检查**：语录任务仍可能更新本地状态、调用翻译服务并向 wiki 发布。
+- 仅对支持模拟的任务加 `-s`，例如 `uv run python main.py move fix:translation -s`。模拟模式下 `nekoquote` 整项跳过，不采集、不改语录状态、不翻译或部署，也不预览新增内容。
 - 所有 pywikibot 自带脚本也可直接用：`uv run python pwb/pwb.py <script> ...`，参见 [pywikibot/scripts at master · wikimedia/pywikibot](https://github.com/wikimedia/pywikibot/tree/master/scripts#readme)
 
 ## Status
