@@ -1,24 +1,18 @@
 ---
 name: series-nav-sync
-description: "Use when 同步系列导航 Tab 与 en 站 prev/next 链（新话/新卷/合并/拆分）。SOP 与审计工具。"
+description: "Use when 同步系列导航 Tab 与 en 站的前后篇、卷、集。"
 version: 1.1.0
 ---
 
 # 系列导航（Tab/*）与 en 同步 SOP
 
-系列跳转（前后集/前后卷/前后篇）全部由 `Tab/*` 页首标签条承担，信息框不声明
-previous/next（约定见 `docs/templates.md`）。en 站用信息框 Previous/Next 字段 +
-页底 navbox 双轨；zh 不跟随该方案，但 **en 的 prev/next 链是系列结构的权威规格书**。
+前后集、卷、篇的跳转由 `Tab/*` 页首标签条承担，信息框不声明 previous/next（见 `docs/templates.md`）。用 en 信息框的 prev/next 链核对系列结构，不照搬底部 navbox。读写前加载 **wiki-access**；批量改动须另获授权。
 
 ## 不变量
 
-- en 侧新增/合并/拆分系列内容后，zh 有两处不会自动跟随：
-  1. **新搬运页不带 Tab**——transferbot 只搬 en 内容，en 没有 Tab 体系；
-  2. **Tab 模板条目滞后**——新话数/新卷要补进对应 Tab。
-  这两处的机械情形由 tab-sync 循环任务自动收敛（见下节）；处理不了的进
-  报告页 `User:IchiSanNi/tab_sync`。
-- transferbot 带入的 `| previous/next =` 残留由 fix:para 常驻删行，无需处理。
-- en 的合并/拆分调整要跟随（zh 拆分页结构与 en Part 结构一一对应）。
+- `transferbot` 不负责挂 Tab。`tab-sync` 负责给新页挂 Tab、补模板条目和激活占位；遗留问题查 `User:IchiSanNi/tab_sync`。
+- `fix:para` 清理匹配的独立 previous/next 参数行，内联或嵌套等残留另核。
+- 系列拆分页按 en Part 结构一一对应。涉及 zh 原创例外时查 `docs/wiki-structure.md`，不机械合并。
 
 ## 审计工具：`src/tools/series_nav_audit.py`
 
@@ -28,15 +22,16 @@ previous/next（约定见 `docs/templates.md`）。en 站用信息框 Previous/N
 uv run python src/tools/series_nav_audit.py
 ```
 
-输出两项检查，全部干净时退出码 0，有待办则 1：
+审计输出三项检查。任一项有待办即退出 1；N/A 单列，不计入未覆盖。
 
 1. **覆盖检查**：en 每个 prev/next 目标的 zh 对应页 ∈ 该页 Tab 链接集
    （分层 Tab 两跳判定：本页 Tab 链接的季/章总页自带下一层 Tab，如
    `动画:第50集` 经 `动画:第三季` 的 Tab 覆盖 `第51集`）。
    - `未覆盖（页面无 Tab）` → 新搬运页待挂 Tab，或整个系列缺 Tab；
    - `未覆盖（目标不在 Tab 链接集）` → Tab 条目待补；
-   - `N/A（zh 无对应页）` → en 已更新 zh 未搬运，正常待搬运状态，无需动作。
-2. **拆分对应检查**：zh 前/中/后篇拆分页 vs en Part N（篇数一致、
+   - `N/A` → 区分 en 红链与 zh 无对应页。先核对来源及映射，确认待搬运才等 transferbot，不凭 N/A 自动补链。
+2. **自身条目检查**：已挂 Tab 的页面必须出现在其 Tab 的活链接集中。上面的覆盖检查计入注释占位；这里剥除注释，只算可见条目。
+3. **拆分对应检查**：zh 前/中/后篇拆分页 vs en Part N（篇数一致、
    前→Part 1、中→Part 2、后→末位 Part；单成员且 en 链接非 Part 页的视为
    作品名后缀，如「蜜月背后篇」）。
 
@@ -50,9 +45,7 @@ uv run python src/tools/series_nav_audit.py
 
 ## 自动同步：tab-sync 循环任务
 
-`src/scripts/re0_tab_sync.py`（`python main.py tab-sync`）每轮跑同一套审计，
-对机械情形直接写入（链式收敛：最多 3 编辑轮 + 1 复核轮），其余进报告页
-`User:IchiSanNi/tab_sync`（含拆分失配清单）。规则（全部满足才动手，否则报告）：
+`src/scripts/re0_tab_sync.py` 每轮复用审计结果，编辑轮数以 `MAX_ROUNDS` 为上限，最后复核。获准后用 `uv run python main.py tab-sync`；加 `-s` 只模拟首轮，不写报告页，也不证明多轮收敛。遗留问题与拆分失配进入 `User:IchiSanNi/tab_sync`。自动处理规则：
 
 - **挂载**：en 链上有 Tab 且 **en 标题系列键一致**的邻居全票一致（系列键 =
   掩末位数字段，季/章号保留：`Season 2 Episode #` ≠ `Season 3 Episode #`，
@@ -71,9 +64,8 @@ uv run python src/tools/series_nav_audit.py
 
 ## 同步步骤（人工处理报告页 leftover）
 
-1. 看报告页 `User:IchiSanNi/tab_sync`（tab-sync 每轮自动维护）；或跑审计工具，
-   未覆盖清单即工作队列（也可由 watchdog 发现新搬运页后触发）。
-2. 目标页未搬运 → 等 transferbot（re0_transferbot 循环任务），不急。
+1. 看报告页 `User:IchiSanNi/tab_sync` 或跑只读审计；逐项检查未覆盖、缺自身条目及拆分失配。报告与审计不一致时核对页面现状和任务执行时间。
+2. 确认目标页未搬运 → 等 transferbot。
 3. 已搬运但无 Tab → 挂载：页首顺序 `{{Init}}` → `{{To do}}` → `{{Tab/…}}`；
    注意 `{{To do}}{{#infobox` 粘连形态（无独立 To do 行时锚到 Init 后）。
 4. Tab 缺条目 → 补进对应 Tab，链最终目标页（不链重定向）：
@@ -82,8 +74,8 @@ uv run python src/tools/series_nav_audit.py
    - 多行结构：季/章行在前（含当前位加粗），内容行在后；
    - zh 未搬运的条目用 HTML 注释暂存（`<!--暂未搬运--><!--|[[…]]-->`；
      搬运到位后由 tab-sync 自动去注释并改指终态标题，无需人工跟进）。
-5. en 合并/拆分调整 → 跟随：拆分组核验见工具第 2 项，Tab 同步改链。
-6. 复跑审计工具至未覆盖清零。
+5. en 合并或拆分后核对拆分组与 Tab 指向，涉及移动、删除或批量编辑先确认授权。
+6. 复跑审计，确认未覆盖、缺自身条目、拆分失配均为零且退出码为 0；单列 N/A 与仍待人工裁决的例外。
 
 ## en 侧数据特点（实测）
 

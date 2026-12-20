@@ -1,13 +1,60 @@
 # wiki 侧结构（zh 站）
 
-- **伪命名空间**：没有注册自定义 namespace，文章页靠标题前缀分类（全在主空间）。登记前缀的唯一权威清单是 `user-fixes.py` 的 `PSEUDO_PREFIXES`：`角色:`、`术语:`、`小说:`、`漫画:`、`动画:`、`游戏:`、`音乐:`、`设定集、画集:`（`存档:` 已于 2026-08-15 随存档页全删退役——P7，语录内容迁入 Module:NekoQuote 月表）。**收录范围 2026-08-09 起对齐 en 站**（此前是 es 与 en 的并集）：54 个 `声优:` + 8 个 `制作人员:` + `动画:异世界四重奏`（en 均无对应条目）及其 2 个 /猫语子页全部删除，56 处链入改指维基百科（zh>en>ja；Fandom 无 zh 维基 interwiki 前缀，`[[wikipedia:zh:X|..]]` 经 en.wikipedia 301 跳转、渲染为普通蓝链；2026-08-18 全站外链审计后把有 zh 条目的 16 处 en/es 链接（15 个目标）升级为 zh，剩 5 处无 zh 条目保持 en），零引用的 Infobox seiyu/staff、Twitter、MG 与 5 个空分类一并删除，两前缀自 Module:Title 与本清单同步取消登记。前缀只认简体：Module:Init 按简体前缀自动分类，繁体前缀不会入分类；繁体前缀页（`小說:`/`術語:`）已于 2026-07-31 清零（当时仅剩 4 个零链入重定向，已删除）。原 `特典:` 前缀已废（唯一页面 `特典:劇場前惡意` 已移入 `小说:` 并留重定向）；英文前缀页（`Re:`、`Sword Demon Love Story:` 等）是待整理的搬运残留。改前缀 = 移动页面，走 bot 而非手动。前缀审计可跑 `src/tools/scan_title_prefixes.py`。
-- **页首模板**：`{{Init}}`（`{{#invoke:Init|main}}`，Tab 系统初始化，几乎每篇文章都有）+ `{{To do}}`（归入 `Category:待修撰`，大部分文章常态携带，不是积压事故）。`/图库` 子页由 bot 自动同步、无需人工整理，**不带** `{{To do}}`（2026-07-31 批量移除）。`/猫语` 子页由关键词查询生成、无可修改内容，同样**不带** `{{To do}}`（2026-08-16 批量移除，200 页）。**同步配对机制**：re0_gallery 经 /图库 页的 en 链接 `iterlanglinks` 找 en 图库并整段覆盖——**摘掉 en 链接即退出自动同步**（无 en 链接的图库页：角色：維格·阿德加德/图库、角色：沃尔夫/图库——后者 2026-08-08 摘链恢复为 Wolf 专属内容，此前被 Salum 图库覆盖过，见跨语言链接条）。新搬运页另有 `[[Category:新搬运待整理]]`（`src/scripts/re0_transferbot.py` 页首机制），人工整理后摘除——该分类是真实待办队列。页首顺序固定：`{{Init}}` → `{{To do}}` → `{{Tab/...}}`（部分页才有）→ 其他内容。
-- **模板体系**：`Tab/*` 子页族（每部作品一套页面顶部标签，配 `{{Tab}}` 使用；系列条目随 en 新增/合并/拆分的同步流程与审计工具见 series-nav-sync skill）；信息框统一 `Infobox X` 命名（X 小写英文）：book/character/anime/music/bd/game/event/battle 共 8 个（seiyu/staff 已于 2026-08-09 随声优/制作人员条目删除而删除，见伪命名空间条；更早 2026-07-29 由 Anime/Seiyu/Music/Re:Zero BD/Staff/Re:Zero Game 改名而来，en 同名的 4 个旧名由 jobs 模板替换接管；未用的 album/episode/item/location/quest 与母版 `Infobox` 已于 2026-07-28 删除）；注音族 `Ruby-zh-ja`（中日双语 ruby）/`R`/`Ruby-ja`（零引用的 Ruby-zh-b/zh-p 与 R/ja 已于 2026-07-28 删除）；`QUOTE`（页首引语 + voice 音频）。全站模板索引在 wiki 的 `ReZero Wiki:模板`，模板信息分层（wiki/仓库各存什么）、盘点数据与技术约定见 `docs/templates.md`。
-- **导航**：`MediaWiki:Wiki-navigation` 内容为 `{{#invoke:Wiki-navigation|main}}`——wiki 上的 Module:Wiki-navigation 用 `mw.title.getContent` 实时读取 `Project:Wiki-navigation` 并按历史 re0_nav.py 的规则编译（非 `*` 行丢弃、层级 +3、词干剥 `[]`、裸词干补 `|`）。2026-08-16 由 bot 定期编译任务换装（实测 #invoke 在该消息中生效，展开输出与原编译产物逐字节一致；templatelinks 已登记 Project 页依赖，源页编辑会使消息解析缓存失效）。**模块返回值不会被二次展开模板**（expandtemplates/action=parse 均实证）——导航源里写模板会原样漏出，须直接写展开后的内容。验证渲染改动要登录后查看：Fandom 对未登录用户的缓存刷新慢，匿名视图可能长期是旧内容。原脚本 `scripts/re0_nav.py` 已删除（git 历史可查）。
-- **导航简繁转换（Custom-nav- 消息）**：导航显示文本一律写成 `[[目标|Custom-nav-<英文 key>]]`（裸标签直接 `Custom-nav-<英文 key>`），显示值按**界面语言（uselang，与 ?variant= 无关——variant 只转页面正文）**取 `MediaWiki:Custom-nav-<key>/zh-hans` / `/zh-hant`；缺 hant 时自动 fallback 到 hans 内容（2026-08-16 全量迁移完成：975 个 key，同日加 nav- 前缀以区分用途——系统消息惯例；一次性脚本在 `src/oneoff/nav_custom_*` 与 `nav_prefix.py`）。约定：hans 值**不包**保护标记——fix:translation 的 generator_more 含 mediawiki 命名空间，译名归一会自动修正；hant 值包 `<!--as-is-->…<!--/as-is-->` 注释对防被归一成简体，由繁体使用者维护。key 惯例取 en 站条目名（结构性标签拟名），`/ `需消毒为 ` - `（否则被子页化）。导航片段缓存独立于页面缓存：purge 消息页或内容页都不立即刷新（实测），等其 TTL 自愈。写法约定同步在 Project:Wiki-navigation 页首「简繁转换」节。
-- **子页后缀**：注册点是**两处**，改动必须同步——`Module:Title` 的 `suffixes` 数组（Init 分类与 Tab 探测的数据源）+ `Template:Tab/Content` 的 前缀×后缀 分类矩阵（一个后缀 = 一整行 13 个分类）。现有后缀：关系/梗概/图库/猫语/语录/改动/攻略/短篇。`梗概` 对应 en /Synopsis，**仅用于 en 确有 /Synopsis 子页的条目**（作品页 + 少数角色）。角色生平（en 主页面 `==History==` 章节的内容）不拆子页，作为主页面的 `== 经历 ==` 章节——2026-09-23 结构调整：15 个无 en /Synopsis 对应的 `角色:X/梗概` 已并回主页面并删除子页（子页无 en 对应，会被 LLM 翻译管线标记为 zh 原创而退出自动更新）；History 章节译名规则（角色→经历、术语→历史）与全部章节名映射由 user-fixes 承担（唯一权威，wiki 侧不另存清单）。非译自 en History 的 zh 原创梗概子页（璞可/沃尔夫，游戏剧情）保留不动。`攻略` 语义是**玩法数值数据**（在用实例：`游戏:INFINITY/攻略`），不是剧情路线——en 的 /Routes 类内容无对应后缀（2026-08-08 裁决：不为单个条目新增矩阵行，`游戏:Lost in Memories/梗概` 保持 en /Synopsis+/Routes 合并，是全站唯一的多对一例外）。
-- **跨语言链接**：页尾语言链接块按 de/en/es/fr/pl/pt-br/ru/uk 字母序。**审计的正确方式**（用户定，`src/tools/audit_langlinks.py`，只读）：en→zh 映射 = 遍历 en 主空间每个非重定向页 → zh 同名页 → 最终重定向目标（transferbot 保原名搬运、人工移到中文名留重定向的链路保证同名页存在）；zh→en 映射 = 全页**源码**扫 `[[en:...]]`（不用 langlinks 派生表——派生表可与源码不一致，见 wiki-access skill 实测坑）；双向比对。2026-08-08 首跑+修复后复跑：1852 en 正文页全部有 zh 同名页（未搬运=0），1850 一致；剩余例外均为裁决后的有意状态：首页用 `[[en:]]` 空目标特例（脚本不匹配此写法，会恒报 missing）、游戏:Lost in Memories/梗概 是 en /Synopsis+/Routes 两页合并（链接取 Synopsis，唯一多对一）、沃尔夫与沃尔夫/图库为 zh 原创条目（en 把 Wolf 并入 Salum Pristis 但 zh 不跟随合并，en 链接已摘除——裁决：页面合并/拆分跟随 en，但 zh 编者自行编写的内容比 en 更充实的条目可作为 zh 原创保留）。**子页链接规则**：/梗概 等子页只在 en 有对应子页时存在并带 en 链接（/Synopsis↔梗概 等）；en 无对应子页时 zh 也不设该子页（如角色生平——en 的 History 在主页面章节里，zh 同样在主页面的「经历」章节），也不用 `[[en:X#章节]]` 形式，否则一个 en 条目会被多个 zh 页声称对应。Tab 探测按 `mw.title.exists` 判断子页存在（**重定向也算存在**）——退役子页须删除而非留重定向，否则主页 Tab 条会残留指回自身的页签。角色正史/游戏版本拆分（琉兹本体/复制体、狄加/莎克拉/希蓉的 Game Canon 页）经复查系跟随 en 的既有拆分（en 有 /Game Canon 与 (original)/(copy) 页），1:1 满足。曾修复： Blessing Day en 名重定向错指（Rem-rin's Day→雷姆琳之日）、3 组重复页转重定向（An Ordinary Day / Hansel and Gretel / World Guide）、Star Chanter 重定向页摘链接。补链接只加到最终目标页、并入既有语言链接块的字母序位置。en 子页命名：/Synopsis（=梗概）、/Relationships（=关系）、/Image Gallery（=图库）；en 不收声优/制作人员条目、无 /Quotes 类子页；`/猫语`、`/改动`、`存档:`、`鼠色猫语录` 是 zh 原创无对照。
-- **跨站分类同步**：en 主空间页面的分类由 `re0_category` 任务全量同步到 zh 页面源码（页尾分类行，位置由 cosmetic 归一）。**映射表在 wiki 上人工维护**：`Category:<中文名>` 页加 `[[en:Category:X]]`（主映射、唯一权威），`Category:<X>`（en 名）页挂 `{{Category redirect|<中文名>}}`（交叉校验 + 读者跳转，两者不一致即冲突；分类命名空间只保留与 en 分类同名的软重定向——硬重定向与非 en 名软重定向一律删除）；未映射分类与冲突进报告页 `User:IchiSanNi/cat_sync`（有变更才编辑），含冲突 en 分类的页面整轮保持现状、冲突解除后下轮自动追平，人工建映射后下轮自动生效。扫描快照带 revid，保存以 `baserevid` 防止覆盖扫描期间的新编辑，冲突后重读源码与 registered 分类重算一次。受管集合 = 映射键 ∪ 映射值：**受管分类行不要手动增删**（下轮被改回；改分类 = 改映射页），重复受管行同样触发重写、随重写自动去重（集合比对本身对重复不可见）；不受管源码分类行（新搬运待整理/机翻待校对/人工分类）同步不动；分类行文本由本任务独占改写，translation fix 经 inside 异常整体跳过分类链接（含 `[[:Category:` 链接形式）与 `{{Category redirect}}` 目标——模板化分类名（如 `[[Category:{{Seirei or Elf}}]]`）不登记分类成员，且两任务互相覆盖会形成循环；en 名残留行在映射建立后自动归一为中文名。zh 侧分类改名 = 移动中文分类页 + 改 en 名页的 redirect 目标，下轮成员页源码行由任务全部改写。Init 前缀分类机制保留，分工为 Init 管标题可判定的结构基线、本任务管 en 数据驱动的内容分类：**映射目标属 Init 覆盖集（前缀×后缀矩阵 + 杂项）的分类不写入**，改为逐页检查 registered、缺失列进报告页 `== Init 覆盖缺失 ==` 节（缺失 = 页面未归位/缺前缀，归 re0_move/人工；任务在 move 之前运行，同周期新搬运页会短暂出现一轮，持续存在才需人工）；模板带入的分类（战役/事件/剧集/圆盘等）不写源码行（registered − 源码行去重）。无 `[[en:]]` 链接的页（zh 原创、/猫语 等）不同步。分类树人工维护、大致随 en，只改分类页父分类——页面层成员关系完全由 en 同步复制（eponymous 自动成立：en 术语页自带同名分类，2026-09-30 实测），不照搬 en 树做双重归类（默认 diffusing，参考 WP:Categorization#Subcategorization）。**挂父判定按 is-a 规则**：子分类成员整体（容忍少数例外）可归入父分类才可挂；两个分类相关但非子集关系时在分类页正文互链，不挂父（以上均为 WP:Categorization 条款）。**挂父参照系是 en 树本身**（en 父分类经映射翻译、排除 en 根 `Browse`、多父保留、无映射父回退 `内容分类`）——分类的本质类型来自其主题而非成员构成（成员比例随新条目摆动，主题不会），en 树调整时人工跟随；不按成员类型占比推断。补充审计规则：**成员闭包（含间接）全为同一类型的分类应挂对应「X分类」元节点下**（直接或间接）——该规则按当前成员判定，成员构成变化（如未动画化章节将来混入动画页）在复查时处理；Init 前缀分类属页面类型树，与内容树是两套独立体系，不互相挂接。显式不同步：en 名分类页挂 `[[Category:自动清空分类]]`（复用既有清空惯例），其 en 名源码残留行由任务一律清除（吸收原 cat-image-gallery/cat-relationships 专职清空任务）；en 站 MW 追踪分类（解析器带入、非内容）由脚本内 `TRACKING_CATEGORIES` 豁免（清单= en Special:TrackingCategories 正表，再生成规程见脚本注释）。不同步优先于 interwiki 映射——分类页的 en interwiki 同时是读者导航，语义 1:N 的（如 `图库`↔`Image Gallery`）保留链接但不参与同步。transferbot 与 LLM 翻译管线不处理分类（搬运/翻译时剥除，由本任务下轮补上）。
-- **状态页**：wiki 上 `User:IchiSanNi/jobs` 手工维护，与 `src/jobs/jobs.py` 的任务对应。格式约定（2026-08-14 重整）：任务以列表项呈现（粗体任务名 + 一句话描述），不展示命令行（非维护者不需要）、不记「最后检查于」（易过时）。
+## 标题、收录与搬运
 
-译名表与译名工作流见 `AGENTS.md`；`as-is` 注释对保护机制见 pywikibot-update skill 的 fork 补丁清单。
+- 伪命名空间是主空间的标题前缀，不是自定义 namespace。清单以 `user-fixes.py` 的 `PSEUDO_PREFIXES` 为准；改动须同步 wiki `Module:Title` 的 `prefixes` 和 `Template:Tab/Content` 矩阵。`Module:Init` 按简体前缀归类，繁体前缀不能替代简体登记。审计用 `src/tools/scan_title_prefixes.py`。
+- 收录范围原则上跟随 en（2026-08-09 决策），不因其他语言站收录就增设前缀。声优、制作人员等站外资料优先链中文维基百科，其次英文、日文；`[[wikipedia:zh:X|…]]` 经英文维基百科跳转到中文条目。`特典:`、`存档:` 不作现役前缀。zh 原创例外见下文。
+- `src/scripts/re0_transferbot.py` 比对 en 主空间非重定向标题与 zh 主空间全部标题。zh 同名重定向也算存在；缺失标题若已有 zh 正文通过源码 `[[en:X]]` 声明对应，则建指向该正文的重定向，不重复搬运。新搬正文剥掉匹配的 en 分类行，加入页首、来源链接和 `[[Category:新搬运待整理]]`。后者是人工整理队列，处理后摘除。
+- 改前缀走 bot 移动，不手工替换全站。`src/scripts/re0_move.py` 的 `TITLE_PATTERNS` 管卷、话和子页等整题模式；译名规则归一标题。无前缀的非子页可按 en 登记分类归位，`classify_prefix` 遇消歧义或多命中跳过。目标已存在时留给人工合并。移动通常留重定向，核对联动子页；退役子页另见下文。
+
+## 页首与图库
+
+- 页首顺序：`{{Init}}` → `{{To do}}`（适用时）→ `{{Tab/...}}`（适用时）→ 正文。`Init` 初始化分类与 Tab；`To do` 带入 `Category:待修撰`，不等于未翻译。自动同步的 `/图库` 和查询生成的 `/猫语` 不挂 `To do`。
+- `src/scripts/re0_gallery.py` 从 zh **源码**解析 `[[en:...]]`，不用 `iterlanglinks`。**摘掉 en 链接即退出图库同步**。例如沃尔夫的图库保留专属内容，不跟随 en 合并页的图库。
+- 常规按顺序替换 `<gallery>`。数量不一致时，仅在双方各有一个字面 `<tabber>` 块时才尝试整体替换该块，复核仍不一致则跳过；不会整页照抄。之后另做 cosmetic 规范化，核对 diff 时注意区分。
+- 系列导航用 `Tab/*` 与 `{{Tab}}`，增补与合并、拆分按 **series-nav-sync** 审计。信息框用 `Infobox X`（X 小写英文），搬运映射见 `src/jobs/jobs.py` 的 `_template_replacements`。模板索引在 `ReZero Wiki:模板`，注音可查 `Ruby-zh-ja`、`R`、`Ruby-ja`，页首引语与语音见 `QUOTE`。参数与文档约定见 `docs/templates.md`。
+
+## 站点导航
+
+- `MediaWiki:Wiki-navigation` 用 `{{#invoke:Wiki-navigation|main}}`。`Module:Wiki-navigation` 通过 `mw.title.getContent` 读取 `Project:Wiki-navigation`，只处理 `*` 行，层级加 3、词干剥 `[]`、裸词干补 `|`。维护源页，无需再跑编译脚本。
+- 2026-08-16 实测：消息登记了对源页的依赖，但模块返回值不会二次展开模板，源页要直接写展开后的内容。验收先核对源页和展开结果，再登录查看实际导航；匿名视图可能仍是旧缓存。
+- **导航简繁转换（Custom-nav- 消息）**：导航显示文本一律写成 `[[目标|Custom-nav-<英文 key>]]`（裸标签直接 `Custom-nav-<英文 key>`），显示值按**界面语言（uselang，与 ?variant= 无关——variant 只转页面正文）**取 `MediaWiki:Custom-nav-<key>/zh-hans` / `/zh-hant`；缺 hant 时自动 fallback 到 hans 内容（2026-08-16 实测）。约定：hans 值**不包**保护标记——fix:translation 的 generator_more 含 mediawiki 命名空间，译名归一会自动修正；hant 值包 `<!--as-is-->…<!--/as-is-->` 注释对，防止触发别名替换，由繁体使用者维护。key 惯例取 en 站条目名（结构性标签拟名），`/ `需消毒为 ` - `（否则被子页化）。导航片段缓存独立于页面缓存：purge 消息页或内容页都不立即刷新（实测），等其 TTL 自愈。写法约定同步在 Project:Wiki-navigation 页首「简繁转换」节。
+
+## 子页与跨语言链接
+
+- 新增后缀须同步 `Module:Title` 的 `suffixes`（Init 分类与 Tab 探测）和 `Template:Tab/Content` 前缀×后缀矩阵的对应行。涉及搬运标题时也核对 `re0_move` 的后缀映射。`/Synopsis`、`/Relationships`、`/Image Gallery` 分别对应 `/梗概`、`/关系`、`/图库`。
+- 翻译子页只对应 en 实有子页，不用 `[[en:X#章节]]` 把多页指向一个 en 条目。角色生平留在主页面「经历」章节；`History` 在术语页译作「历史」，章节名映射见 `user-fixes.py`。Tab 通过 `mw.title.exists` 探测子页，重定向也算存在。退役子页留重定向会造成指回主页面的页签，应先核对链入与删除授权。
+- en 合并、拆分一般跟随；已有更完整的 zh 原创内容可保留。沃尔夫与其图库不挂 en 链接（en 并入 Salum Pristis）；璞可、沃尔夫的游戏剧情梗概是原创例外。`/猫语`、`/改动`、`鼠色猫语录` 不要求补 en 对照。
+- `/攻略` 指玩法数值数据（如 `游戏:INFINITY/攻略`），不是剧情路线。`游戏:Lost in Memories/梗概` 合并 en `/Synopsis` 和 `/Routes`，只链 `/Synopsis`；不为这个例外增加后缀。
+- 语言链接只加到最终正文页，按语言码字母序并入页尾块；子站清单见 `families/re0_family.py`。改语言范围时核对脚本内的语言码匹配，如 `re0_category.LANGLINK_LINE_RE`。
+- 只读审计 `src/tools/audit_langlinks.py`：en 非重定向页 → zh 同名页 → 最终目标，与 zh 源码首个匹配的 `[[en:...]]` 双向比对，不用派生 `langlinks` 表。脚本另列带 en 链接的重定向，标题对账不等于每页都有正文。2026-08-08 复核的 1852 个 en 正文页中，1850 个一致；首页的空目标 `[[en:]]` 不被正则识别，另一个例外是上述合并页。新结果须重新核实，不把历史例外当作通用豁免。
+
+## 跨站分类同步
+
+`category` 任务运行 `src/scripts/re0_category.py`。它读取 zh 主空间非重定向页的源码、版本和登记分类（`prop=categories`），按源码首个匹配的 en 链接查询 en 最终目标的登记分类。源码里没有分类行不代表没有分类，信息框等模板也能带入分类。
+
+### 映射、排除与冲突
+
+- 映射权威是 zh `Category:<中文名>` 上的 `[[en:Category:X]]`。zh 的 `Category:X`（en 名）用 `{{Category redirect|<中文名>}}` 做读者跳转和交叉校验。分类重定向只保留 en 同名软重定向；硬重定向、非 en 名软重定向另核链入和删除授权。
+- 单页声称多个 en 分类、同一 en 分类被多页声称或软重定向指向不一致，均视为冲突。**en 分类列表中含冲突项的页面整轮不改**。未映射、冲突、缺失或孤立的软重定向提示见 `User:IchiSanNi/cat_sync`，报告内容有变才更新。修好映射后下轮重新计算。
+- 不同步项：en 名分类页挂 `[[Category:自动清空分类]]`，或属于脚本内 `TRACKING_CATEGORIES`（再生成依据见脚本）。排除优先于映射，残留的相应分类行会被清理。即使语义不是一对一（如 `图库` ↔ `Image Gallery`），仍可为读者保留跨语言链接。
+
+### 页面改写边界
+
+- 受管名称为有效映射的键与值。**不要手工增删受管成员行**。任务按映射重算、去重并清除排除项，匹配独占一行的分类声明；`[[:Category:X]]` 是内联链接。`fix:translation` 跳过分类链接与 `{{Category redirect}}`，避免与同步任务互相覆盖。
+- **没有匹配的 en 链接**时按空分类列表计算，仍可删除受管行和排除行。**有链接但 en 页缺失或无可用快照**时警告并跳过整页。不要靠摘链保留受管分类。
+- Init 覆盖集从 wiki 的 `Module:Title`、`Module:Init` 解析，命中时不补源码行，只检查登记分类，缺失进报告的「Init 覆盖缺失」。`category` 早于 `move`，新页可能在归位前短暂出现，持续缺失再排查。其余分类用「已登记集合 − 源码分类集合」估算模板带入项，不额外写这些行。
+- 保存成员页以快照 `baserevid` 防覆盖；编辑冲突时重读 zh 源码、版本和登记分类，重算一次。zh 分类改名要同步处理中文分类页、en 名软重定向目标和原名残留；旧名移出受管集合后不能指望任务自动清掉。
+- `category` 不改既有非受管、非排除行（如新搬运待整理、机翻待校对和人工分类），也不能替其他任务恢复已丢的这些行。搬运剥除 en 分类行；LLM 整页发布的 zh 分类保留问题见 `docs/todo.md`。
+
+### 分类树
+
+分类页挂父由人工维护，不把 en 的整条祖先链抄到成员页。以 en 树和主题为参照，翻译已映射父节点，排除根 `Browse`，保留多父，无映射父时回退 `内容分类`。按 is-a 关系判断：成员整体可归入父类（容许少数例外）才挂父，仅相关则在正文互链。不要按当前成员类型占比推断主题。
+
+复查时另看成员闭包（含间接成员）：全为同一类型的分类应直接或间接挂在对应「X分类」元节点下；成员构成变动后重新判断。Init 前缀分类属页面类型树，不与内容树互挂。
+
+## 状态页与其他入口
+
+`User:IchiSanNi/jobs` 手工维护，与 `src/jobs/jobs.py` 的任务对应，不是运行监控。用粗体任务名和一句话描述，不列命令行或「最后检查于」。
+
+译名维护见 `AGENTS.md`；`as-is` 的适用范围见 `docs/pywikibot-scripts.md`，fork 实现见 **pywikibot-update**。

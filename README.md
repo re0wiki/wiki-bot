@@ -19,20 +19,22 @@
 - **Python**：最低 3.14；解释器版本由 `.python-version` 选定，用 [uv](https://docs.astral.sh/uv/) 安装依赖：`uv sync`
 - [机器人密码 | Re:从零开始的异世界生活 Wiki | Fandom](https://rezero.fandom.com/zh/wiki/Special:BotPasswords)
 - **用户配置文件**
-    1. [user-config.py#L17](./user-config.py#L17)（账号名，默认 IchiSanNi）
+    1. 在 [user-config.py](./user-config.py) 的 `usernames["re0"]` 中设置 `zh` 账号（默认 IchiSanNi），外站匿名读取。
     2. 同目录下创建 `user-password.py` 并填写，格式为 `('<UserName>', BotPassword('<BotName>', '<BotPassword>'))`
-- **语录同步**（可选，循环任务 `nekoquote` 用）：FxTwitter v2 采集无需密钥；自动翻译需根目录创建 `secrets.json`，格式 `{"llm": {"kimi": {"base_url": ..., "api_key": ..., "model": "k3.1-pro"}}}`。未配置时新推先以日文上线、配置后自动补译，不影响其他任务。
+- **语录同步**（可选，循环任务 `nekoquote` 用）：FxTwitter v2 采集无需密钥；自动翻译需根目录创建 `secrets.json`，格式 `{"llm": {"kimi": {"base_url": ..., "api_key": ..., "model": "k3.1-pro"}}}`。未配置时新推先以日文上线；配置后，在有新推或有未完成任务、再次进入翻译阶段时补译本地待译记录。仅更改配置不会触发全链。
 - **Hermes agent 使用本仓库时**：在仓库目录跑一次 `hermes skills trust`，启用 `.agents/skills/` 下的 project-local skills（读写配方、审计 SOP 等流程知识）。
 
 ## Usage
 
-- 循环执行全部维护任务（常驻）：`uv run python main.py`（加 `-s` 为模拟运行，不写 wiki）；执行任务：`uv run python main.py <任务名或编号>...`（可传多个依次执行，`-h` 查看完整列表，任务名稳定、编号随插入平移）
+- `uv run python main.py -h` 查看任务。`uv run python main.py <任务名或编号>...` 按指定顺序执行；任务名稳定，编号随列表调整。
+- `uv run python main.py` 不指定任务时循环执行全部维护任务，包含正式写入。
+- 仅对支持模拟的任务加 `-s`，例如 `uv run python main.py move fix:translation -s`。**不要用 `main.py -s` 或 `main.py nekoquote -s` 做只读检查**：语录任务仍可能更新本地状态、调用翻译服务并向 wiki 发布。
 - 所有 pywikibot 自带脚本也可直接用：`uv run python pwb/pwb.py <script> ...`，参见 [pywikibot/scripts at master · wikimedia/pywikibot](https://github.com/wikimedia/pywikibot/tree/master/scripts#readme)
 
 ## Status
 
-当前运行状态见 [User:IchiSanNi/jobs](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/jobs)。
+维护任务说明见 [User:IchiSanNi/jobs](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/jobs)（手工维护，非实时运行监控）。
 
 ## For AI agents
 
-仓库结构、译名维护工作流等见 [AGENTS.md](./AGENTS.md)；流程型知识（wiki 读写配方、模板审计、系列导航同步、pywikibot 更新、语录收录）在 [.agents/skills/](./.agents/skills/)（project-local skills，任意 agent 可直接读文件）。
+维护约束和工作流入口见 [AGENTS.md](./AGENTS.md)，项目技能位于 [.agents/skills/](./.agents/skills/)。
