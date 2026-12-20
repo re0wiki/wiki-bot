@@ -216,6 +216,13 @@ r = http.request(site, uri, method="POST",  # 复用 pywikibot 已登录会话
 - **限速（Fandom 已接入 Cloudflare）**：`user-config.py` 必须保持 `minthrottle >= 0.25`、`put_throttle >= 2`（当前 0.25/2）。读侧：单连接全速（RTT 锁死 ~3.8 req/s）3000 请求零 429，0.25 已处拐点、再低不会更快；写侧真正瓶颈是 MediaWiki 编辑限速（user 组 40 次/分，查 `userinfo?uiprop=ratelimits`），2s → 30 次/分。失速会被 Cloudflare 429 且 `Retry-After` 高达数千秒、pywikibot 无条件睡满（`maxthrottle` 管不住）。治理方式是不触发 429（配置限速），明确不给 fork 打 `retry_after` 钳制补丁。根因考据与「何时绕开 pywikibot」见 `docs/cloudflare-429.md`。
 - **批量编辑模式**（同一变换改多页）：优先 pywikibot（pagegenerators 扫描 → 本地分析出候选 → 循环 `save(bot=True)`）；裸 API 路线为备选：① 全量扫描（`list=allpages` + `prop=revisions` 取原文和 revid）→ ② 本地分析出候选清单 → ③ 循环编辑：login → csrf token → edit 带 `baserevid` 防冲突、`bot="1"` 抑制通知，写间隔 ≥1.5s（MediaWiki 编辑限速 user 组 40 次/分）。扫 28K+ 页用 `aplimit=max`（500）分批，勿逐页请求。
 
+## 译名批次对账
+
+1. 在仓库根目录用 `terminal` 跑 `uv run python main.py move fix:translation -s`，将完整 stdout、stderr 合并保存为独占的 UTF-8 日志（重定向 `> logs/dry.log 2>&1`，各阶段使用不同的新文件）。确认进程成功，独立检查移动清单、碰撞与跳过项。模拟移动不改变后续替换读到的标题。
+2. 用 `uv run python src/tools/audit_translation_log.py logs/dry.log` 核对正文。只接受与本次意图一致的替换；逐项看 `by_target` 和实际 diff，复核 `kana_pages` 中的日文引文及纯汉字原文，需保护时按 AGENTS.md 处理后重新干跑。`partial_hunks` 列出段头范围大于可见行对的片段，回查上下文，不把日志当成完整页面。
+3. 正式执行须单独获准。执行后重跑同一模拟命令，用 `uv run python src/tools/audit_translation_log.py logs/dry.log --applied logs/apply.log --verify logs/after.log`。每个已核实的移动追加一个 `--move '旧标题' '新标题'`。对照相同版本的规则、逐页增删内容、保存回执和复跑范围；失败时先核实已写入的页面，不盲目重跑正式任务。
+4. 脚本只审每份日志中唯一的 `fix:translation` 任务，按当前规则回放可见行。`changed_pages` 是页面数，`line_pairs` 是差异行对，`replacements` 是逐次实际改写（同一行可多次，分阶段规则分别计）；不要从摘要去重后的词对数推算次数。跨行保护或不可见上下文须另核。标题移动另查复跑零剩余，并回读新标题、重定向和需保护的引文。
+
 ## MediaWiki Conversiontable
 
 - 自定义转换规则只解析 `-{ ... }-` 块；块外的说明/HTML 不影响规则加载。规则目标（`=>` 右侧）里的 `<!--as-is-->…<!--/as-is-->` 注释对用于保护繁体目标不被 bot 译名归一——注释随转换结果透传为惰性 HTML 注释，不可见、不影响转换（2026-08-22 实测）；简体键名保持裸写，随译名任务自动更新。

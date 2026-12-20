@@ -69,6 +69,8 @@ pywikibot 自带脚本（movepages/add_text/delete/listpages/category/template �
 4. 模板条目（如 `{{Elf}}`）不生成名字规则（name 含 `{{` 自动排除），正文归一由 `translation_manual` 结构规则处理。
 5. 写替换规则正则（translations.py 的 guard 写法、user-fixes 的作用域正则）当心三处解析坑（2026-08-11 fix:para 死行删除规则实证）：`\{\{}` 不是 `{{`——`\}` 也是字面量，该写法匹配的是三字符 `{{}`，正确写法是 `(?!\{\{)`；DOTALL 下值匹配用 `.*` 会吞到文末，行值一律 `[^\n]*`；参数名/等号两侧的空白用 `[ \t]*` 不用 `\s*`——`\s` 含 `\n`，遇空值行（如 `|Next = ` 独占一行）会把下一行吞成值。验证这类规则必须断言 diff 只删目标行（仅看 `new != text` 会漏掉截尾事故）。
 
+批量上线按 `move` → `fix:translation` 顺序干跑、审查、获准后执行并复跑。日志用 `src/tools/audit_translation_log.py` 离线逐页对账，命令和核对口径见 `.agents/skills/wiki-access/SKILL.md`「译名批次对账」。
+
 ## 新增自动化：进 fix 表还是单建脚本
 
 进 `user-fixes.py`（replace 任务）需**全部**满足；任一不满足即单建脚本：
