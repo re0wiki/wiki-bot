@@ -34,9 +34,9 @@
 改分类 = 改 wiki 上的映射页。zh 侧分类改名 = 移动中文分类页 + 改 en 名页的
 redirect 目标，下轮本任务把成员页源码行全部改写为新名。
 
-不做：分类树组织（人工大致随 en，见 docs/wiki-structure.md）；transferbot 与
-LLM 翻译管线不处理分类（搬运/翻译时剥除，由本任务下轮补上，留一笔编辑记录
-便于观察运行状态）。取数依赖 en prop=categories 派生表（en 分类多由模板带入，
+不做：分类树组织（人工大致随 en，见 docs/wiki-structure.md）；搬运与翻译不引入
+en 分类行。翻译保留 zh 原分类，由本任务按映射更新受管行。
+取数依赖 en prop=categories 派生表（en 分类多由模板带入，
 扫源码无效），单页取数失败/缺失时保持该页现状不删。
 """
 

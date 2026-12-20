@@ -15,8 +15,9 @@ refresh（重建选页队列）→ prepare（选页、机械转换备料）→ a
 - **refresh**：全量重建 `.cache/llm_translate/queue.json`，按编辑时间与同步标记排序。
 - **prepare**：先处理遗留工作文件，再从队列选页，拉取 en 源码与版本、zh 现文与版本，生成骨架和 `.cache/llm_translate/work/` 下的备料。**不是只读命令**：会移出重定向、回写队列，并可能在正式条目上自动打标记（无 en 源或 en 仅标题骨架）。
 - 有候选时，脚本将完整骨架、zh 现文、译名线索和本文件的 agent 规则写到 stdout。正常执行不必重复读工作文件；输入缺段时核对工作文件和实际注入内容，不凭残缺输入发布。脚本未截短两份正文不代表调度器和模型一定能接收。2026-09-12 的 1648 页样本中，en 正文与 zh 现文合计约 p50 3k、p90 21k、p99 78k、最大 226k 字符。
-- **agent**：以骨架为基础产出整页新源码，裁决并登记表外专名。成稿写入 `work/<slug>.new.txt`；同步标记与机翻待校对分类由 publish/republish 机械处理。
-- **publish**：拒绝去除框架、分类与标记后无正文的成稿（Quote、Infobox 等内容模板计为正文）；对 agent 新源码做基线比对（wiki 最新源码 ≠ prepare 时 zh 现文即响亮中止）、登录校验，以标准摘要（`std_summary`）和刚核验的 live revid 作为 `baserevid` 保存，并在正文末机械挂 `[[Category:机翻待校对]]`（已挂不动、有分类段则并入）与打同步标记——摘要、分类与标记不再经 agent 之手。保存成功后，meta 记录实际发布 revid 与提交文本的 SHA-256，供受控修正核验。
+- **agent**：以骨架为基础产出整页新源码，裁决并登记表外专名。成稿写入 `work/<slug>.new.txt`，不写分类与同步标记。
+- **publish**：拒绝去除框架、分类与标记后无正文的成稿（Quote、Infobox 等内容模板计为正文）；比对最新 zh 源码与 prepare 基线，核对执行模型和登录账号，以标准摘要（`std_summary`）和刚核验的 live revid 作为 `baserevid` 保存。保存成功后，meta 记录实际发布 revid 与提交文本的 SHA-256，供受控修正核验。
+- **分类**：`split_categories` 分离独占一行的归类声明（含简繁命名空间、排序键），不把 `[[:Category:X]]`、注释或 nowiki 里的示例当作分类。嵌套或无法独立拆分的归类停止核对。备料保留完整 `.zh.txt`；首次发布和修正都丢弃成稿分类，按这份 zh 基线逐行重建分类段，仅将机翻待校对保留首条或缺时补一条。分类段放在标记和语言链接前。`re0_category` 另按映射更新受管行，不能恢复人工分类或新搬运待整理。
 - **republish**：done 失败后的受控修正入口。仅当 wiki 的 revid 与文本哈希仍等于 meta 记录的上次发布稿时，才以该 revid 为 `baserevid` 保存修正并更新发布元数据；任何发布后漂移都中止。无发布元数据的 WIP 拒绝重发布，先按错误提示用 done 或重备流程恢复。
 - **done**：对 wiki 只读——以 prepare 时的 zh 现文与骨架为基线做事后机械核验（标记/页首/语言链接尾块/内链/模板/分类），通过即清场完成。脚本对 wiki 的内容写入统一走 publish/republish；skip/auto-skip 只做机械打标记。
 
@@ -24,7 +25,7 @@ refresh（重建选页队列）→ prepare（选页、机械转换备料）→ a
 
 `convert_en_body` 把 en 正文离线转成 zh 半成品骨架，本地复刻 replace.py 的应用路径（fix 表规则不经 wiki、不碰沙盒）：
 
-1. `split_en_body` 剥离 en 框架：明确的页首/页尾框架模板行（Construction、Parent Tab、References 与 Navbox/Navigation 系；Quote、Infobox 等内容模板保留）、页尾分类/语言链接、页尾 `==Navigation==` 导航区（zh 系列导航由 Tab/* 承担）；
+1. `split_en_body` 剥离 en 分类行、明确的页首/页尾框架模板行（Construction、Parent Tab、References 与 Navbox/Navigation 系；Quote、Infobox 等内容模板保留）、页尾语言链接和 `==Navigation==` 导航区（zh 系列导航由 Tab/* 承担）；
 2. 模板名映射（`src/jobs/jobs.py` 的 `_template_replacements`，唯一事实源）；
 3. `cosmetic_changes` 本地复用（`CosmeticChangesToolkit` 以真实页名的惰性 Page 构造，不拉取内容）：标题等号内侧空格归一（`cleanUpSectionHeaders`，fix:heading 的前置）、列表空格、空段清理等，与循环任务同套件同语义（`ignore=METHOD`）；
 4. fix 表规则依次应用：para（参数名归一 + 多语言堆积拆分）→ heading（标题归一）→ date（日期 ISO 化）→ misc（间隔号/引号等）→ anti-ve（prose `<br>` 转段落；模板内受例外保护）；随后按 zh 标题前缀分派 heading_char/heading_term（`==History==` 章节名：角色页→经历、术语页→历史，wiki 侧由 fix 的 `-cat` 限定同一作用域）；
@@ -70,16 +71,16 @@ prepare 的 walk 逐页读 zh 源码解析标记（源码本来必读）：
 **遗留工作（WIP）**：队列存在时，`prepare` 在选页前按 `work/*.meta.json` 查 zh 最新修订，依次处理：
 
 1. 页面已删除、版本仍是备料基线或最新编辑来自其他账号：清除旧备料。这不代表有人复核过译文，也不保证本次重新选中该页。
-2. 本账号有新编辑且恰有一个与备料 en 版本匹配的标记：即使摘要不匹配，也补跑 `verify_edit`。通过才清场，失败保留现场。
-3. 其余本账号新编辑：摘要以 `SUMMARY_PREFIX` 开头却缺少唯一匹配标记时停止并保留现场；否则当作非管线编辑清场。改摘要前缀会影响历史异常的识别，见 `docs/todo.md`。
+2. 本账号的管线编辑：用 `PIPELINE_SUMMARY` 识别稳定前缀和历史格式。摘要与唯一同步标记都必须匹配备料 en 版本；内容发布还须通过 `verify_edit`。只打标记的 skip 不算翻译。核验失败保留现场。
+3. 其余本账号编辑即使沿用了页面上的标记也不算管线发布。已有发布记录时保留现场核对，否则清除旧备料重备。
 
 ## agent 规则（prepare 注入）
 
-本节由 prepare 原样注入 agent prompt（唯一事实源——cron prompt 不复制本节，改 agent 规则只改这里）。agent 只做翻译与裁决；基线比对、登录校验、编辑摘要、机翻待校对分类与同步标记全在 publish/republish 脚本内。
+本节由 prepare 原样注入。只在生成译文的同一 Hermes 会话中发布或修正，不接手别的会话的成稿署名。发布脚本自行核对主循环调用记录；无法确认唯一模型时停止并报告，不用默认模型代替。
 
 1. 以骨架（`{slug}.conv.txt` 内容已全量注入）为基础产出整页新源码，写入 `.cache/llm_translate/work/<slug>.new.txt`，然后 `uv run python src/tools/llm_translate.py publish <slug>` → `done <slug>`。publish 基线不通过（wiki 最新源码 ≠ prepare 时 zh 现文）即中止本轮，报告中说明即可，下次选中时以最新状态重备。done 失败按其输出修正：publish 已成功后的内容问题改 new.txt 后运行 `republish <slug>` 再 done；republish 报告发布后漂移即停止，不覆盖其他编辑。反复失败保留工作文件并在报告中说明。
 2. 页首：`{{Init}}`/`{{To do}}`/`{{Tab/...}}` 等行首模板块原样保留；唯一允许的改动是清理 `{{To do}}` 参数中的翻译类标注——K3 标注段与「本页翻译结果不准确…重新翻译」「AI翻译，待校对」等翻译任务类标注段按「；」分段丢弃，清空则还原裸 `{{To do}}`；**其他参数**（如「列表格式待整理」「内容待补充」）原样保留，裸 `{{To do}}` 不动（其 `Category:待修撰` 归入是队列数据源）。
-3. 正文 = 翻译后的骨架。en 侧明确的框架模板、页尾分类/语言链接、`==Navigation==` 导航区已被 prepare 剥离，不带回（结构分类由 Module:Init 带入，受管内容分类由 re0_category 同步，系列导航由 Tab/* 承担）；`[[Category:机翻待校对]]` 与同步标记由 publish/republish 挂载——新源码不写分类、不写标记。页尾 zh 现文的语言链接行原样保留（不增删、不改目标）。
+3. 正文 = 翻译后的骨架。不要带回 en 框架、分类、语言链接和导航区。成稿不写分类、不写标记；publish/republish 从 zh 基线恢复原分类，补齐并去重机翻待校对，再打同步标记。保留 zh 页尾全部语言链接行，顺序和目标逐字不变（包括原来夹在分类行之间的语言链接）。
 4. 内链已解析为 `[[zh 最终目标|原显示文字]]`：只翻译显示文字，不碰目标。解析失败的（en 有 zh 无）保留 en 原名并在报告中列出。
 5. 翻译：prose 段落、参数里的英文散文值、内链显示文字、未归一的标题；引号用「」；专名用注入的已裁决译名与 wiki 通行译名（残留别名由主循环 fix:translation 兜底）。骨架里含中文的 zh 策展内容（信息框合并保留的字段等）原样不动。zh 现文有而 en 没有的原创段落：质量良好的保留，质量低下的舍弃（可从页面历史恢复），报告中说明取舍。拿不准骨架转换时对照 `{slug}.body.en.txt`（en 原文）；`{slug}.zh.txt` 仅供原创段落裁决核对。
 6. 仅当 en 无增量（对照 en 全文判定，含发售日期/封面/出处等字段——zh 已是中文不代表无增量）且 zh 无英文残留时才不改正文，只打同步标记：`skip <slug> "en 无增量"`，然后直接进报告步。
@@ -99,22 +100,24 @@ prepare 把 en 正文里的 `[[wikilink]]` 批量解析成 zh 最终目标（en 
 
 ## 护栏（done 的事后机械核验，不靠 LLM 自检）
 
-1. **标记核验**：zh 页最新编辑必须是本账号，且源码含且仅含一个同步标记、revid 与 meta 的 en_revid 一致——防止「没编辑就记完成」与标记漂移。
+1. **修订核验**：zh 页最新编辑必须是备料后的本账号内容发布，摘要和唯一同步标记所指的 en 版本都须与 meta 一致。
 2. **框架与正文完整性**：真正的页首框架（Init/To do/Tab 系；Quote、Infobox 等内容模板归正文）以 prepare 时的 zh 现文为基线逐行比对，仅 To do 翻译类标注可按规则清理（核验前先从新源码摘除标记行）；语言链接尾块独立逐字比对，目标、数量与顺序均不得变化。去除同步标记、分类、语言链接和真正页首框架后必须仍有正文，空稿拒绝 done。
-3. **白名单**：正文内链目标（按 页面/文件/分类/语言链接 分类）⊆ link_map ∪ 未解析名 ∪ zh 现文已有目标（文件另含骨架出现的，分类另含机翻待校对）；正文模板调用 ⊆ conv 骨架 ∪ zh 现文 ∪ nouns.txt 注入专名的模板值（`Elf = {{Elf}}` 类——注入令译文须使用，白名单必须放行）。另核验 `[[Category:机翻待校对]]` 必挂（漏挂拒绝）。 白名单限制新增，不保证 zh 原有分类行都保留。规则 3 要求成稿不写分类，分类同步只能按映射补受管行，非受管分类仍有丢失风险（见 `docs/todo.md`）。
+3. **分类与白名单**：按 zh 基线重算应有分类行并与线上逐行比对，缺失、新增、排序键漂移或重复挂机翻待校对均拒绝。正文内链目标限 link_map、未解析名与 zh 已有目标（文件另含骨架出现的）；模板限 conv 骨架、zh 现文与 nouns.txt 注入专名的模板值（如 `Elf = {{Elf}}`）。
 4. **失败响亮**：核验不过非零退出，工作文件保留供排查；有发布元数据时改 new.txt 后 republish 再 done，无发布元数据的 WIP 按 republish 的恢复提示处理。
 
 ## 状态与产出
 
-- 选页看同步标记；WIP 恢复还看最新编辑者、版本与摘要前缀。`SUMMARY_PREFIX` 是脚本固定文本，没有从执行会话取得实际模型，不能据此归因或重建可靠的模型清单。它与 NekoQuote 翻译配置无关。
+- 内容摘要以 `LLM: revid ` 开头，模型单列。`execution_model` 按 `HERMES_SESSION_ID` 只读 `$HERMES_HOME/state.db` 中 `session_model_usage` 的主循环调用（`task=''`），排除辅助任务。缺失、多模型或无法核对时拒绝发布。署名表示执行会话记录的模型，不是对任意外来稿件或提供方内部路由的证明。机械打标不署模型，历史摘要不用于推断实际型号。NekoQuote 另有配置。
 - `.cache/llm_translate/`（gitignored）：`queue.json`（选页队列）、`work/`（进行中的工作文件）。表外专名由 agent 当场裁决登记进 `translations.py`（见「agent 规则」节），登记历史在 git log。
 
 ## 运行形态
 
-Hermes cron 的启停、排期与执行模型以实际任务配置为准。profile 中的 `scripts/llm_translate_daily.py` 包装仓库命令：
+Hermes cron 的启停、排期和模型选择以任务配置为准。恢复任务前核对任务是否固定模型及其实际路由，在生成译文的会话内可用 `uv run python src/tools/llm_translate.py model` 只读核对；当前聊天的输出不能代替另一个 tick 的记录。
 
-1. 队列缺失或 `queue.json` 修改时间超过 7 天时尝试 `refresh`。`prepare` 也会更新该时间，不能保证每周全量刷新或失败后下一次必重试（见 `docs/todo.md`）。
-2. 即使刷新失败也尝试 `prepare`。无可用队列时备料失败；没有合适候选时只报告队列已空。包装层不透传 `prepare` 的退出码，须核对输出和本轮备料，不把包装层成功当成可发布。
+profile 中的 `scripts/llm_translate_daily.py` 只用仓库虚拟环境的解释器从仓库根运行 `src/tools/llm_translate.py daily`，移除外部 `PYTHONPATH`、`PYTHONHOME`，以 UTF-8 透传输出和退出码。`daily` 包含可能写入正式页的 `prepare`，不能用来试跑。
+
+1. `refresh` 将队列 `items` 与成功时间 `refreshed_at` 一起原子替换。`prepare` 懒更新和出队保留该时间。`daily` 在队列缺失、无可信时间（含旧列表）或已满一周时尝试全量刷新。
+2. 全量刷新没有有效成员、取数或写入失败，不覆盖旧队列。有可用旧队列才降级备料，下次仍重试。没有可用队列或备料失败则非零退出；没有合适候选仅报告队列已空，不发布。
 
 每页的处理信息（冷度、en 源条目、预测编辑后的积压统计）由 publish/republish 的编辑摘要承载，随修订历史落账；skip 的摘要不含统计（沿用「同步标记：理由」格式）。
 

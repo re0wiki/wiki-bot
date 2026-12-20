@@ -4,7 +4,9 @@
 
 用法（仓库根目录）：
     uv run python src/tools/llm_translate.py refresh   # 重建选页队列（约 5 分钟，低频）
+    uv run python src/tools/llm_translate.py daily     # 到期全量刷新，再备料（可能打标）
     uv run python src/tools/llm_translate.py prepare   # 取队首备料
+    uv run python src/tools/llm_translate.py model     # 只读核对执行会话的模型
     uv run python src/tools/llm_translate.py publish <slug>  # 基线比对+打标+保存 agent 新源码
     uv run python src/tools/llm_translate.py republish <slug>  # 在上次发布稿上受控修正
     uv run python src/tools/llm_translate.py done <slug> [理由]  # 核验 wiki 编辑
@@ -24,19 +26,29 @@ import argparse
 import hashlib
 import html
 import json
+import os
+import sqlite3
 import sys
 import time
+from contextlib import closing
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 
 import regex as re
 import requests
+import wikitextparser
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.atomic_json import write_json
+
 DATA = ROOT / ".cache" / "llm_translate"
 WORK = DATA / "work"
 QUEUE = DATA / "queue.json"
+REFRESH_AFTER = 7 * 86400
 # agent 规则的唯一事实源在 docs/llm-translation.md（cron prompt 不复制），
 # prepare 抽取该小节原样注入 stdout
 RULES_DOC = ROOT / "docs" / "llm-translation.md"
@@ -48,9 +60,12 @@ BOT = "IchiSanNi"
 CATEGORY = "Category:待修撰"
 # 管线处理过的条目必挂的分类（人类校对后手动摘除；再次处理会重新挂上）
 PROOFREAD_CAT = "Category:机翻待校对"
-# 标记名不随模型变；翻译用的模型型号记录在编辑摘要（人类可读、可扫描归因），
-# 换模型只改这里
-SUMMARY_PREFIX = "LLM(K3.1 Pro): revid "
+# 管线身份与模型无关。兼容已发布的摘要，不把普通 bot 摘要里的片段当作署名。
+SUMMARY_PREFIX = "LLM: revid "
+PIPELINE_SUMMARY = re.compile(
+    rf"^(?:{re.escape(SUMMARY_PREFIX)}|(?:LLM\(K3(?:\.1 Pro)?\)|K3(?:翻译)?): revid )"
+    r"(\d+|-)(?=$|（| )( 同步标记：)?"
+)
 
 S = requests.Session()
 
@@ -58,8 +73,7 @@ S = requests.Session()
 # 单行模板须容忍嵌套花括号（如 {{To do|…（{{#invoke:interwiki|get_en}}）…}}），
 # 用 [^{}]* 会把这类行漏判为非模板——页首剥离会静默丢弃它们
 TEMPLATE_LINE = re.compile(r"^\{\{.*\}\}\s*$")
-CATEGORY_LINE = re.compile(r"^\[\[Category:[^\]]*\]\]\s*$", re.IGNORECASE)
-LANGLINK_LINE = re.compile(r"^\[\[[a-z][a-z-]*:[^\]]*\]\]\s*$")
+LANGLINK_LINE = re.compile(r"^\[\[(?!category:)[a-z][a-z-]*:[^\]]*\]\]\s*$")
 # 重定向页源码行（#REDIRECT / #重定向 / #重新導向）——不入管线、不打标记
 REDIRECT_LINE = re.compile(r"^\s*#(REDIRECT|重定向|重新導向)", re.IGNORECASE)
 # 内链 / 模板提取（校验用）
@@ -114,8 +128,7 @@ def load_json(path, default):
 
 
 def save_json(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    write_json(path, data, indent=1)
 
 
 def now_iso():
@@ -239,6 +252,23 @@ def _redate_marked_queue(queue):
         print(f"marked pages re-dated: {len(markers)}")
 
 
+def load_queue():
+    """返回队列与上次成功全量刷新时间；旧的纯列表无可靠时间，须尝试刷新。"""
+    data = load_json(QUEUE, None)
+    if data is None:
+        return None, None
+    items = data.get("items") if isinstance(data, dict) else data
+    if not isinstance(items, list) or not all(
+        isinstance(q, dict)
+        and isinstance(q.get("title"), str)
+        and isinstance(q.get("cold"), str)
+        for q in items
+    ):
+        raise ValueError("queue.json 格式错误")
+    last = data.get("refreshed_at") if isinstance(data, dict) else None
+    return items, last if isinstance(last, (int, float)) else None
+
+
 def cmd_refresh():
     members = category_members()
     print(f"members: {len(members)}")
@@ -247,12 +277,30 @@ def cmd_refresh():
     print(f"human revs scanned: {n}, pages with human edit: {len(latest)}")
 
     queue = _build_refresh_queue(members, latest)
+    if not queue:
+        raise RuntimeError("全量刷新未取得有效成员，拒绝覆盖旧队列")
     _redate_marked_queue(queue)
     queue.sort(key=lambda q: q["cold"])
-    save_json(QUEUE, queue)
+    save_json(QUEUE, {"items": queue, "refreshed_at": time.time()})
     print(
         f"queue saved: {len(queue)} pages, coldest {queue[0]['cold'][:10]} {queue[0]['title']}"
     )
+
+
+def cmd_daily():
+    """只按全量刷新时间调度；可降级的仅是 refresh，不吞掉 prepare 的失败。"""
+    try:
+        old, last = load_queue()
+    except ValueError:
+        old, last = None, None
+    if last is None or not 0 <= time.time() - last < REFRESH_AFTER:
+        try:
+            cmd_refresh()
+        except Exception as exc:
+            if old is None:
+                raise
+            print(f"refresh 失败，沿用旧队列，下次重试：{exc}")
+    cmd_prepare()
 
 
 # ---------------------------------------------------------------- prepare
@@ -300,10 +348,33 @@ def _drop_trailing_lines(lines, predicate):
         lines.pop()
 
 
+def split_categories(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """分离独占一行的归类声明，保留原行与排序键；不激活注释、nowiki 或条件分类。"""
+    body, categories = [], []
+    pos = 0
+    for link in wikitextparser.parse(text).wikilinks:
+        ns, sep, name = link.target.partition(":")
+        if not sep or ns.strip().casefold() not in {"category", "分类", "分類"}:
+            continue  # [[:Category:X]] 是普通内链
+        start, end = link.span
+        line_end = text.find("\n", end)
+        if line_end == -1:
+            line_end = len(text)
+        if (
+            (start and text[start - 1] != "\n")
+            or text[end:line_end].strip()
+            or "\n" in link.string
+            or link.ancestors()
+        ):
+            sys.exit("分类不是独立源码行，无法安全拆分，保留现场核对")
+        body.append(text[pos:start])
+        categories.append((name.strip(), text[start:line_end]))
+        pos = line_end + 1
+    return "".join([*body, text[pos:]]), categories
+
+
 def _is_en_tail_line(line):
-    return (
-        CATEGORY_LINE.match(line) or LANGLINK_LINE.match(line) or _is_blank_line(line)
-    )
+    return LANGLINK_LINE.match(line) or _is_blank_line(line)
 
 
 def _is_en_frame_or_blank(line):
@@ -317,8 +388,9 @@ def _strip_navigation_heading(lines):
 
 
 def split_en_body(en_text):
-    """剥离 en 框架模板行与页尾分类/语言链接/导航区，返回正文。"""
-    lines = en_text.splitlines()
+    """剥离 en 分类行、框架模板与页尾语言链接/导航区，返回正文。"""
+    body, _ = split_categories(en_text)
+    lines = body.splitlines()
     _drop_leading_lines(lines, _is_en_frame_or_blank)
     _drop_trailing_lines(lines, _is_en_tail_line)
     # 页尾导航区（==Navigation== + navbox 群）：navbox 全在 template-remove 清单，
@@ -345,16 +417,13 @@ def split_zh_frame(zh_text):
     return head, "\n".join(lines[i:j]).strip(), tail
 
 
-CATEGORY_ANY_LINE = re.compile(
-    r"(?m)^\[\[(?:Category|分类|分類):[^\]\n]*\]\][ \t]*\n?", re.IGNORECASE
-)
 LANGLINK_ANY_LINE = re.compile(r"(?m)^\[\[[a-z][a-z-]*:[^\]\n]*\]\][ \t]*\n?")
 
 
 def has_meaningful_body(text):
     """全文去同步标记、分类、语言链接和真正页首框架后，是否仍有正文内容。"""
     stripped = MARKER_RE.sub("", text)
-    stripped = CATEGORY_ANY_LINE.sub("", stripped)
+    stripped, _ = split_categories(stripped)
     stripped = LANGLINK_ANY_LINE.sub("", stripped)
     _, body, _ = split_zh_frame(stripped)
     return bool(body.strip())
@@ -461,8 +530,6 @@ def apply_fix(text, fix):
 
 def convert_template_names(text):
     """en 模板名 → zh 模板名（jobs.jobs._template_replacements 为唯一事实源）。"""
-    if str(ROOT) not in sys.path:  # 脚本方式运行时 sys.path[0] 是 src/tools
-        sys.path.insert(0, str(ROOT))
     from src.jobs.jobs import _template_replacements
 
     for old, new in _template_replacements:
@@ -832,9 +899,6 @@ def evaluate_candidate(item):
 
 
 def _known_noun_hits(body):
-    root = str(Path(__file__).resolve().parents[2])
-    if root not in sys.path:
-        sys.path.insert(0, root)  # 脚本直跑时 sys.path[0] 是 src/tools，译名表在仓库根
     import translations
 
     hits = []
@@ -924,9 +988,6 @@ _NAME_STOP = frozenset(_NAME_STOP_WORDS.split())
 
 def _translations_en():
     """译名表全部 en 面（小写集），候选去重用。"""
-    root = str(ROOT)
-    if root not in sys.path:
-        sys.path.insert(0, root)  # 与 known_nouns 同理：脚本直跑时译名表在仓库根
     import translations
 
     return {e.en.lower() for e in translations.ENTRIES if e.en}
@@ -1066,8 +1127,9 @@ def write_work_files(best):
     """把队首候选的备料写进 work 目录（en 正文 / zh 现文 / conv 骨架 / meta），并打印摘要。"""
     cold, title, zh_text, zh_revid, en_title, en_revid, body = best
     mapping, unresolved = resolve_links(body)
-    conv = convert_en_body(body, zh_text, mapping, title)
-    head, zh_body, tail = split_zh_frame(zh_text)
+    zh_content, _ = split_categories(zh_text)
+    conv = convert_en_body(body, zh_content, mapping, title)
+    head, zh_body, tail = split_zh_frame(MARKER_RE.sub("", zh_content))
 
     slug = slugify(title)
     WORK.mkdir(parents=True, exist_ok=True)
@@ -1111,11 +1173,7 @@ def write_work_files(best):
         print("  未登记专名候选（wiki 线索，裁决与登记见 agent 规则 7）：")
         for line in clues:
             print(f"    {line}")
-    # 骨架与 zh 现文全量注入 stdout（进 agent prompt），省两次读文件。
-    # 不设上限：Hermes 注入路径无截断（scheduler_script 全量捕获、scheduler_prompt
-    # 整体注入，仅有的 8000 字符截断在未使用的 context_from 路径）；Kimi 侧限制即
-    # 上下文窗口（K3.1 Pro 为 100 万 token，实测队列最大页 22.6 万字符 ≈9 万 token）；
-    # 超窗页面会以 API 错误响亮失败，那才是处理时机
+    # 脚本不截短两份正文；实际可用上下文由调度器和执行模型决定。
     print("===== 骨架 =====")
     print(conv)
     print("===== zh 现文 =====")
@@ -1136,14 +1194,6 @@ def _wip_revision_page(meta):
     return r["query"]["pages"][0]
 
 
-def _wip_agent_edit_missing(rev, meta, markers):
-    return rev["revid"] == meta["zh_revid"] or (
-        rev.get("user") == BOT
-        and not rev.get("comment", "").startswith(SUMMARY_PREFIX)
-        and not markers
-    )
-
-
 def _resolve_wip_page(slug, meta):
     p = _wip_revision_page(meta)
     if "missing" in p:
@@ -1151,41 +1201,32 @@ def _resolve_wip_page(slug, meta):
         print(f"wip 丢弃: {meta['title']}（页面已删除）")
         return
     rev = p["revisions"][0]
-    markers = MARKER_RE.findall(rev["slots"]["main"]["content"])
-    if _wip_agent_edit_missing(rev, meta, markers):
+    summary = PIPELINE_SUMMARY.match(rev.get("comment", ""))
+    if rev["revid"] == meta["zh_revid"]:
         clean_work(slug)
         print(f"wip 丢弃: {meta['title']}（agent 未编辑成，按最新状态重备）")
     elif rev.get("user") != BOT:
         clean_work(slug)
         print(f"wip 丢弃: {meta['title']}（prepare 后有人类编辑，重备基线自动吸收）")
-    elif len(markers) == 1 and markers[0][0] == str(meta["en_revid"]):
-        verify_edit(slug, meta)  # 核验不过即响亮退出，现场保留
+    elif not summary:
+        if meta.get("published"):
+            sys.exit(f"wip 异常: {meta['title']} 发布后另有 bot 编辑，保留现场核对")
         clean_work(slug)
-        print(f"wip 收尾: {meta['title']}（编辑完成但 done 未跑，核验通过）")
-    elif rev.get("comment", "").startswith(SUMMARY_PREFIX):
-        sys.exit(
-            f"wip 异常: {meta['title']} 最新编辑是管线编辑（管线摘要）但同步标记缺失/不匹配"
-            f"（{[f'revid {m[0]}' for m in markers]!r}）——保留现场，人工排查"
-        )
+        print(f"wip 丢弃: {meta['title']}（非管线编辑，agent 未编辑成，重备）")
     else:
-        # 无标记、无管线摘要的 bot 编辑 = 循环任务偶发编辑，agent 未编辑成
+        try:
+            if summary.group(2):  # skip 只打标记，不要求正文已挂机翻分类
+                _verified_revision_text(meta, rev, stamp=True)
+            else:
+                verify_edit(slug, meta, rev)
+        except SystemExit as exc:
+            sys.exit(f"wip 异常: {meta['title']}（{exc}）——保留现场，人工排查")
         clean_work(slug)
-        print(f"wip 丢弃: {meta['title']}（循环任务偶发编辑，按最新状态重备）")
+        print(f"wip 收尾: {meta['title']}（核验通过）")
 
 
 def resolve_wip():
-    """prepare 前置：自动收尾 work/ 里的上轮残留项，再备新页。
-
-    按 wiki 最新状态分流（管线的编辑认管线摘要前缀（SUMMARY_PREFIX）与同步标记
-    两个痕迹，循环任务的偶发编辑不算——冷页随时可能被主循环的 fix 类任务碰到）：
-    - zh 页无新编辑（agent 未编辑成，如 API 故障）→ 丢弃旧备料，按最新状态重备；
-    - 最新编辑是其他人（prepare 后有人类编辑）→ 丢弃旧备料重备，改动由新基线吸收
-      （人类在管线编辑之后再改的情况同样落这里：人工改动即是事实上的复核）；
-    - 含匹配同步标记（管线编辑完成但 done 未跑）→ 自动补跑 done 核验（verify_edit，
-      与 cmd_done 同一实现），通过则清场，不过则保留现场响亮失败；
-    - 最新编辑带管线摘要却标记缺失/不匹配 → 怪异态，保留现场拒绝备页（人工排查）；
-    - 以上皆非（循环任务的偶发编辑，无管线编辑痕迹）→ 视为未编辑成，丢弃重备。
-    """
+    """prepare 前置：按同一份最新修订核对管线摘要、标记和成稿，失败保留现场。"""
     for wip_meta in sorted(WORK.glob("*.meta.json")):
         slug = wip_meta.stem.rsplit(".", 2)[0]
         meta = load_json(wip_meta, None)
@@ -1216,7 +1257,7 @@ def _find_best_candidate(queue):
 
 
 def cmd_prepare():
-    queue = load_json(QUEUE, None)
+    queue, last = load_queue()
     if queue is None:
         sys.exit("queue.json 不存在，先跑 refresh")
     resolve_wip()
@@ -1229,7 +1270,7 @@ def cmd_prepare():
         queue = [q for q in queue if q["title"] not in dropped]
     if queue_dirty:
         queue.sort(key=lambda q: q["cold"])
-        save_json(QUEUE, queue)
+        save_json(QUEUE, {"items": queue, "refreshed_at": last})
     if best is None:
         print("队列已空")
         return
@@ -1265,14 +1306,42 @@ def backlog_stats(tagged):
     )
 
 
-def std_summary(meta, tagged):
-    """标准编辑摘要（纯人类可读信息；机器校验只看源码里的同步标记）。
+def execution_model() -> str:
+    """只认本次 Hermes 会话主循环的实际调用，不拿默认配置或辅助任务署名。"""
+    home = os.environ.get("HERMES_HOME")
+    session = os.environ.get("HERMES_SESSION_ID")
+    if not home or not session:
+        sys.exit("无法核对翻译模型：请在生成译文的 Hermes 会话内执行")
+    uri = (Path(home) / "state.db").resolve().as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            models = db.execute(
+                "SELECT DISTINCT model FROM session_model_usage "
+                "WHERE session_id=? AND task='' AND api_call_count>0",
+                (session,),
+            ).fetchall()
+    except sqlite3.Error as exc:
+        sys.exit(f"无法核对翻译模型：{exc}")
+    if len(models) != 1:
+        sys.exit("主会话模型缺失或不唯一，拒绝署名")
+    model = models[0][0]
+    if (
+        not isinstance(model, str)
+        or model == "unknown"
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+-]*", model)
+    ):
+        sys.exit("主会话模型标识无效，拒绝署名")
+    return model
+
+
+def std_summary(meta, tagged, model):
+    """标准编辑摘要：稳定管线标识、执行模型和处理信息。
 
     tagged = zh 现文是否已挂机翻待校对分类（积压统计据此预测编辑后的值）。
     """
     return (
         f"{SUMMARY_PREFIX}{meta['en_revid']}"
-        f"（{cold_dur(meta)}无人类编辑，据 [[en:{meta['en_title']}]] 自动更新；"
+        f"（模型：{model}；{cold_dur(meta)}无人类编辑，据 [[en:{meta['en_title']}]] 自动更新；"
         f"{backlog_stats(tagged)}）"
     )
 
@@ -1312,21 +1381,15 @@ def strip_todo(line):
     return "{{To do|" + "；".join(kept) + "}}"
 
 
-def _verified_revision_text(meta):
-    r = api(
-        ZH_API,
-        prop="revisions",
-        titles=meta["title"],
-        rvprop="ids|comment|user|timestamp|content",
-        rvslots="main",
-        rvlimit="1",
-    )
-    rev = r["query"]["pages"][0]["revisions"][0]
+def _verified_revision_text(meta, rev, *, stamp=False):
     if rev["revid"] == meta["zh_revid"]:
         sys.exit("zh 页自 prepare 以来无新编辑——先完成编辑再 done")
     if rev.get("user") != BOT:
         sys.exit(f"最新编辑非本账号（{rev.get('user')}）——人工编辑冲突，中止")
     want = str(meta["en_revid"])
+    summary = PIPELINE_SUMMARY.match(rev.get("comment", ""))
+    if not summary or summary[1] != want or bool(summary[2]) != stamp:
+        sys.exit("管线摘要缺失、操作类型或 en 版本不匹配")
     markers = MARKER_RE.findall(rev["slots"]["main"]["content"])
     if len(markers) != 1 or markers[0][0] != want:
         sys.exit(
@@ -1339,7 +1402,9 @@ def _verified_revision_text(meta):
 
 
 def _verify_frame_baselines(zh_old, new_text):
-    old_head, old_body, old_tail = split_zh_frame(zh_old)
+    zh_old, old_categories = split_categories(zh_old)
+    new_text, new_categories = split_categories(new_text)
+    old_head, old_body, old_tail = split_zh_frame(MARKER_RE.sub("", zh_old))
     new_head, new_body, new_tail = split_zh_frame(new_text)
     if not has_meaningful_body(new_text):
         sys.exit("正文为空：去除框架、分类与同步标记后没有可保留内容，拒绝 done")
@@ -1347,6 +1412,8 @@ def _verify_frame_baselines(zh_old, new_text):
         sys.exit("页首模板块被改动（唯一允许的改动是按规则清理 To do 的翻译类标注）")
     if new_tail != old_tail:
         sys.exit("语言链接尾块被改动（目标、数量与顺序必须与 prepare 基线逐字一致）")
+    if [line for _, line in new_categories] != publication_categories(old_categories):
+        sys.exit("分类与 zh 基线不符（保留原行、排序键和顺序，机翻待校对恰一条）")
     return old_body, new_body
 
 
@@ -1384,8 +1451,6 @@ def _verify_link_baselines(old_body, new_body, conv, meta):
     bad = sorted(t for t in new_links if t not in allowed[_classify_link(t)])
     if bad:
         sys.exit("内链校验失败: " + ", ".join(bad))
-    if PROOFREAD_CAT not in {t for t in new_links if _classify_link(t) == "cat"}:
-        sys.exit(f"缺 [[{PROOFREAD_CAT}]]（管线处理过的条目必挂，加在正文末尾）")
 
 
 def _verify_template_baselines(slug, old_body, new_body, conv):
@@ -1400,19 +1465,21 @@ def _verify_template_baselines(slug, old_body, new_body, conv):
         sys.exit(f"模板校验失败: 新增 {sorted(tpl_bad)}")
 
 
-def verify_edit(slug, meta):
+def verify_edit(slug, meta, rev=None):
     """done 的机械核验（cmd_done 与 prepare 的 wip 收尾共用）；不过即响亮退出。
 
     核验（均以 prepare 时的 zh 现文与 conv 骨架为基线）：
-    - 最新编辑是本账号，源码含且仅含一个同步标记且 revid 与 meta 一致；
+    - 最新编辑是本账号的管线内容发布，摘要和唯一标记都指向备料 en 版本；
     - 去除同步标记、分类与真正页首框架后仍有正文（Quote/Infobox 计为内容）；
     - 页首模板块除 To do 翻译类标注清理外逐行不变，语言链接尾块逐字不变；
     - 正文内链目标（按 页面/文件/分类/语言链接 分类）与模板调用
       不超出 link_map ∪ 未解析名 ∪ conv 骨架 ∪ zh 现文的白名单
       （模板另含 nouns.txt 注入专名的模板值——Elf = {{Elf}} 类按令使用）；
-    - 正文末尾挂了 [[Category:机翻待校对]]（人类校对后手动摘除）。
+    - 分类行与 zh 基线一致，机翻待校对恰一条（人类校对后手动摘除）。
     """
-    new_text = _verified_revision_text(meta)
+    if rev is None:
+        rev = _wip_revision_page(meta)["revisions"][0]
+    new_text = _verified_revision_text(meta, rev)
     zh_old = (WORK / f"{slug}.zh.txt").read_text(encoding="utf-8")
     conv = (WORK / f"{slug}.conv.txt").read_text(encoding="utf-8")
     old_body, new_body = _verify_frame_baselines(zh_old, new_text)
@@ -1420,30 +1487,28 @@ def verify_edit(slug, meta):
     _verify_template_baselines(slug, old_body, new_body, conv)
 
 
-def ensure_proofread_cat(text):
-    """正文末尾挂 [[Category:机翻待校对]]（publish/republish 机械处理）：已挂则不动，
-    尾部有分类段则并入，否则加在正文末（语言链接块之前）。"""
-    if re.search(r"\[\[Category:机翻待校对\]\]", text, re.IGNORECASE):
-        return text
-    lines = text.splitlines()
-    i = len(lines)
-    while i > 0 and (LANGLINK_LINE.match(lines[i - 1]) or not lines[i - 1].strip()):
-        i -= 1
-    body, tail = lines[:i], [line for line in lines[i:] if line.strip()]
-    cat = f"[[{PROOFREAD_CAT}]]"
-    if body and CATEGORY_LINE.match(body[-1]):
-        body.append(cat)  # 并入既有分类段
-    else:
-        body.extend(["", cat])
-    return "\n".join(body + ([""] if tail else []) + tail) + "\n"
+def publication_categories(categories):
+    """受管行留给 category 任务重算。这里仅补齐或去重机翻待校对。"""
+    out = []
+    tagged = False
+    for name, line in categories:
+        if f"Category:{name}" == PROOFREAD_CAT:
+            if tagged:
+                continue
+            tagged = True
+        out.append(line)
+    if not tagged:
+        out.append(f"[[{PROOFREAD_CAT}]]")
+    return out
 
 
-def finalize_new_text(new_text, en_revid):
-    """agent 新源码 → 落 wiki 的最终文本：正文末挂机翻待校对分类（已挂不动）、
-    剥除已有同步标记后正文末机械打标（全页恰一个由这里保证，agent 不写标记）。"""
-    stripped = MARKER_RE.sub("", new_text)
+def finalize_new_text(new_text, en_revid, zh_old):
+    """忽略成稿中的分类与标记；始终从 prepare 的 zh 基线重建分类段。"""
+    stripped, _ = split_categories(MARKER_RE.sub("", new_text))
+    _, categories = split_categories(zh_old)
+    footer = "\n".join(publication_categories(categories))
     return add_marker(
-        ensure_proofread_cat(stripped), f"<!-- LLM: revid {en_revid}; {now_iso()} -->"
+        stripped, f"\n{footer}\n<!-- LLM: revid {en_revid}; {now_iso()} -->"
     )
 
 
@@ -1457,18 +1522,23 @@ def read_new_text(slug):
     return new_text
 
 
-def save_publication(slug, meta, new_text, base_revid, tagged):
+def save_publication(slug, meta, new_text, base_revid, zh_old, live):
     """以 base_revid 为服务端冲突基线保存，并记录实际修订与提交文本哈希。"""
     import pywikibot
 
+    model = execution_model()
+    # 不提交文件尾换行，避免服务端去掉它后无法按提交原文逐字核对 republish。
+    final_text = finalize_new_text(new_text, meta["en_revid"], zh_old).rstrip("\n")
+    tagged = any(
+        f"Category:{name}" == PROOFREAD_CAT for name, _ in split_categories(live)[1]
+    )
     site = pywikibot.Site("zh", "re0")
     site.login()
     assert site.user() == BOT, f"登录账号异常: {site.user()}"
     page = pywikibot.Page(site, meta["title"])
-    final_text = finalize_new_text(new_text, meta["en_revid"])
     page.text = final_text
     page.save(
-        summary=std_summary(meta, tagged),
+        summary=std_summary(meta, tagged, model),
         bot=False,
         minor=False,
         baserevid=base_revid,
@@ -1498,8 +1568,7 @@ def cmd_publish(slug):
             "基线不一致：wiki 最新源码与 prepare 时 zh 现文不符——"
             "中止本轮（下 tick prepare 以最新状态自动重备吸收）"
         )
-    tagged = bool(re.search(r"\[\[Category:机翻待校对\]\]", zh_old, re.IGNORECASE))
-    save_publication(slug, meta, new_text, live_revid, tagged)
+    save_publication(slug, meta, new_text, live_revid, zh_old, live)
     print(f"published: {meta['title']}（en revid {meta['en_revid']}，待 done 核验）")
 
 
@@ -1517,8 +1586,8 @@ def cmd_republish(slug):
     ):
         sys.exit(
             "缺少有效的上次发布元数据，拒绝 republish。旧 WIP 请先运行 "
-            "`done <slug>`；若仍需改稿，直接修正 wiki 后再运行 done，"
-            "或备份并删除该 WIP 文件后重新 prepare。"
+            "`done <slug>`；核验失败时保留现场，人工核对已发布修订和分类后再决定"
+            "是否备份并移出该 WIP 重新 prepare。"
         )
     live, live_revid, _ = get_page(ZH_API, meta["title"])
     if live is None:
@@ -1529,8 +1598,8 @@ def cmd_republish(slug):
             "发布后基线漂移：wiki 的 revid 或文本已不再等于上次发布稿，"
             "拒绝 republish 覆盖其他编辑；保留现场供核对。"
         )
-    tagged = bool(re.search(r"\[\[Category:机翻待校对\]\]", live, re.IGNORECASE))
-    save_publication(slug, meta, new_text, live_revid, tagged)
+    zh_old = (WORK / f"{slug}.zh.txt").read_text(encoding="utf-8")
+    save_publication(slug, meta, new_text, live_revid, zh_old, live)
     print(f"republished: {meta['title']}（基于 revid {live_revid}，待 done 核验）")
 
 
@@ -1558,9 +1627,9 @@ def cmd_skip(slug, reason):
 
 
 def cmd_status():
-    queue = load_json(QUEUE, [])
+    queue, last = load_queue()
     wip = sorted(p.stem.rsplit(".", 2)[0] for p in WORK.glob("*.meta.json"))
-    print(f"queue: {len(queue)}, wip: {wip}（同步状态见各页源码标记）")
+    print(f"queue: {len(queue or [])}, wip: {wip}, refreshed_at: {last}")
 
 
 if __name__ == "__main__":
@@ -1569,7 +1638,9 @@ if __name__ == "__main__":
         "cmd",
         choices=[
             "refresh",
+            "daily",
             "prepare",
+            "model",
             "publish",
             "republish",
             "done",
@@ -1582,8 +1653,12 @@ if __name__ == "__main__":
     args = ap.parse_args()
     if args.cmd == "refresh":
         cmd_refresh()
+    elif args.cmd == "daily":
+        cmd_daily()
     elif args.cmd == "prepare":
         cmd_prepare()
+    elif args.cmd == "model":
+        print(execution_model())
     elif args.cmd == "status":
         cmd_status()
     else:

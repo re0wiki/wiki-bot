@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import sqlite3
 import sys
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +13,7 @@ from repo_loader import load_module
 from pywikibot.exceptions import EditConflictError
 
 lt = load_module("llm_translate", "src/tools/llm_translate.py")
+category = load_module("re0_category", "src/scripts/re0_category.py")
 
 META = {
     "title": "角色:测试",
@@ -59,16 +62,21 @@ class FakeWiki:
         content="{{Init}}\n\n旧文。\n",
         revid=90,
         strict_base=False,
+        use_session=False,
+        trim_newline=False,
     ):
         self.content = content
         self.revid = revid
         self.saved = []
-        self.comment = ""
+        self.comment = "LLM: revid 100（模型：test；更新）"
         self.strict_base = strict_base
+        self.trim_newline = trim_newline
         self.before_save = None
         monkeypatch.setattr(lt, "get_page", self.get_page)
         monkeypatch.setattr(lt, "api", self.api)
-        monkeypatch.setattr(lt, "std_summary", lambda *args: "测试摘要")
+        monkeypatch.setattr(lt, "backlog_stats", lambda tagged: "统计")
+        if not use_session:
+            monkeypatch.setattr(lt, "execution_model", lambda: "test")
         monkeypatch.setitem(
             sys.modules,
             "pywikibot",
@@ -101,7 +109,7 @@ class FakeWiki:
 
         class FakePage:
             def __init__(self, site, title):
-                self.text = None
+                self.text = wiki.content
                 self.latest_revision_id = None
 
             def save(self, **kwargs):
@@ -111,7 +119,9 @@ class FakeWiki:
                 if wiki.strict_base and kwargs.get("baserevid") != wiki.revid:
                     raise EditConflictError(0)
                 wiki.revid += 1
-                wiki.content = self.text
+                wiki.content = (
+                    self.text.rstrip("\n") if wiki.trim_newline else self.text
+                )
                 wiki.comment = kwargs["summary"]
                 self.latest_revision_id = wiki.revid
 
@@ -122,33 +132,75 @@ class FakeWiki:
         return self.page_class(site, title)
 
 
-# ------------------------------------------------------------ ensure_proofread_cat
+def session_db(tmp_path, monkeypatch, models):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_SESSION_ID", "current")
+    with closing(sqlite3.connect(tmp_path / "state.db")) as db:
+        db.executescript("""
+            CREATE TABLE session_model_usage(session_id, task, model, api_call_count);
+            INSERT INTO session_model_usage VALUES ('other', '', 'previous', 1),
+                ('current', 'title_generation', 'title-model', 1);
+        """)
+        db.executemany(
+            "INSERT INTO session_model_usage VALUES ('current', '', ?, 1)",
+            [(name,) for name in models],
+        )
+        db.commit()
 
 
-def test_proofread_cat_appended_before_langlink():
-    out = lt.ensure_proofread_cat("正文。\n\n[[en:X]]\n")
-    assert out == "正文。\n\n[[Category:机翻待校对]]\n\n[[en:X]]\n"
+@pytest.mark.parametrize("model", ["model-A", "provider/model-B.1"])
+def test_publication_uses_executing_model(tmp_path, monkeypatch, model):
+    work = make_work(tmp_path, monkeypatch)
+    (work / f"{SLUG}.new.txt").write_text("{{Init}}\n新文。", encoding="utf-8")
+    session_db(tmp_path, monkeypatch, [model])
+    wiki = FakeWiki(monkeypatch, use_session=True)
+    lt.cmd_publish(SLUG)
+    assert wiki.comment.startswith(f"LLM: revid 100（模型：{model}；")
+    lt.cmd_republish(SLUG)
+    assert wiki.comment.startswith(f"LLM: revid 100（模型：{model}；")
+    lt.stamp_page(META["title"], 100, "无增量")
+    assert wiki.comment == "LLM: revid 100 同步标记：无增量"
 
 
-def test_proofread_cat_merges_into_existing_section():
-    out = lt.ensure_proofread_cat("正文。\n\n[[Category:新搬运待整理]]\n\n[[en:X]]\n")
-    assert "[[Category:新搬运待整理]]\n[[Category:机翻待校对]]" in out
-
-
-def test_proofread_cat_already_present_noop():
-    src = "正文。\n\n[[category:机翻待校对]]\n"  # 大小写不敏感
-    assert lt.ensure_proofread_cat(src) == src
-
-
-def test_proofread_cat_no_tail():
-    assert lt.ensure_proofread_cat("正文。\n") == "正文。\n\n[[Category:机翻待校对]]\n"
+@pytest.mark.parametrize("models", [[], ["unknown"], ["A", "B"], ["坏\n摘要"]])
+def test_no_reliable_attribution_no_save(tmp_path, monkeypatch, models):
+    work = make_work(tmp_path, monkeypatch)
+    (work / f"{SLUG}.new.txt").write_text("{{Init}}\n新文。", encoding="utf-8")
+    session_db(tmp_path, monkeypatch, models)
+    wiki = FakeWiki(monkeypatch, use_session=True)
+    with pytest.raises(SystemExit, match="模型"):
+        lt.cmd_publish(SLUG)
+    assert not wiki.saved
 
 
 # ------------------------------------------------------------ finalize_new_text
 
 
+def test_proofread_cat_appended_before_langlink():
+    out = lt.finalize_new_text("正文。\n\n[[en:X]]\n", 100, "旧文。\n[[en:X]]")
+    assert out.startswith("正文。\n\n[[Category:机翻待校对]]\n<!-- LLM:")
+    assert out.endswith("\n\n[[en:X]]\n")
+
+
+def test_proofread_cat_merges_into_existing_section():
+    old = "正文。\n\n[[Category:新搬运待整理]]\n\n[[en:X]]\n"
+    out = lt.finalize_new_text("正文。\n[[en:X]]", 100, old)
+    assert "[[Category:新搬运待整理]]\n[[Category:机翻待校对]]" in out
+
+
+def test_proofread_cat_already_present_noop():
+    src = "正文。\n\n[[category:机翻待校对]]\n"  # 大小写不敏感
+    out = lt.finalize_new_text(src, 100, src)
+    assert out.startswith(src) and out.count("机翻待校对") == 1
+
+
+def test_proofread_cat_no_tail():
+    out = lt.finalize_new_text("正文。\n", 100, "旧文。")
+    assert out.startswith("正文。\n\n[[Category:机翻待校对]]\n<!-- LLM:")
+
+
 def test_finalize_stamps_marker_after_category_before_langlink():
-    out = lt.finalize_new_text("正文。\n\n[[en:X]]\n", 100)
+    out = lt.finalize_new_text("正文。\n\n[[en:X]]\n", 100, "旧文。\n[[en:X]]")
     assert out.count("<!-- LLM: revid 100;") == 1
     assert (
         out.index("[[Category:机翻待校对]]")  # 分类由 finalize 机械挂上
@@ -159,7 +211,7 @@ def test_finalize_stamps_marker_after_category_before_langlink():
 
 def test_finalize_strips_agent_supplied_markers():
     src = "正文。\n<!-- K3: revid 90; 2020-01-01 -->\n<!-- LLM: revid 91; 2020-06-01 -->\n"
-    out = lt.finalize_new_text(src, 100)
+    out = lt.finalize_new_text(src, 100, "旧文。")
     assert "revid 90" not in out and "revid 91" not in out
     assert out.count("LLM: revid") == 1 and "revid 100" in out
 
@@ -235,11 +287,91 @@ def test_republish_recovers_failed_done(tmp_path, monkeypatch):
     assert not list(work.iterdir())
 
 
+@pytest.mark.parametrize("trim_newline", [False, True])
+def test_preserves_zh_categories_through_publication_and_sync(
+    tmp_path, monkeypatch, trim_newline
+):
+    links = "[[de:Test]]\n[[en:Test]]"
+    manual = "[[分類:人工甲|A]]\n[[分类:人工乙]]\n[[Category:新搬运待整理]]"
+    old = (
+        f"{{{{Init}}}}\n旧文。\n[[Category:已故角色]]\n{links}\n{manual}\n"
+        "[[category:机翻待校对|X]]\n[[Category:机翻待校对]]\n"
+    )
+    work = tmp_path / "work"
+    monkeypatch.setattr(lt, "WORK", work)
+    body = lt.split_en_body("this is the source text.\n[[Category:English]]\n")
+
+    def convert(en, zh, mapping, title):
+        assert "English" not in en and "人工甲" not in zh
+        return en
+
+    monkeypatch.setattr(lt, "convert_en_body", convert)
+    wiki = FakeWiki(monkeypatch, old, strict_base=True, trim_newline=trim_newline)
+    lt.write_work_files((META["cold"], META["title"], old, 90, "Test", 100, body))
+    assert (work / f"{SLUG}.zh.txt").read_text(encoding="utf-8") == old
+    meta = json.loads((work / f"{SLUG}.meta.json").read_bytes())
+    assert meta["tail"] == links.splitlines()
+    draft = work / f"{SLUG}.new.txt"
+    for command, content in [
+        (lt.cmd_publish, "新文。"),
+        (lt.cmd_republish, "修正。\n[[Category:English]]\n[[分类:机翻待校对]]"),
+    ]:
+        draft.write_text(f"{{{{Init}}}}\n{content}\n\n{links}\n", encoding="utf-8")
+        command(SLUG)
+        assert manual in wiki.content and "[[Category:已故角色]]" in wiki.content
+        assert wiki.content.count("机翻待校对") == 1
+        assert "[[category:机翻待校对|X]]" in wiki.content
+        assert "English" not in wiki.content
+        assert wiki.content.rstrip().endswith(links)
+        lt.verify_edit(SLUG, meta)
+    lt.cmd_done(SLUG)
+    mapping = {"Deceased": "已故角色", "Emilia Camp": "爱蜜莉雅阵营"}
+    managed = set(mapping) | set(mapping.values())
+    args = (set(), ["Emilia Camp"], mapping, managed, set(), set())
+    synced = category.compute_sync(wiki.content, *args)[0]
+    assert synced and manual in synced and synced.rstrip().endswith(links)
+    assert "已故角色" not in synced and "[[Category:爱蜜莉雅阵营]]" in synced
+    assert synced.count("机翻待校对") == 1 and "English" not in synced
+    assert category.compute_sync(synced, *args)[0] is None
+
+
+@pytest.mark.parametrize("change", ["", "[[分类:人工|B]]", "[[Category:机翻待校对]]"])
+def test_done_rejects_category_drift(tmp_path, monkeypatch, change):
+    old = "{{Init}}\n正文。\n[[分类:人工|A]]\n"
+    work = make_work(tmp_path, monkeypatch, old)
+    (work / f"{SLUG}.conv.txt").write_text("正文。", encoding="utf-8")
+    live = old.replace("[[分类:人工|A]]", change)
+    live += "[[Category:机翻待校对]]\n<!-- LLM: revid 100; 2026-01-01 -->"
+    FakeWiki(monkeypatch, live, revid=101)
+    with pytest.raises(SystemExit, match="分类"):
+        lt.cmd_done(SLUG)
+    assert (work / f"{SLUG}.meta.json").exists()
+
+
+def test_publish_does_not_activate_commented_categories(tmp_path, monkeypatch):
+    old = "{{Init}}\n旧文。\n<!--\n[[Category:隐藏]]\n-->\n[[:Category:链接]]\n"
+    work = make_work(tmp_path, monkeypatch, old)
+    (work / f"{SLUG}.new.txt").write_text("{{Init}}\n新文。", encoding="utf-8")
+    wiki = FakeWiki(monkeypatch, old)
+    lt.cmd_publish(SLUG)
+    assert "隐藏" not in wiki.content and "链接" not in wiki.content
+
+
+def test_nested_category_is_not_moved_to_unconditional_footer(tmp_path, monkeypatch):
+    old = "{{Init}}\n旧文。\n{{#if:1|\n[[Category:条件分类]]\n}}\n"
+    work = make_work(tmp_path, monkeypatch, old)
+    (work / f"{SLUG}.new.txt").write_text("{{Init}}\n新文。", encoding="utf-8")
+    wiki = FakeWiki(monkeypatch, old)
+    with pytest.raises(SystemExit, match="分类"):
+        lt.cmd_publish(SLUG)
+    assert not wiki.saved
+
+
 def test_republish_refuses_post_publish_drift(tmp_path, monkeypatch):
     work = make_work(tmp_path, monkeypatch)
     new_file = work / f"{SLUG}.new.txt"
     new_file.write_text("{{Init}}\n\n修正文。\n", encoding="utf-8")
-    published = lt.finalize_new_text("{{Init}}\n\n已发布。\n", 100)
+    published = lt.finalize_new_text("{{Init}}\n\n已发布。\n", 100, "旧文。")
     meta_path = work / f"{SLUG}.meta.json"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     meta["published"] = {
