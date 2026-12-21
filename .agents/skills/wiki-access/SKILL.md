@@ -177,6 +177,10 @@ Fandom 外部视频是 `mime=video/youtube` 的无扩展名伪文件页，文件
 
 ## 译名批次对账
 
+`move` 跳过冲突不会阻止 `fix:translation` 改链。新标准名复用另一角色的旧名时，按日文原名核对本页、子页和短名重定向的最终指向，确认正文不会串人。对照 `MediaWiki:Conversiontable/zh-hant` 的键和值，检查新增重键和仍指向旧角色的转换；带上下文限制的别名不一定能更新裸键。
+
+检查 `/猫语` 的 `{{Q}}` 时，按 `Module:NekoQuote` 的任一参数子串匹配规则对比前后命中的条目，不能只比数量。完整译名更新后，其他参数可能仍是旧名片段，甚至命中别的角色。月表改动后按 **nekoquote-incremental** 回写。
+
 1. 在仓库根目录用 `terminal` 跑 `uv run python main.py move fix:translation -s`，将完整 stdout、stderr 合并保存为独占的 UTF-8 日志（先建日志目录，Bash 可用 `set -C` 禁止覆盖，再重定向 `> logs/dry.log 2>&1`；各阶段使用不同的新文件）。确认进程成功，独立检查移动清单、碰撞与跳过项。模拟移动不改变后续替换读到的标题。
 2. 用 `uv run python src/tools/audit_translation_log.py logs/dry.log` 核对正文。只接受与本次意图一致的替换；逐项看 `by_target` 和实际 diff，复核 `kana_pages` 中的日文引文及纯汉字原文，需保护时按 AGENTS.md 处理后重新干跑。`partial_hunks` 列出段头范围大于可见行对的片段，回查上下文，不把日志当成完整页面。
 3. 正式执行须单独获准。执行后重跑同一模拟命令，用 `uv run python src/tools/audit_translation_log.py logs/dry.log --applied logs/apply.log --verify logs/after.log`。仅对干跑正文日志中出现过且已核实的移动源标题追加 `--move '旧标题' '新标题'`。对照相同版本的规则、逐页增删内容、保存回执和复跑范围；失败时先核实已写入的页面，不盲目重跑正式任务。

@@ -108,11 +108,11 @@ ENTRIES: list[Entry] = [
         note="角色；罗兹瓦尔初代本名，全名 阿尔泰尔·梅札斯。LLM 自拟，语料无据（候选 阿尔泰尔/阿尔泰/阿尔塔尔/阿泰尔 均 0）",
     ),
     Entry(
-        std="阿尔维里奥",
+        std="阿尔比埃罗",
         ja="アルビエロ",
         en="Alviero",
-        aliases=("亚尔维罗",),
-        note="角色；全名 阿尔维里奥·尤克历乌斯",
+        aliases=("阿尔维里奥", "亚尔维罗"),
+        note="角色；全名 阿尔比埃罗·尤克历乌斯，由里乌斯的养父",
     ),
     Entry(
         std="阿姆陆",
@@ -181,7 +181,7 @@ ENTRIES: list[Entry] = [
         std="阿拉姆",
         ja="アーラム",
         en="Arlam",
-        note="角色；姓：米路德",
+        note="角色；米尔蒂·阿拉姆",
     ),
     Entry(
         std="阿拉姆村",
@@ -314,7 +314,7 @@ ENTRIES: list[Entry] = [
         std="贝尔斯特兹",
         ja="ベルステツ",
         en="Berstetz",
-        note="全名 贝尔斯特兹·冯达尔冯",
+        note="全名 贝尔斯特兹·冯达尔枫",
     ),
     Entry(
         std="比恩",
@@ -372,7 +372,7 @@ ENTRIES: list[Entry] = [
         note="角色；全名 奔加姆·伊斯坦",
     ),
     Entry(
-        std="加德纳",
+        std="卡德纳",
         ja="カドナー",
         en="Cadner",
         aliases=("[加卡][多德]纳",),
@@ -516,11 +516,11 @@ ENTRIES: list[Entry] = [
         note="角色；全名 柯林·拉布里尔",
     ),
     Entry(
-        std="库乌德",
+        std="康伍德",
         ja="コンウッド",
         en="Conwood",
         aliases=("[库康][乌伍吾]德",),
-        note="角色；全名 库乌德·梅拉乌",
+        note="角色；全名 康伍德·梅拉哈乌",
     ),
     Entry(
         std="科尼亚斯",
@@ -872,7 +872,7 @@ ENTRIES: list[Entry] = [
         ja="エッゾ",
         en="Ezzo",
         aliases=("艾佐",),
-        note="全名 埃佐·加德纳",
+        note="全名 埃佐·卡德纳",
     ),
     Entry(
         std="法布雷斯",
@@ -900,14 +900,11 @@ ENTRIES: list[Entry] = [
         note="角色；全名 法里德·因普森",
     ),
     Entry(
-        std="法尔塞路",
+        std="法赛鲁",
         ja="ファルセイル",
         en="Farsale",
-        aliases=(
-            "法赛鲁",
-            "法尔[塞赛][尔路]",
-        ),
-        note="角色；全名 法尔塞路·卢克尼卡",
+        aliases=("法赛尔", "法尔谢", "法尔[塞赛][尔路]"),
+        note="角色；全名 法赛鲁·卢克尼卡",
     ),
     Entry(
         std="福斯特",
@@ -916,10 +913,11 @@ ENTRIES: list[Entry] = [
         note="角色",
     ),
     Entry(
-        std="法先",
+        std="法乌塞",
         ja="ファウゼン",
         en="Fauzen",
-        note="角色；姓：格林",
+        aliases=("(?<=格林·|古力姆·|卡罗尔·)法先", "(?<=格林·|古力姆·|卡罗尔·)法乌泽"),
+        note="古力姆、卡罗尔的姓；法先也见于办法先、方法先，不单独替换",
     ),
     Entry(
         std="费瑟兰",
@@ -1020,11 +1018,11 @@ ENTRIES: list[Entry] = [
         note="角色",
     ),
     Entry(
-        std="冯达尔冯",
+        std="冯达尔枫",
         ja="フォンダルフォン",
         en="Fondalfon",
-        aliases=("彭达冯",),
-        note="角色；姓：贝尔斯特兹",
+        aliases=("冯达尔冯", "彭达冯"),
+        note="角色；贝尔斯特兹·冯达尔枫",
     ),
     Entry(
         std="弗尔多",
@@ -1173,7 +1171,7 @@ ENTRIES: list[Entry] = [
         ja="ギルダーク",
         en="Gildark",
         aliases=("[吉基]尔达[克库]",),
-        note="马可仕·吉尔达克",
+        note="马科斯·吉尔达克",
     ),
     Entry(
         std="基利安",
@@ -1241,7 +1239,7 @@ ENTRIES: list[Entry] = [
         std="格拉姆达特",
         ja="グラムダート",
         en="Gramdart",
-        note="全名 格拉姆达特·赫鲁斯特伊",
+        note="全名 格拉姆达特·霍尔斯特",
     ),
     Entry(
         std="葛兰希尔黛",
@@ -1283,10 +1281,14 @@ ENTRIES: list[Entry] = [
         note="库珥修别名。LLM 自拟，语料无据（候选 绿色美人/绿色美女/绿美人/绿美女/翠绿美人/翠绿美女/碧绿美人/碧绿美女/绿色丽人/翠绿丽人/碧绿丽人 均 0）",
     ),
     Entry(
-        std="格林",
+        std="古力姆",
         ja="グリム",
         en="Grimm",
-        note="角色；全名 格林·法先",
+        aliases=(
+            "格林(?=·法先|·法乌[塞泽])",
+            r"(?<=\[\[角色:古力姆·法乌塞\|)格林(?=\]\]|·)",
+        ),
+        note="角色；全名 古力姆·法乌塞。格林也用于格林童话等，不单独替换",
     ),
     Entry(
         std="格里莫尔监狱",
@@ -1366,10 +1368,10 @@ ENTRIES: list[Entry] = [
         note="术语；阿斯特雷亚领主镇。语料无据，保留英文",
     ),
     Entry(
-        std="赫鲁贝尔",
+        std="哈利贝尔",
         ja="ハリベル",
         en="Halibel",
-        aliases=("哈利贝尔",),
+        aliases=("赫鲁贝尔",),
         note="角色",
     ),
     Entry(
@@ -1472,10 +1474,11 @@ ENTRIES: list[Entry] = [
         en="Holosseo",
     ),
     Entry(
-        std="赫鲁斯特伊",
+        std="霍尔斯特",
         ja="ホルストイ",
         en="Holstoy",
-        note="角色；姓：格拉姆达特",
+        aliases=("赫鲁斯特伊",),
+        note="角色；格拉姆达特·霍尔斯特",
     ),
     Entry(
         std="荷奈特",
@@ -1965,11 +1968,11 @@ ENTRIES: list[Entry] = [
         note="角色",
     ),
     Entry(
-        std="马可仕",
+        std="马科斯",
         ja="マーコス",
         en="Marcos",
-        aliases=("马科斯",),
-        note="全名 马可仕·吉尔达克",
+        aliases=("马可仕",),
+        note="全名 马科斯·吉尔达克",
     ),
     Entry(
         std="边境伯爵",
@@ -2040,11 +2043,11 @@ ENTRIES: list[Entry] = [
         note="角色",
     ),
     Entry(
-        std="梅拉乌",
+        std="梅拉哈乌",
         ja="メラハウ",
         en="Melahau",
         aliases=("梅拉[乌浩]",),
-        note="角色；姓：库乌德",
+        note="角色；康伍德·梅拉哈乌",
     ),
     Entry(
         std="梅拉奎拉",
@@ -2101,17 +2104,21 @@ ENTRIES: list[Entry] = [
         note="全名 麦克罗托夫·麦克马洪",
     ),
     Entry(
-        std="米尔多",
+        std="米尔德",
         ja="ミルド",
         en="Mild",
-        note="角色；台版 米爾德 与 米尔德 撞车，不归一",
+        note="阿拉姆村的孩子；米尔德短标题与村长旧重定向冲突，米尔多不自动改链",
     ),
     Entry(
-        std="米尔德",
+        std="米尔蒂",
         ja="ミルデ",
         en="Milde",
-        aliases=("米[尔路][德黛]",),
-        note="角色；全名 米尔德·阿拉姆",
+        aliases=(
+            "米[尔路]黛",
+            "米[尔路]德(?=·阿拉姆|村长)",
+            r"(?<=\[\[角色:米尔蒂·阿拉姆\|)米[尔路]德(?=\]\])",
+        ),
+        note="村长米尔蒂·阿拉姆；米尔德、米路德都可指村里的孩子，不按裸名归一",
     ),
     Entry(
         std="迈尔斯",
@@ -3339,7 +3346,7 @@ ENTRIES: list[Entry] = [
         std="缇碧",
         ja="ティビー",
         en="Tivey",
-        aliases=("[堤提缇][比碧]",),
+        aliases=("[堤提缇][比碧](?!较)",),
         note="全名 缇碧·帕尔巴顿",
     ),
     Entry(
@@ -3432,8 +3439,11 @@ ENTRIES: list[Entry] = [
         std="不可视之手",
         ja="不可視の手",
         en="Unseen Hands",
-        aliases=("不可视的手", "看不见的手"),
-        note="术语；怠惰的权能。官方：不可视之手 104 处；异写 不可视的手 1 处、看不见的手 3 处",
+        aliases=(
+            r"(?<=^|术语:|\[\[|\[\[不可视之手\||\[\[术语:不可视之手\|)不可视的手(?=$|\||\]\])",
+            r"(?<=^|术语:|\[\[|\[\[不可视之手\||\[\[术语:不可视之手\|)看不见的手(?=$|\||\]\])",
+        ),
+        note="怠惰的权能；只归一独立术语与链接，不改写手掌、手臂等叙述",
     ),
     Entry(
         std="乌塔卡塔",
@@ -3468,10 +3478,11 @@ ENTRIES: list[Entry] = [
         note="阿斯特雷亚家姓氏段；范/梵 均不在任何相似组，只走全名段精确对；范 的繁体 wiki 用 范（OpenCC s2t 误产 範），故繁体写法显式登记",
     ),
     Entry(
-        std="贝尔托",
+        std="拜耳托尔",
         ja="ベルトール",
         en="Veltol",
-        note="角色；全名 贝尔托·阿斯特雷亚",
+        aliases=("贝尔托尔", "贝尔托"),
+        note="角色；全名 拜耳托尔·阿斯特雷亚",
     ),
     Entry(
         std="恶毒翁",
@@ -3616,10 +3627,11 @@ ENTRIES: list[Entry] = [
         aliases=("娅艾",),
     ),
     Entry(
-        std="雅克托尔",
+        std="亚克托",
         ja="ヤクトル",
         en="Yaktol",
-        note="角色；全名 雅克托尔·苏文",
+        aliases=("雅克托尔",),
+        note="角色；全名 亚克托·苏文",
     ),
     Entry(
         std="亚兹",
@@ -3649,10 +3661,11 @@ ENTRIES: list[Entry] = [
         note="角色；姓：雷哈雷·伊芙桑特",
     ),
     Entry(
-        std="杰比聂尔",
+        std="沙比奈尔",
         ja="ザビーネル",
         en="Zabinel",
-        note="角色；全名 杰比聂尔·卢克尼卡",
+        aliases=("杰比聂尔",),
+        note="角色；全名 沙比奈尔·卢克尼卡",
     ),
     Entry(
         std="赞克",
@@ -3940,10 +3953,6 @@ ENTRIES: list[Entry] = [
         std="沃尔夫",
         ja="ウォルフ",
         note="角色",
-    ),
-    Entry(
-        std="法乌塞",
-        note="古力姆·法乌塞",
     ),
     Entry(
         std="泰戈",
