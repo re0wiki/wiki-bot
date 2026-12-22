@@ -230,7 +230,16 @@ def test_reconciled_names_in_titles_and_prose(old, new):
     assert apply_translation(new) == new
 
 
+QUALIFIED_TITLES = [
+    ("角色:米尔多" + suffix, "角色:米尔德" + suffix)
+    for suffix in ("", "/图库", "/猫语")
+]
+
 QUALIFIED_LINKS = [
+    ("[[角色:米尔多|米尔多]]", "[[角色:米尔德|米尔德]]"),
+    ("[[角色:米尔德|米尔多]]", "[[角色:米尔德|米尔德]]"),
+    ("[[角色:米爾多/图库]]", "[[角色:米尔德/图库]]"),
+    ("[[角色:米尔多|Custom-nav-Mild]]", "[[角色:米尔德|Custom-nav-Mild]]"),
     ("[[角色:米尔德·阿拉姆|米尔德]]", "[[角色:米尔蒂·阿拉姆|米尔蒂]]"),
     ("[[角色:米尔蒂·阿拉姆|米尔德]]", "[[角色:米尔蒂·阿拉姆|米尔蒂]]"),
     ("[[角色:米尔蒂·阿拉姆|米路德]]", "[[角色:米尔蒂·阿拉姆|米尔蒂]]"),
@@ -247,15 +256,26 @@ def test_link_disambiguates_short_display(old, new):
 
 
 def test_mild_and_milde_do_not_steal_each_others_links():
-    # 短标题米尔德与村长的重定向冲突，不能把孩子链接改指村长。
-    text = "[[角色:米尔多|米尔多]]、米尔德和米路德；[[角色:米尔德·阿拉姆|村长]]"
-    assert apply_translation(text) == text.replace("米尔德·阿拉姆", "米尔蒂·阿拉姆")
+    text = "[[角色:米尔多|Mild]]、米尔德和米路德；[[角色:米尔德·阿拉姆|村长]]"
+    assert apply_translation(text) == (
+        "[[角色:米尔德|Mild]]、米尔德和米路德；[[角色:米尔蒂·阿拉姆|村长]]"
+    )
     assert apply_translation("米爾黛村长") == "米尔蒂村长"
     assert apply_translation("米尔德村长和米尔德") == "米尔蒂村长和米尔德"
     table = "*米尔多=><!--as-is-->米爾德<!--/as-is-->;\n*米尔德=><!--as-is-->米爾黛<!--/as-is-->;"
     assert apply_translation(table) == table
-    for title in ("角色:米尔多", "角色:米尔多/图库", "角色:米尔德", "角色:米路德"):
+    for old, new in QUALIFIED_TITLES:
+        assert mv.resolve_move(old) == (new, None)
+        assert mv.resolve_move(new) == (None, None)
+    for title in (
+        "角色:米尔德",
+        "角色:米路德",
+        "角色:米尔多·阿拉姆",
+        "小说:弗拉米尔多次来访",
+        "喜欢的角色:米尔多",
+    ):
         assert mv.resolve_move(title) == (None, None)
+        assert apply_translation(title) == title
 
 
 def test_aliases_respect_word_boundaries_and_protected_text():
@@ -347,7 +367,7 @@ def standalone_forms(alias, std):
             continue
         assert any(
             match.group() == form and std in new
-            for old, new in QUALIFIED_NAMES + QUALIFIED_LINKS
+            for old, new in QUALIFIED_NAMES + QUALIFIED_LINKS + QUALIFIED_TITLES
             for match in re.finditer(alias, old)
         ), (alias, form, std)
 
