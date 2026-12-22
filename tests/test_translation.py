@@ -10,6 +10,7 @@ from itertools import pairwise
 from random import Random
 from typing import Any
 
+import pytest
 import regex as re
 from repo_loader import load_module
 
@@ -25,6 +26,7 @@ translation_name_rules: list[tuple[str, str]] = fx.__dict__["translation_name_ru
 mv = load_module("re0_move", "src/scripts/re0_move.py")
 RULES = mv.RULES
 s2t: Any = fx.__dict__["s2t"]
+t2s: Any = fx.__dict__["t2s"]
 
 
 def normalize(title: str) -> str:
@@ -153,6 +155,150 @@ translations = load_module("translations", "translations.py")
 ENTRIES = list(translations.ENTRIES)
 
 
+def test_reconciled_names_keep_source_identity():
+    names = {(e.en, e.ja): e.std for e in ENTRIES if e.en and e.ja}
+    expected = {
+        ("Mild", "ミルド"): "米尔德",
+        ("Milde", "ミルデ"): "米尔蒂",
+        ("Marcos", "マーコス"): "马科斯",
+        ("Conwood", "コンウッド"): "康伍德",
+        ("Melahau", "メラハウ"): "梅拉哈乌",
+        ("Farsale", "ファルセイル"): "法赛鲁",
+        ("Cadner", "カドナー"): "卡德纳",
+        ("Halibel", "ハリベル"): "哈利贝尔",
+        ("Grimm", "グリム"): "古力姆",
+        ("Fauzen", "ファウゼン"): "法乌塞",
+        ("Veltol", "ベルトール"): "拜耳托尔",
+        ("Zabinel", "ザビーネル"): "沙比奈尔",
+        ("Yaktol", "ヤクトル"): "亚克托",
+        ("Alviero", "アルビエロ"): "阿尔比埃罗",
+        ("Holstoy", "ホルストイ"): "霍尔斯特",
+        ("Fondalfon", "フォンダルフォン"): "冯达尔枫",
+    }
+    assert {key: names[key] for key in expected} == expected
+
+
+def apply_translation(text):
+    from pywikibot import textlib
+
+    fix: Any = fx.fixes["translation"]
+    exceptions = ["keep", *(re.compile(p, re.I) for p in fix["exceptions"]["inside"])]
+    for old, repl in fix["replacements"]:
+        text = textlib.replaceExcept(text, re.compile(old, re.I), repl, exceptions)
+    return text
+
+
+QUALIFIED_NAMES = [
+    ("米尔德·阿拉姆", "米尔蒂·阿拉姆"),
+    ("米路德·阿拉姆", "米尔蒂·阿拉姆"),
+    ("格林·法先", "古力姆·法乌塞"),
+    ("格林·法乌塞", "古力姆·法乌塞"),
+    ("古力姆·法先", "古力姆·法乌塞"),
+    ("格林·法乌泽", "古力姆·法乌塞"),
+    ("卡罗尔·法先", "卡罗尔·法乌塞"),
+]
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        *QUALIFIED_NAMES,
+        ("马可仕·吉尔达库", "马科斯·吉尔达克"),
+        ("库乌德·梅拉乌", "康伍德·梅拉哈乌"),
+        ("康吾德·梅拉浩", "康伍德·梅拉哈乌"),
+        ("法尔塞路·卢克尼卡", "法赛鲁·卢克尼卡"),
+        ("法赛尔", "法赛鲁"),
+        ("艾佐·加德纳", "埃佐·卡德纳"),
+        ("赫鲁贝尔", "哈利贝尔"),
+        ("贝尔托尔·阿斯特雷亚", "拜耳托尔·阿斯特雷亚"),
+        ("贝尔托", "拜耳托尔"),
+        ("杰比聂尔", "沙比奈尔"),
+        ("雅克托尔·苏文", "亚克托·苏文"),
+        ("阿尔维里奥·尤克历乌斯", "阿尔比埃罗·尤克历乌斯"),
+        ("格拉姆达特·赫鲁斯特伊", "格拉姆达特·霍尔斯特"),
+        ("贝尔斯特兹·冯达尔冯", "贝尔斯特兹·冯达尔枫"),
+        ("提比·帕尔巴顿", "缇碧·帕尔巴顿"),
+    ],
+)
+def test_reconciled_names_in_titles_and_prose(old, new):
+    for variant in {old, s2t(old)}:
+        assert mv.resolve_move(f"角色:{variant}/图库") == (f"角色:{new}/图库", None)
+        # 正文保留未改名的繁体段，标题则整题转简。
+        assert t2s(apply_translation(variant)) == new
+    assert apply_translation(old) == new
+    assert mv.resolve_move(f"角色:{new}") == (None, None)
+    assert apply_translation(new) == new
+
+
+QUALIFIED_TITLES = [
+    ("角色:米尔多" + suffix, "角色:米尔德" + suffix)
+    for suffix in ("", "/图库", "/猫语")
+]
+
+QUALIFIED_LINKS = [
+    ("[[角色:米尔多|米尔多]]", "[[角色:米尔德|米尔德]]"),
+    ("[[角色:米尔德|米尔多]]", "[[角色:米尔德|米尔德]]"),
+    ("[[角色:米爾多/图库]]", "[[角色:米尔德/图库]]"),
+    ("[[角色:米尔多|Custom-nav-Mild]]", "[[角色:米尔德|Custom-nav-Mild]]"),
+    ("[[角色:米尔德·阿拉姆|米尔德]]", "[[角色:米尔蒂·阿拉姆|米尔蒂]]"),
+    ("[[角色:米尔蒂·阿拉姆|米尔德]]", "[[角色:米尔蒂·阿拉姆|米尔蒂]]"),
+    ("[[角色:米尔蒂·阿拉姆|米路德]]", "[[角色:米尔蒂·阿拉姆|米尔蒂]]"),
+    ("[[角色:格林·法先|格林]]", "[[角色:古力姆·法乌塞|古力姆]]"),
+    ("[[角色:格林·法先|格林·莱蒙蒂斯]]", "[[角色:古力姆·法乌塞|古力姆·莱蒙蒂斯]]"),
+    ("[[角色:古力姆·法乌塞|格林]]", "[[角色:古力姆·法乌塞|古力姆]]"),
+]
+
+
+@pytest.mark.parametrize(("old", "new"), QUALIFIED_LINKS)
+def test_link_disambiguates_short_display(old, new):
+    assert apply_translation(old) == new
+    assert apply_translation(new) == new
+
+
+def test_mild_and_milde_do_not_steal_each_others_links():
+    text = "[[角色:米尔多|Mild]]、米尔德和米路德；[[角色:米尔德·阿拉姆|村长]]"
+    assert apply_translation(text) == (
+        "[[角色:米尔德|Mild]]、米尔德和米路德；[[角色:米尔蒂·阿拉姆|村长]]"
+    )
+    assert apply_translation("米爾黛村长") == "米尔蒂村长"
+    assert apply_translation("米尔德村长和米尔德") == "米尔蒂村长和米尔德"
+    table = "*米尔多=><!--as-is-->米爾德<!--/as-is-->;\n*米尔德=><!--as-is-->米爾黛<!--/as-is-->;"
+    assert apply_translation(table) == table
+    for old, new in QUALIFIED_TITLES:
+        assert mv.resolve_move(old) == (new, None)
+        assert mv.resolve_move(new) == (None, None)
+    for title in (
+        "角色:米尔德",
+        "角色:米路德",
+        "角色:米尔多·阿拉姆",
+        "小说:弗拉米尔多次来访",
+        "喜欢的角色:米尔多",
+    ):
+        assert mv.resolve_move(title) == (None, None)
+        assert apply_translation(title) == title
+
+
+def test_aliases_respect_word_boundaries_and_protected_text():
+    text = (
+        "格林童话、格林、法先；想办法先走，按老方法先做。请他提比较好。"
+        "不可视的手掌、不可视的手臂、眼睛看不见的手、像被看不见的手推动。\n"
+        "| name_ja = 格林·法先\n"
+        "<!--as-is-->米爾黛·阿拉姆、格林·法先、最優紀行<!--/as-is-->\n"
+        "[[File:马可仕头像.png|马可仕]]"
+    )
+    assert apply_translation(text) == text.replace("|马可仕]]", "|马科斯]]")
+    for phrase in ("看不见的手", "不可视的手"):
+        unrelated = f"[[术语:手|{phrase}]]、{{{{Q|{phrase}|手}}}}"
+        assert apply_translation(unrelated) == unrelated
+        assert mv.resolve_move(f"术语:{phrase}") == ("术语:不可视之手", None)
+        assert (
+            apply_translation(f"[[{phrase}|{phrase}]]") == "[[不可视之手|不可视之手]]"
+        )
+        assert apply_translation(f"[[术语:{phrase}|{phrase}]]") == (
+            "[[术语:不可视之手|不可视之手]]"
+        )
+
+
 def entry_order_key(e):
     """人工维护顺序：英文原名（忽略大小写）字典序，空英文名按标准名收尾。"""
     return (not e.en, e.en.casefold(), e.std)
@@ -213,6 +359,19 @@ def test_ja_en_name_granularity_matches():
     assert not bad, f"以下条目的日英姓名段数不一致: {bad}"
 
 
+def standalone_forms(alias, std):
+    """正向断言限定的写法须有可执行的上下文用例，不能剥掉断言当作裸别名。"""
+    for form in expand_class_pattern(alias) or {alias}:
+        if ("(?=" not in alias and "(?<=" not in alias) or re.fullmatch(alias, form):
+            yield form
+            continue
+        assert any(
+            match.group() == form and std in new
+            for old, new in QUALIFIED_NAMES + QUALIFIED_LINKS + QUALIFIED_TITLES
+            for match in re.finditer(alias, old)
+        ), (alias, form, std)
+
+
 def test_aliases_no_collision():
     """别名：不重复登记、不撞任何标准名。
 
@@ -223,8 +382,7 @@ def test_aliases_no_collision():
     bad = []
     for e in ENTRIES:
         for a in e.aliases:
-            forms = expand_class_pattern(a) or {a}
-            for f in forms:
+            for f in standalone_forms(a, e.std):
                 if f == e.std:
                     continue  # pattern 覆盖本家标准名（如音位类含标准拼写），非碰撞
                 if f in names:
@@ -243,15 +401,12 @@ def test_aliases_normalize_to_entry_name():
     fixes 替换链保证。
     """
 
-    def forms_of(a):
-        return expand_class_pattern(a) or {a}
-
     bad = [
         (f, e.std, normalize(f))
         for e in ENTRIES
         if "{{" not in e.std
         for a in e.aliases
-        for f in forms_of(a)
+        for f in standalone_forms(a, e.std)
         if normalize(f) != e.std
     ]
     assert not bad, f"以下别名未归一到条目名: {bad}"
@@ -264,7 +419,7 @@ def test_aliases_and_traditional_forms_normalize_via_move():
         if "{{" in e.std:
             continue
         for a in e.aliases:
-            for f in expand_class_pattern(a) or {a}:
+            for f in standalone_forms(a, e.std):
                 for variant in {f, s2t(f)}:
                     got = mv.resolve_move(variant)
                     if variant == e.std:

@@ -684,11 +684,11 @@ def _build_translation_rules(entries):
     # 全部替换规则合成单趟 alternation：同一位置只提交一次 = 真长匹配优先
     # （短规则无法再命中长名/长别名内部）；单趟语义下恒等转换也消耗文本。
     # 大 alternation 靠 regex 模块的 trie 优化（stdlib re 逐位置顺序试探会慢三个数量级）。
-    alt_items = sorted(name_items + pair_items, key=lambda x: (-x[0], x[1], x[2]))
-    # re0_move 消费的别名对：与 alternation 同数据（别名子集、同排序键）。
-    pairs = [
-        (p, n) for _, p, n in sorted(pair_items, key=lambda x: (-x[0], x[1], x[2]))
-    ]
+    # 等长时先试带上下文的异写，再由标准名兜底；否则「米尔德」会吃掉
+    # 「米尔德·阿拉姆」里指向村长的名段。两组各自有序，稳定排序保留优先级。
+    pair_items.sort(key=lambda x: (-x[0], x[1], x[2]))
+    alt_items = sorted(pair_items + name_items, key=lambda x: -x[0])
+    pairs = [(p, n) for _, p, n in pair_items]
     return name_rules, alt_items, pairs
 
 
