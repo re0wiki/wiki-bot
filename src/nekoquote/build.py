@@ -126,6 +126,8 @@ def emit_entry(fields):
 
 def emit_table(entries):
     """月表 lua 全文。"""
+    if not entries:
+        return "local p = {}\n\np.list = {}\n\nreturn p\n"
     body = "\n".join(emit_entry(e["fields"]) for e in entries)
     return f"local p = {{}}\n\np.list = {{\n{body}\n}}\n\nreturn p\n"
 
@@ -371,7 +373,12 @@ def _load_base_buckets():
     existing_ids = set()
     total = 0
     for f in sorted((DATA / "lua_base").glob("*.lua")):
-        for fields, block in parse_table(f.read_text(encoding="utf-8")):
+        text = f.read_text(encoding="utf-8")
+        # 仅重放基线中确有的标准空表；解析不到条目不等于空表。
+        if text == emit_table([]):
+            buckets.setdefault(f.stem, [])
+            continue
+        for fields, block in parse_table(text):
             total += 1
             src = fget(fields, "src") or ""
             existing_ids.update(STATUS_RE.findall(src))

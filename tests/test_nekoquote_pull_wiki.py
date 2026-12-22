@@ -209,6 +209,38 @@ def test_pull_wiki_refreshes_replayable_live_snapshot(monkeypatch, tmp_path):
     assert (tmp_path / "lua_live" / "2026-10.lua").read_text(encoding="utf-8") == online
 
 
+def test_pull_replays_existing_empty_month_without_creating_missing_months(
+    monkeypatch, tmp_path
+):
+    online = "local p = {}\n\np.list = {}\n\nreturn p\n"
+    base = tmp_path / "lua_base"
+    base.mkdir()
+    (base / "2026-10.lua").write_text(online, encoding="utf-8")
+
+    assert (
+        run_pull_wiki_with_online(monkeypatch, tmp_path, {}, {}, online, "OLD\n") == 0
+    )
+    for directory in ("lua", "lua_live"):
+        (month,) = (tmp_path / directory).glob("*.lua")
+        assert month.name == "2026-10.lua"
+        assert month.read_text(encoding="utf-8") == online
+
+
+def test_unparseable_month_is_not_an_empty_month(monkeypatch, tmp_path):
+    base = tmp_path / "lua_base"
+    base.mkdir()
+    broken = "local p = {}\n\np.list = {\n"
+    (base / "2026-10.lua").write_text(broken, encoding="utf-8")
+
+    assert (
+        run_pull_wiki_with_online(monkeypatch, tmp_path, {}, {}, broken, "OLD\n") == 1
+    )
+    assert not (tmp_path / "lua" / "2026-10.lua").exists()
+    assert (tmp_path / "lua_live" / "2026-10.lua").read_text(
+        encoding="utf-8"
+    ) == "OLD\n"
+
+
 def test_unreplayable_online_edit_is_rejected_before_live_refresh(
     monkeypatch, tmp_path
 ):

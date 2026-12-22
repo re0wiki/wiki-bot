@@ -49,7 +49,7 @@ uv run python -m src.nekoquote.merge "${export_dir:?请指定导出目录}"
 ## 故障处理
 
 - **wiki 改月表后回写**：运行 `uv run python -m src.nekoquote.pull_wiki`，避免重建时覆盖人工修译或消歧。`lua_base` 月份整表刷新；raw 条目回写 `zh.json`（t/q）和 `tweets.json`（jt/jq）。清空或删除译文会写 `zh_deleted`/`qzh_deleted`，阻止自动补回。raw 条目缺失会中止。只有完整重建与线上逐月一致才刷新 `lua_live`；失败时先核对已写的本地源数据，不把旧部署基线当作源数据未改的证明。
-- **未来月份保持缺页**：该月首条语录部署时由 create-only 路径创建月表与 `/doc`；`Module:NekoQuoteDoc` 当前年的月签截止当前月（UTC），历史年份显示 12 个月。空表不进入 `lua`/`lua_live` 构建快照，预建空占位会使该月首条语录触发「已存在但无部署基线」保护。
+- **区分已有空表与缺页**：`lua_base` 中已有的标准空月表也要在 `lua` 和 `lua_live` 逐月重放。不要为未来月份预建空占位；没有部署基线的既有页会触发保护。缺页由首条语录部署时走 create-only 创建月表与 `/doc`。`Module:NekoQuoteDoc` 当前年的月签截止当前月（UTC），历史年份显示 12 个月。
 - **部署保护的范围**：`deploy.py` 只对本地构建与 `lua_live` 不同或无快照的月表取线上现文，忽略文件尾换行。线上已等于新稿就只检查 `/doc`；否则线上偏离基线或已有页缺基线均中止。先核对差异，再按需 `pull_wiki`。主模块按 `build.MAIN` 同步；变更月的 `/doc` 缺 `{{NekoQuoteDoc}}` 时写入骨架。两者都没有月表的三方比对，部署前要另核人工改动。已有页保存绑定已读 revid，新页用 create-only；遇冲突停下核对。
 - **模型截断不等于翻译成功**：任何 `finish_reason=length` 都不入库；可拆批次自动二分，单条仍截断则非零终止。不要用已有部分 content 冒充完整译文。
 - **LLM 请求排障日志**：每次请求、HTTP 响应与网络异常追加到 `logs/nekoquote_llm.jsonl`；chain stdout 只保留各阶段末尾 400 字，完整诊断以该文件为准。日志记录 payload SHA-256、输入字符数、逐次耗时、HTTP 状态、request id、CF-Ray、Server、Retry-After、错误摘要，以及成功响应的 `finish_reason`、`usage`、正文/reasoning 字符数；不记录 prompt 或译文正文。
