@@ -1,5 +1,8 @@
 """src/scripts/re0_category.py 的纯函数测试（不触碰 wiki）。"""
 
+from unittest.mock import Mock
+
+import pytest
 from repo_loader import load_module
 
 rc = load_module("re0_category", "src/scripts/re0_category.py")
@@ -55,6 +58,33 @@ def test_cat_line_mid_text_not_matched():
 
 # endregion
 # region parse_en_link
+@pytest.mark.parametrize(
+    "hidden", ["<!--{}-->", "<nowiki>{}</nowiki>", "<pre>{}</pre>"]
+)
+def test_ignore_disabled_declarations_and_converge(hidden):
+    old = hidden.format("\n[[en:Old]]\n[[Category:Deceased]]\n")
+    text = old + "\n[[EN:new_page#History|x]]\n"
+    assert rc.parse_en_link(text) == "New page"
+    revised = sync(text, en_cats=["Deceased"])[0]
+    assert revised == old + "\n[[Category:已故角色]]\n[[EN:new_page#History|x]]\n"
+    assert sync(revised, registered={"已故角色"}, en_cats=["Deceased"])[0] is None
+    dead = hidden.format("[[Category:自动清空分类]][[en:Category:Deceased]]")
+    assert not rc.find_autoempty({"Deceased": dead})
+    assert not rc.build_mapping({"已故角色": dead})[0]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[[Category:Deceased]]另见[[Other]]",
+        "[[Category:Deceased]]<!--保留-->",
+        "{{#if:1|\n[[Category:Deceased]]\n}}",
+    ],
+)
+def test_only_manage_standalone_category_lines(text):
+    assert sync(text)[0] is None
+
+
 def test_parse_en_link_first():
     assert (
         rc.parse_en_link("正文\n[[en:Natsuki Subaru]]\n[[en:Other]]")
@@ -216,23 +246,44 @@ def _resp(pages, normalized=(), redirects=()):
     return {"query": q}
 
 
+def _fetch(data, titles):
+    site = Mock()
+    site.simple_request.return_value.submit.return_value = data
+    return rc.fetch_categories(site, titles)
+
+
 def test_resolve_en_cats_plain():
     data = _resp([{"title": "A", "categories": [{"title": "Category:X"}]}])
-    assert rc.resolve_en_cats(data, ["A"]) == {"A": ["X"]}
+    assert _fetch(data, ["A"]) == {"A": ["X"]}
 
 
 def test_resolve_en_cats_normalized_and_redirect():
     data = _resp(
-        [{"title": "B", "categories": [{"title": "Category:X"}]}],
+        [{"title": "C", "categories": [{"title": "Category:X"}]}],
         normalized=[("a", "A")],
-        redirects=[("A", "B")],
+        redirects=[("A", "B"), ("B", "C")],
     )
-    assert rc.resolve_en_cats(data, ["a"]) == {"a": ["X"]}
+    assert _fetch(data, ["a"]) == {"a": ["X"]}
 
 
 def test_resolve_en_cats_missing():
     data = _resp([{"title": "A", "missing": True}])
-    assert rc.resolve_en_cats(data, ["A"]) == {"A": None}
+    assert _fetch(data, ["A"]) == {"A": None}
+
+
+def test_conflict_snapshot_follows_category_continuation():
+    site = Mock()
+    first = {
+        "title": "A",
+        "revisions": [{"revid": 3, "slots": {"main": {"content": ""}}}],
+    }
+    cursor = {"clcontinue": "1|Zed", "continue": "||"}
+    site.simple_request.return_value.submit.side_effect = [
+        {**_resp([first]), "continue": cursor},
+        _resp([{"title": "A", "categories": [{"title": "Category:Zed"}]}]),
+    ]
+    assert rc.load_page_snapshot(site, "A") == ("", {"Zed"}, 3)
+    assert cursor.items() <= site.simple_request.call_args.kwargs.items()
 
 
 def test_parse_page_snapshot_includes_revid():
@@ -253,7 +304,7 @@ def test_save_category_page_reloads_after_conflict(monkeypatch):
 
     class FakePage:
         def __init__(self, site, title):
-            self.text = None
+            self.text = calls[-1][0] if calls else None
 
         def save(self, **kwargs):
             calls.append((self.text, kwargs))
@@ -278,6 +329,17 @@ def test_save_category_page_reloads_after_conflict(monkeypatch):
     assert result[0] == "重算文本"
     assert [call[1]["baserevid"] for call in calls] == [90, 101]
     assert calls[1][0] == "重算文本"
+    assert calls[1][1]["nocreate"]
+
+
+def test_readback_disagreement_does_not_count_as_success(monkeypatch):
+    page = Mock()
+    monkeypatch.setattr(rc.pwb, "Page", Mock(side_effect=[page, Mock(text="其他修订")]))
+    with pytest.raises(RuntimeError, match="回读"):
+        rc.save_category_page(
+            object(), "页面", ("新文本", set(), set(), [], []), 1, Mock()
+        )
+    page.save.assert_called_once()
 
 
 def test_save_category_page_conflict_can_become_noop(monkeypatch):

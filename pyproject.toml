@@ -19,7 +19,7 @@ extend-exclude = ['pwb', 'logs', '*.md']
 src = [".", "pwb"]
 # watchdog 经 runpy 运行在项目 venv 之外，入口和共享模块均须兼容 Python 3.11，
 # 避免 Ruff 按项目版本改成 PEP 758 的无括号 except 等新语法。
-per-file-target-version = { "src/tools/recent_changes_watchdog.py" = "py311", "src/atomic_json.py" = "py311" }
+per-file-target-version = { "src/tools/recent_changes_watchdog.py" = "py311", "src/atomic_json.py" = "py311", "src/wiki_http.py" = "py311" }
 
 [tool.ruff.lint.per-file-ignores]
 # user-config.py 的名字由 pywikibot 注入；user-fixes.py 的 fixes 由
@@ -29,10 +29,10 @@ per-file-target-version = { "src/tools/recent_changes_watchdog.py" = "py311", "s
 # langs 等类属性字典是 pywikibot family 文件的既定写法。
 "families/*.py" = ["RUF012"]
 
-# 裸 pytest 只收 tests/：仓库里允许存在带顶层执行逻辑的 test_ 前缀工具脚本
-# （如 src/tools/test_pwb_throttle.py），全树收集会 import 并引爆其副作用。
+# 裸 pytest 只收自有离线测试，不扫描子模块和运行期目录。
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 
 # ty 无法静态解析 PEP 660 editable finder，需显式把 submodule 根目录加入搜索路径
 # （仅影响 import 解析）。exclude 控制检查范围：pywikibot 是上游代码，

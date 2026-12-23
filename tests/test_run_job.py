@@ -6,6 +6,8 @@ from subprocess import CalledProcessError
 import pytest
 from repo_loader import load_module
 
+from src.jobs.jobs import jobs
+
 rj = load_module("run_job", "src/jobs/run_job.py")
 
 
@@ -19,6 +21,12 @@ def test_cmd_uses_current_interpreter():
 
 def test_normal_job_gets_always():
     assert rj.build_cmd(["replace", "-fix:misc"])[-1] == "-always"
+
+
+def test_isbn_scans_main_namespace_instead_of_insource():
+    command = next(job.cmd for job in jobs if job.name == "fix:isbn")
+    assert "-start:!" in command
+    assert not any("insource:" in arg for arg in command)
 
 
 def test_simulate_replaces_always():

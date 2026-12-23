@@ -86,6 +86,65 @@ def test_parse_diff_multivalue_class_and_inline_marks():
     assert all("不变" not in v for _, v in lines)
 
 
+def test_diff_preserves_whitespace_and_attribute_order():
+    body = (
+        '<td class="diff-deletedline"><div> abc </div></td>'
+        "<td data-x='1' class='other diff-addedline'><div>abc</div></td>"
+        '<td class="diff-addedline" lang="zh"><div><br /></div></td>'
+        '<td class="diff-deletedline"><del>&lt;x&gt;</del></td>'
+    )
+    assert wd.parse_diff(body) == [
+        ("-", " abc "),
+        ("+", "abc"),
+        ("+", ""),
+        ("-", "〔<x>〕"),
+    ]
+
+
+def test_partial_diff_fails_closed(poll, monkeypatch):
+    path, _, _ = poll
+    before = path.read_bytes()
+    api = wd._get
+    body = '<td class="diff-addedline">正常</td><td class="diff-deletedline">截断'
+    monkeypatch.setattr(
+        wd,
+        "_get",
+        lambda p: {"compare": {"body": body}} if p["action"] == "compare" else api(p),
+    )
+    with pytest.raises(RuntimeError):
+        wd.main()
+    assert path.read_bytes() == before
+
+
+def test_new_page_includes_blank_lines(monkeypatch):
+    rev = {"slots": {"main": {"content": "\n a\n\nb"}}}
+    monkeypatch.setattr(
+        wd, "_get", lambda _: {"query": {"pages": [{"revisions": [rev]}]}}
+    )
+    assert wd.fetch_group_lines({"is_new": True, "to_rev": 1}) == [
+        "+ ",
+        "+  a",
+        "+ ",
+        "+ b",
+    ]
+
+
+def test_long_retry_after_stops_without_resending(monkeypatch):
+    import time
+    from unittest.mock import Mock
+
+    from src import wiki_http
+
+    monkeypatch.setattr(wiki_http, "_resume_after", 0.0)
+    response = Mock(status_code=429, headers={"Retry-After": "3600"})
+    get = Mock(return_value=response)
+    monkeypatch.setattr(wd.requests, "get", get)
+    monkeypatch.setattr(time, "sleep", Mock())
+    with pytest.raises(RuntimeError, match="Retry-After"):
+        wd._get({})
+    assert get.call_count == 1
+
+
 def test_fetch_new_changes_accepts_reached_waterline(monkeypatch):
     change = _change(100, "A", "页1", 10, 9)
     change["ns"] = 0
