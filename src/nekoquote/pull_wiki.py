@@ -1,41 +1,29 @@
-"""wiki 月表现态回写本地源数据：lua_base 文件 + zh.json 译文字段 + tweets.json 原文字段。
+"""运行 ``uv run python -m src.nekoquote.pull_wiki`` 将 wiki 月表改动回写本地。
 
-月表条目两个来源都只在构建期读本地数据——lua_base 零变换重放、zh.json/tweets.json
-经 merge_raw 重新生成（见 build.py）——因此 wiki 侧直接改月表（如 {{Seirei or Elf}}
-复核消歧，fix:translation 也会命中月表 jt 字段里的「妖精」等词）不落回本地，
-下轮增量同步重建即回潮。wiki 侧改完后跑 `uv run python -m src.nekoquote.pull_wiki`。
-
-字段归属与 merge_raw 对称（仅对 lua_base 之外的月份逐字段回写；lua_base 月份
-由整文件刷新覆盖——其条目是 P8 时代管线生成的，加工逻辑与 raw_tweet_entry 不同，
-逐字段比对必然误报）：
-- t → zh.json 回答推记录的 zh；q → zh.json 提问推记录的 qzh
-  （提问推 = tweets.json 里该推 reply_to 指向的非长月推）；
-- jt → tweets.json 该推的 text；jq → tweets.json 提问推的 text
-  （比较前先做与 build 相同的加工再比对，回写的是加工后文本——重放幂等）。
+既有基线按月刷新；raw 条目的 jt/jq 对应作者和提问原文，t/q 对应 zh/qzh。
+删除译文保留删除标记，无法如实署名的正文改动拒绝自动回写。仅在暂存目录
+完整重放并逐月核对后发布源数据、构建产物、部署快照和基线清单。
 """
 
 import json
 import re
 import shutil
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pywikibot
 from pywikibot import pagegenerators
 
-from . import DATA, build
-from .build import STATUS_RE, fget, parse_table, strip_tco
+from . import DATA, bootstrap, build
+from .build import STATUS_RE, parse_table, strip_tco
+from .lua_table import field_value
+from .publication import publish
 from .state import state_lock, write_json
 
 MONTH_RE = re.compile(r"^NekoQuote/(\d{4}-\d{2})$")
 MENTION_RE = re.compile(r"^(@\w+\s*)+")
 BR_RE = re.compile(r"\s*\r?\n\s*")
-
-
-def unescape(quote: str, raw: str) -> str:
-    """build.esc 的逆操作：先保护 \\ 再解引号转义，最后还原。"""
-    return (
-        raw.replace("\\\\", "\x00").replace("\\" + quote, quote).replace("\x00", "\\")
-    )
 
 
 def proc_jt(text: str) -> str:
@@ -127,7 +115,7 @@ def field_changed(month, tid, name, target, present) -> bool:
     deleted_key = f"{key}_deleted" if expected is None else None
     if name in present:
         quote, raw = present[name]
-        value = unescape(quote, raw)
+        value = raw if quote.startswith("[") else build.unescape(raw)
     else:
         value = ""
     if absent_value_skipped(name, rec, key, deleted_key, present, value):
@@ -141,6 +129,9 @@ def field_changed(month, tid, name, target, present) -> bool:
             rec.pop(deleted_key, None)
     else:
         rec.pop(key, None)
+        if key == "zh":
+            rec.pop("provider", None)
+            rec.pop("model", None)
         if deleted_key:
             # 与「从未翻译」区分：人工删除后不得由下一轮 translate 再生。
             rec[deleted_key] = True
@@ -149,7 +140,7 @@ def field_changed(month, tid, name, target, present) -> bool:
 
 def writeback_entry(month: str, fields: list, zh: dict, tw: dict) -> tuple[int, int]:
     """单条目字段回写（非 lua_base 月份）。返回 (zh.json 改动数, tweets.json 改动数)。"""
-    m = STATUS_RE.search(fget(fields, "src") or "")
+    m = STATUS_RE.search(field_value(fields, "src"))
     if not m or m.group(1) not in tw:
         return 0, 0
     tid = m.group(1)
@@ -169,114 +160,102 @@ def writeback_entry(month: str, fields: list, zh: dict, tw: dict) -> tuple[int, 
     return n_zh, n_tw
 
 
-def load_base_ids() -> set[str]:
-    """lua_base 已覆盖的推 id。"""
-    ids = set()
-    for f in (DATA / "lua_base").glob("*.lua"):
-        for fields, _ in parse_table(f.read_text(encoding="utf-8")):
-            if m := STATUS_RE.search(fget(fields, "src") or ""):
-                ids.add(m.group(1))
-    return ids
-
-
-def writeback_pages(pages, zh, tw):
-    """逐月回写，返回线上文本、线上 raw id 与三类改动计数。"""
+def _stage_pages(stage, pages, zh, tw):
+    """只改临时基线及内存记录。不能把人工增改的正文记到旧模型名下。"""
+    base = stage / "lua_base"
+    original_ids = build.base_status_ids(stage)
     online_pages = {}
-    wiki_raw_ids = set()
     n_zh = n_tw = n_base = 0
     preloaded = pagegenerators.PreloadingGenerator(pages.values())
     for month, page in zip(pages, preloaded, strict=True):
-        online = page.text if page.text.endswith("\n") else page.text + "\n"
+        online = page.text.rstrip("\n") + "\n"
+        entries = parse_table(online)
+        baseline = base / f"{month}.lua"
+        if baseline.exists():
+            old = parse_table(baseline.read_text(encoding="utf-8"))
+            if len(entries) < len(old):
+                raise ValueError(f"{month} 基线条目数减少，请核实完整性")
         online_pages[month] = online
-        refreshed = refresh_base(month, online, DATA / "lua_base")
-        if refreshed is not None:
-            n_base += refreshed
-            continue
-        for fields, _ in parse_table(page.text):
-            if m := STATUS_RE.search(fget(fields, "src") or ""):
-                wiki_raw_ids.add(m.group(1))
+        for fields, _ in entries:
+            match = STATUS_RE.search(field_value(fields, "src"))
+            if not match or match[1] in original_ids or match[1] not in tw:
+                continue
+            tid = match[1]
+            translated = field_value(fields, "t")
+            if translated and translated != zh.get(tid, {}).get("zh"):
+                raise ValueError(
+                    f"{month} {tid} 人工新增或改写译文无法沿用模型署名，请核实来源"
+                )
             changed_zh, changed_tw = writeback_entry(month, fields, zh, tw)
             n_zh += changed_zh
             n_tw += changed_tw
-    return online_pages, wiki_raw_ids, n_zh, n_tw, n_base
+        if refresh_base(month, online, base):
+            n_base += 1
+    if missing := original_ids - build.base_status_ids(stage):
+        raise ValueError(f"基线缺少既有推文：{sorted(missing)[:10]}")
+    return online_pages, n_zh, n_tw, n_base
 
 
-def replay_diff(online_pages):
-    """完整重建并返回 (线上不匹配月份, 本地独有月份)；清理失败返回 None。"""
-    outdir = DATA / "lua"
-    try:
-        if outdir.exists():
-            shutil.rmtree(outdir)
-    except OSError as e:
-        print(f"构建输出清理失败；未更新 lua_live: {e}")
-        return None
-    build.main()
-    generated_months = {f.stem for f in outdir.glob("*.lua")}
-    mismatched = [
-        month
-        for month, online in online_pages.items()
-        if not (outdir / f"{month}.lua").exists()
-        or (outdir / f"{month}.lua").read_text(encoding="utf-8") != online
-    ]
-    return mismatched, generated_months - online_pages.keys()
-
-
-def refresh_live(online_pages) -> int:
-    """重放保真后推进部署快照，返回更新月表数。"""
-    live_dir = DATA / "lua_live"
-    live_dir.mkdir(parents=True, exist_ok=True)
-    n_live = 0
-    for month, online in online_pages.items():
-        live = live_dir / f"{month}.lua"
-        if not live.exists() or live.read_text(encoding="utf-8") != online:
-            live.write_text(online, encoding="utf-8")
-            n_live += 1
-    return n_live
+def _replay(stage, pages):
+    zh = json.loads((DATA / "zh.json").read_text(encoding="utf-8"))
+    tw = json.loads((DATA / "tweets.json").read_text(encoding="utf-8"))
+    shutil.copytree(DATA / "lua_base", stage / "lua_base")
+    if (DATA / "ep_marks.json").exists():
+        shutil.copyfile(DATA / "ep_marks.json", stage / "ep_marks.json")
+    online, n_zh, n_tw, n_base = _stage_pages(stage, pages, zh, tw)
+    if not online:
+        raise ValueError("未取得月表")
+    # 不能用本次刚吸收的 raw 项反证旧库完整；逐条以线上 src 为准。
+    local = {tid for tid, rec in tw.items() if rec.get("author") == "nezumiironyanko"}
+    ids = {
+        tid
+        for text in online.values()
+        for fields, _ in parse_table(text)
+        for tid in STATUS_RE.findall(field_value(fields, "src"))
+    }
+    if missing := local - ids:
+        raise ValueError(f"wiki 月表缺少本地 raw 条目：{sorted(missing)[:10]}")
+    write_json(stage / "zh.json", zh)
+    write_json(stage / "tweets.json", tw)
+    build.main(stage)
+    generated = {
+        p.stem: p.read_text(encoding="utf-8") for p in (stage / "lua").glob("*.lua")
+    }
+    different = {
+        m for m in online.keys() | generated.keys() if online.get(m) != generated.get(m)
+    }
+    missing_live = {p.stem for p in (DATA / "lua_live").glob("*.lua")} - online.keys()
+    if different or missing_live:
+        raise ValueError(f"月份缺失或无法逐字重放：{sorted(different | missing_live)}")
+    shutil.copytree(stage / "lua", stage / "lua_live")
+    bootstrap.write_complete(stage / "lua_base", stage / "lua_base.complete")
+    publish(
+        DATA,
+        stage,
+        (
+            "lua_base",
+            "zh.json",
+            "tweets.json",
+            "lua",
+            "main.lua",
+            "lua_live",
+            "lua_base.complete",
+        ),
+    )
+    print(
+        f"重放核对 {len(online)} 张，基线刷新 {n_base} 张，zh.json 回写 {n_zh} 处，tweets.json 回写 {n_tw} 处"
+    )
 
 
 def _main() -> int:
-    site = pywikibot.Site("zh", "re0")  # 只读，无需登录
-    zh_path = DATA / "zh.json"
-    tw_path = DATA / "tweets.json"
-    zh = json.loads(zh_path.read_text(encoding="utf-8"))
-    tw = json.loads(tw_path.read_text(encoding="utf-8"))
-
-    pages = collect_pages(site)
-    online_pages, wiki_raw_ids, n_zh, n_tw, n_base = writeback_pages(pages, zh, tw)
-    local_raw_ids = {
-        tid for tid, rec in tw.items() if rec.get("author") == "nezumiironyanko"
-    } - load_base_ids()
-    missing = local_raw_ids - wiki_raw_ids
-    if missing:
-        print(
-            f"wiki 月表缺少 {len(missing)} 条本地 raw 条目；未回写，先人工核对: "
-            + ", ".join(sorted(missing)[:10])
-        )
+    site = pywikibot.Site("zh", "re0")
+    try:
+        pages = collect_pages(site)
+        with TemporaryDirectory(prefix=".pull-", dir=DATA) as directory:
+            _replay(Path(directory), pages)
+    except (ValueError, KeyError, OSError) as exc:
+        print(f"回写失败，请核对后再运行：{exc}", file=sys.stderr)
         return 1
-    if n_zh:
-        write_json(zh_path, zh)
-    if n_tw:
-        write_json(tw_path, tw)
-
-    # 只有线上能由回写后的本地源完整重放，才可把它提升为部署基线。
-    diff = replay_diff(online_pages)
-    if diff is None:
-        return 1
-    mismatched, local_only = diff
-    if mismatched or local_only:
-        print(
-            "本地源无法完整重放线上月表；未更新 lua_live: "
-            + ", ".join(sorted(mismatched))
-        )
-        if local_only:
-            print("本地生成但线上缺失的月表: " + ", ".join(sorted(local_only)))
-        return 1
-
-    n_live = refresh_live(online_pages)
-    print(
-        f"lua_base 刷新 {n_base} 张，lua_live 刷新 {n_live} 张，"
-        f"zh.json 回写 {n_zh} 处，tweets.json 回写 {n_tw} 处"
-    )
     return 0
 
 
@@ -286,4 +265,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    import argparse
+
+    argparse.ArgumentParser(description=__doc__).parse_args()
     sys.exit(main())

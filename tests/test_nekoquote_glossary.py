@@ -3,6 +3,7 @@
 import sys
 from pathlib import Path
 from random import Random
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
@@ -29,6 +30,17 @@ def test_glossary_name_segments_injected():
     out = glossary_lines(["ナツキ·リゲルの誕生日"])
     assert "\nナツキ = 菜月\n" in out
     assert "リゲル = 雷吉尔" in out
+
+
+def test_glossary_segments_split_on_space_and_middle_dots():
+    """日文姓名切分同时认空格（菜月 賢一）与两种中点（·、・）。"""
+    space_segs = list(llm._segment_surfaces(SimpleNamespace(ja="菜月 賢一")))
+    assert "菜月" in space_segs and "賢一" in space_segs
+    for sep in ("·", "・"):
+        segs = list(llm._segment_surfaces(SimpleNamespace(ja=f"ナツキ{sep}スバル")))
+        assert segs == ["ナツキ", "スバル"]
+    g = llm._build_glossary()
+    assert g["菜月 賢一"] == "菜月贤一"
 
 
 def test_glossary_no_hit():

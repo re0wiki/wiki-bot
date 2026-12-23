@@ -1,28 +1,56 @@
-"""round-trip 校验：月表 ⊇ lua_base——既有条目零丢失零变形；多出部分 = raw 新推。"""
+"""round-trip 校验：月表 ⊇ lua_base——既有条目零丢失零变形；多出部分 = raw 新推。
+
+两端都经严格完整解析（不支持/不完整/损坏直接判失败），再按跨月全局 Counter
+比较基线条目多重集；空基线、缺失目录或任一不可解析月表均返回非零。
+"""
 
 import sys
 from collections import Counter
+from pathlib import Path
 
 from . import DATA
-from .build import ENTRY_RE, FIELD_RE, field_triple
+from .lua_table import parse_table
 
 
-def entries_of(lua):
-    out = []
-    for bm in ENTRY_RE.finditer(lua):
-        fields = tuple(field_triple(f) for f in FIELD_RE.finditer(bm.group(0)))
-        out.append(fields)
-    return out
+def entries_of(lua: str) -> list[tuple]:
+    """严格解析整张月表；任何未消费或非法内容抛 ValueError。"""
+    return [tuple(fields) for fields, _ in parse_table(lua)]
+
+
+def _counter_from_files(files: list[Path]) -> Counter:
+    counter: Counter = Counter()
+    for f in files:
+        counter.update(entries_of(f.read_text(encoding="utf-8")))
+    return counter
 
 
 def main() -> int:
-    src_counter = Counter()
-    for f in (DATA / "lua_base").glob("*.lua"):
-        src_counter.update(entries_of(f.read_text(encoding="utf-8")))
+    base_dir = DATA / "lua_base"
+    dst_dir = DATA / "lua"
+    base_files = sorted(base_dir.glob("*.lua")) if base_dir.is_dir() else []
+    dst_files = sorted(dst_dir.glob("*.lua")) if dst_dir.is_dir() else []
 
-    dst_counter = Counter()
-    for f in (DATA / "lua").glob("*.lua"):
-        dst_counter.update(entries_of(f.read_text(encoding="utf-8")))
+    try:
+        # 空月表在 Counter 内没有条目，须额外核对其存在性。
+        absent = {f.name for f in base_files} - {f.name for f in dst_files}
+        if any(
+            not entries_of((base_dir / name).read_text(encoding="utf-8"))
+            for name in absent
+        ):
+            raise ValueError(f"缺失基线空月表：{sorted(absent)}")
+        src_counter = _counter_from_files(base_files)
+        dst_counter = _counter_from_files(dst_files)
+    except (OSError, ValueError) as exc:
+        print(f"月表读取或解析失败：{exc}")
+        print("\n校验 失败 ❌")
+        return 1
+
+    if not base_files or sum(src_counter.values()) == 0:
+        print(
+            f"基线为空或缺少月表文件（文件 {len(base_files)}，条目 {sum(src_counter.values())}）"
+        )
+        print("\n校验 失败 ❌")
+        return 1
 
     print(f"基线 {sum(src_counter.values())}，月表 {sum(dst_counter.values())}")
     missing = src_counter - dst_counter
@@ -35,4 +63,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    import argparse
+
+    argparse.ArgumentParser(description=__doc__).parse_args()
     sys.exit(main())

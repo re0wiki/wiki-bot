@@ -5,6 +5,8 @@ import runpy
 import sys
 from pathlib import Path
 
+import pytest
+
 import pywikibot as pwb
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
@@ -82,7 +84,8 @@ def run_translate_without_llm(monkeypatch, tmp_path, tw, zh):
 
     monkeypatch.setattr(llm, "chat", unexpected_chat)
     monkeypatch.delitem(sys.modules, "src.nekoquote.translate", raising=False)
-    runpy.run_module("src.nekoquote.translate")
+    monkeypatch.setattr(sys, "argv", ["translate"])
+    runpy.run_module("src.nekoquote.translate", run_name="__main__")
 
 
 def test_deleted_answer_is_not_regenerated_or_rebuilt(monkeypatch, tmp_path):
@@ -197,6 +200,58 @@ def run_pull_wiki_with_online(
     return pull_wiki._main()
 
 
+@pytest.mark.parametrize("has_old", [False, True])
+def test_no_false_provenance_or_poisoned_json(monkeypatch, tmp_path, has_old):
+    tw = {TID: {"text": "原文", "author": "nezumiironyanko"}}
+    record = {"zh": "模型译文", "provider": "kimi", "model": "K3"}
+    zh = {TID: record} if has_old else {}
+    entry = build.raw_tweet_entry(TID, tw[TID], None)
+    if has_old:
+        build._add_translation(entry, record)
+        entry["fields"].pop()
+    entry["fields"].append(("t", '"', "人工译文"))
+    online = build.emit_table([entry])
+    assert (
+        run_pull_wiki_with_online(monkeypatch, tmp_path, tw, zh, online, "OLD\n") == 1
+    )
+    assert json.loads((tmp_path / "zh.json").read_bytes()) == zh
+    assert (tmp_path / "lua_live/2026-10.lua").read_text() == "OLD\n"
+
+
+@pytest.mark.parametrize(
+    "bad", ["", "local p = {}\n\np.list = {", build.emit_table([])]
+)
+def test_failed_pull_preserves_good_baseline(monkeypatch, tmp_path, bad):
+    base = tmp_path / "lua_base"
+    base.mkdir()
+    good = build.emit_table([build.raw_tweet_entry(TID, {"text": "原文"}, None)])
+    original = base / "2026-10.lua"
+    original.write_text(good, encoding="utf-8")
+    before = original.read_bytes()
+    assert run_pull_wiki_with_online(monkeypatch, tmp_path, {}, {}, bad, good) == 1
+    assert original.read_bytes() == before
+
+
+def test_pull_and_chain_use_the_same_manifest(monkeypatch, tmp_path):
+    from src.nekoquote import bootstrap
+
+    monkeypatch.setattr(bootstrap, "DATA", tmp_path)
+    monkeypatch.setattr(bootstrap, "BASE", tmp_path / "lua_base")
+    monkeypatch.setattr(bootstrap, "COMPLETE", tmp_path / "lua_base.complete")
+    bootstrap.BASE.mkdir()
+    old = build.emit_table(
+        [{"fields": [("src", '"', "2026-10-01"), ("jt", '"', "原文")]}]
+    )
+    (bootstrap.BASE / "2026-10.lua").write_text(old, encoding="utf-8")
+    bootstrap.write_complete()
+    new = old.replace("原文", "新原文")
+    assert run_pull_wiki_with_online(monkeypatch, tmp_path, {}, {}, new, old) == 0
+    assert not bootstrap.needed()
+    assert json.loads(bootstrap.COMPLETE.read_bytes()) == bootstrap.complete_manifest(
+        bootstrap.BASE
+    )
+
+
 def test_pull_wiki_refreshes_replayable_live_snapshot(monkeypatch, tmp_path):
     tw = {TID: {"text": "原文", "author": "nezumiironyanko"}}
     online = build.emit_table([build.raw_tweet_entry(TID, tw[TID], None)])
@@ -256,23 +311,13 @@ def test_unreplayable_online_edit_is_rejected_before_live_refresh(
     ) == "OLD\n"
 
 
-def test_stale_output_cleanup_failure_cannot_promote_live(monkeypatch, tmp_path):
+def test_stale_output_cannot_participate_in_replay(monkeypatch, tmp_path):
     online = build.emit_table([build.raw_tweet_entry(TID, {"text": "线上独有"}, None)])
 
-    def inject_stale_and_cleanup_failure():
+    def inject_stale():
         outdir = tmp_path / "lua"
         outdir.mkdir()
         (outdir / "2026-10.lua").write_text(online, encoding="utf-8")
-        real_rmtree = pull_wiki.shutil.rmtree
-
-        def fail_rmtree(path, ignore_errors=False):
-            if Path(path) == outdir:
-                if ignore_errors:
-                    return
-                raise OSError("injected stale cleanup failure")
-            return real_rmtree(path, ignore_errors=ignore_errors)
-
-        monkeypatch.setattr(pull_wiki.shutil, "rmtree", fail_rmtree)
 
     assert (
         run_pull_wiki_with_online(
@@ -282,10 +327,11 @@ def test_stale_output_cleanup_failure_cannot_promote_live(monkeypatch, tmp_path)
             {},
             online,
             "OLD\n",
-            before=inject_stale_and_cleanup_failure,
+            before=inject_stale,
         )
         == 1
     )
+    assert (tmp_path / "lua/2026-10.lua").read_text(encoding="utf-8") == online
     assert (tmp_path / "lua_live" / "2026-10.lua").read_text(
         encoding="utf-8"
     ) == "OLD\n"
@@ -306,6 +352,7 @@ def test_missing_raw_entry_aborts_without_writing(monkeypatch, tmp_path):
 
     monkeypatch.setattr(pwb, "Site", lambda *args: FakeSite())
     monkeypatch.delitem(sys.modules, "src.nekoquote.pull_wiki")
+    monkeypatch.setattr(sys, "argv", ["pull_wiki"])
     try:
         runpy.run_module("src.nekoquote.pull_wiki", run_name="__main__")
     except SystemExit as exc:

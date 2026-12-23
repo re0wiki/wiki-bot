@@ -278,3 +278,55 @@ def test_latest_original_id_uses_numeric_maximum_across_pages():
 
     assert fxtwitter.latest_original_id(session) == "10"
     assert len(session.calls) == 3
+
+
+def null_cursor_page(results):
+    return FakeResponse(200, {"code": 200, "results": results, "cursor": None})
+
+
+def test_fetch_quotes_unbounded_accepts_null_cursor():
+    session = FakeSession([null_cursor_page([status(3, "正文", created=300)])])
+
+    assert fxtwitter.fetch_quotes(session) == ({"3": "正文"}, "3")
+    assert len(session.calls) == 1
+
+
+def test_fetch_quotes_bounded_null_cursor_before_boundary_fails_without_reaching():
+    session = FakeSession([null_cursor_page([status(3, "正文", created=300)])])
+
+    with pytest.raises(RuntimeError, match="未抵达"):
+        fxtwitter.fetch_quotes(session, stop_id="2")
+
+
+def test_fetch_quotes_empty_text_original_does_not_raise_watermark():
+    session = FakeSession(
+        [
+            page(
+                [
+                    status(500, "", created=500),
+                    status(400, "   ", created=400),
+                    status(300, "有正文", created=300),
+                    status(100, "边界", created=100),
+                ],
+                bottom="must-not-fetch",
+            )
+        ]
+    )
+
+    quotes, newest = fxtwitter.fetch_quotes(session, stop_id="100")
+
+    assert quotes == {"300": "有正文"}
+    assert newest == "300"
+
+
+def test_fetch_quotes_only_empty_text_above_boundary_returns_none_newest():
+    session = FakeSession(
+        [
+            page(
+                [status(500, "", created=500), status(100, "边界", created=100)],
+                bottom="must-not-fetch",
+            )
+        ]
+    )
+
+    assert fxtwitter.fetch_quotes(session, stop_id="100") == ({}, None)

@@ -26,6 +26,8 @@ def make_session() -> requests.Session:
 
 def _is_original(item: dict) -> bool:
     author = item.get("author") or {}
+    if not isinstance(author, dict):
+        return False
     return (
         item.get("type") == "status"
         and str(item.get("id", "")).isdigit()
@@ -48,11 +50,12 @@ def _pages(session):
         data = resp.json()
         if data.get("code") != 200:
             raise RuntimeError(f"FxTwitter 返回错误 code={data.get('code')}")
-        results = data["results"]
+        results = data.get("results") or []
         if not results:
             return
         yield results
-        cursor = data.get("cursor", {}).get("bottom")
+        cursor_obj = data.get("cursor")
+        cursor = cursor_obj.get("bottom") if isinstance(cursor_obj, dict) else None
         if not cursor:
             return
         if cursor in seen_cursors:
@@ -89,15 +92,17 @@ def _collect_page(
         if not _is_original(item):
             continue
         tid = item["id"]
-        if newest is None or int(tid) > int(newest):
-            newest = tid
         if _reached_boundary(item, stop_id, stop_before):
             stopped = True
         if _at_or_before_boundary(item, stop_id, stop_before):
             continue
         text = (item.get("text") or "").strip()
-        if text:
-            quotes.setdefault(tid, text)
+        if not text:
+            # 空正文未入库，不能让 newest 越过它推进水位导致后续漏扫。
+            continue
+        quotes.setdefault(tid, text)
+        if newest is None or int(tid) > int(newest):
+            newest = tid
     return newest, stopped
 
 

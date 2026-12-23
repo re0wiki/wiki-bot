@@ -1,30 +1,22 @@
-"""语录月表构建器：lua_base 解析 → 时间戳归月 → raw 推合流 → 月表 emit。
+"""语录月表构建器：lua_base 严格解析 → 时间戳归月 → raw 推合流 → 月表 emit。
 
-字段保真策略：每条目字段保存 (name, quote, raw_content) 原样三元组，重放零变换；
-仅新推文条目用双引号 + 自有转义。
+字段保真策略：每条目字段保存 (name, quote, raw_content) 原样三元组，重放保留
+原始字段顺序、定界符与转义内文；新推文/新译文字段用双引号 + esc 转义。
+解析失败抛 ValueError，不会当作空表静默丢弃。
 """
 
 import json
 import re
-from datetime import datetime, timedelta, timezone
+import shutil
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 
 from . import DATA
+from .lua_table import esc, field_value, parse_table, unescape
+from .state import stage_lock
 
 JST = timezone(timedelta(hours=9))
 EPOCH = 1288834974657
-
-ENTRY_RE = re.compile(r"\{\s*src\s*=.*?\n\s*\}", re.DOTALL)
-# 教科书式无歧义串模式：双/单引号两分支，内容类各自排除引号与反斜杠（CodeQL py/redos）
-FIELD_RE = re.compile(
-    r"(\w+)\s*=\s*(?:\"((?:\\.|[^\"\\])*)\"|'((?:\\.|[^'\\])*)')", re.DOTALL
-)
-
-
-def field_triple(m):
-    """FIELD_RE 匹配 → (name, quote, raw_content)。双引号分支命中 group(2)，单引号 group(3)。"""
-    if m.group(2) is not None:
-        return m.group(1), '"', m.group(2)
-    return m.group(1), "'", m.group(3)
 
 
 STATUS_RE = re.compile(r"(?:twitter|x)\.com/nezumiironyanko/status/(\d+)")
@@ -34,22 +26,20 @@ DATE_CN = re.compile(r"(\d{4})\.(\d{1,2})\.(\d{1,2})")
 
 def snowflake_jst(tid):
     ms = (int(tid) >> 22) + EPOCH
-    return datetime.fromtimestamp(ms / 1000, JST)
+    epoch_utc = datetime(1970, 1, 1, tzinfo=UTC)
+    return (epoch_utc + timedelta(milliseconds=ms)).astimezone(JST)
 
 
 def is_valid_tweet_month(month: str, now: datetime | None = None) -> bool:
     """只拒绝早于收录起点或晚于当前月的异常 ID，允许自然跨年。"""
-    current = (now or datetime.now(JST)).strftime("%Y-%m")
+    if now is None:
+        now = datetime.now(JST)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=JST)
+    else:
+        now = now.astimezone(JST)
+    current = now.strftime("%Y-%m")
     return "2010-01" <= month <= current
-
-
-def parse_table(lua):
-    """返回 [(fields=[(name,quote,raw)], block_text)]。"""
-    out = []
-    for bm in ENTRY_RE.finditer(lua):
-        fields = [field_triple(f) for f in FIELD_RE.finditer(bm.group(0))]
-        out.append((fields, bm.group(0)))
-    return out
 
 
 def fget(fields, name):
@@ -66,7 +56,7 @@ def _date_from_status(fields, src):
         for n, q, r in fields:
             if n == "src":
                 continue
-            m = STATUS_RE.search(r)
+            m = STATUS_RE.search(r if q.startswith("[") else unescape(r))
             if m:
                 break
     if not m:
@@ -79,11 +69,16 @@ def _date_from_iso(src):
     m = DATE_ISO.search(src)
     if not m:
         return None
-    return (
-        f"{m.group(1)}-{m.group(2)}",
-        datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=JST),
-        "",
-    )
+    try:
+        dt = datetime(
+            int(m.group(1)),
+            int(m.group(2)),
+            int(m.group(3)),
+            tzinfo=JST,
+        )
+    except ValueError:
+        return None
+    return f"{m.group(1)}-{m.group(2)}", dt, ""
 
 
 def _date_from_special_case(src):
@@ -103,7 +98,7 @@ def _date_from_special_case(src):
 
 def derive_date(fields, src_table):
     """返回 (yyyy-mm, sort_key, note)。note 非空 = 特殊处置说明。"""
-    src = fget(fields, "src") or ""
+    src = field_value(fields, "src")
     return (
         _date_from_status(fields, src)
         or _date_from_iso(src)
@@ -111,15 +106,12 @@ def derive_date(fields, src_table):
     )
 
 
-def esc(s):
-    return s.replace("\\", "\\\\").replace('"', '\\"')
-
-
 def emit_entry(fields):
     """fields: [(name, quote, raw)] → lua 条目文本（四空格缩进风格）。"""
     lines = ["    {"]
     for n, q, r in fields:
-        lines.append(f"      {n} = {q}{r}{q},")
+        close = "]" + q[1:-1] + "]" if q.startswith("[") else q
+        lines.append(f"      {n} = {q}{r}{close},")
     lines.append("    },")
     return "\n".join(lines)
 
@@ -136,11 +128,12 @@ MAIN = r"""local p = {}
 
 local getArgs = require('Dev:Arguments').getArgs
 
--- 月表 2010-01 起至当前月（UTC），程序化生成不手列；页面尚未建立的月份 pcall 跳过
+-- 月表 2010-01 起至当前月（JST），程序化生成不手列；页面尚未建立的月份 pcall 跳过
 local data_names = {}
 do
-    local y1 = tonumber(os.date('!%Y'))
-    local m1 = tonumber(os.date('!%m'))
+    local now_jst = os.time() + 9 * 3600
+    local y1 = tonumber(os.date('!%Y', now_jst))
+    local m1 = tonumber(os.date('!%m', now_jst))
     for y = 2010, y1 do
         for m = 1, 12 do
             if y < y1 or m <= m1 then
@@ -262,8 +255,10 @@ return p
 """
 
 
-def emit_main(months):
-    (DATA / "main.lua").write_text(MAIN, encoding="utf-8")
+def emit_main(months, data: Path | None = None):
+    root = DATA if data is None else Path(data)
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "main.lua").write_text(MAIN, encoding="utf-8")
 
 
 def strip_tco(s):
@@ -273,17 +268,10 @@ def strip_tco(s):
     return re.sub(r"\s*https?://(?:t\.co|a\.co)/\S+", "", s).strip()
 
 
-EP_MARKS = (
-    json.loads((DATA / "ep_marks.json").read_text(encoding="utf-8"))
-    if (DATA / "ep_marks.json").exists()
-    else {}
-)
-
-
-def raw_tweet_entry(tid, rec, q_text):
+def raw_tweet_entry(tid, rec, q_text, ep_marks=None):
     dt = snowflake_jst(tid)
     url = f"https://twitter.com/nezumiironyanko/status/{tid}"
-    mark = EP_MARKS.get(tid)
+    mark = (ep_marks or {}).get(str(tid))
     src = f"{dt.strftime('%Y-%m-%d')}{' ' + mark if mark else ''} [{url} 原推]"
     fields = [("src", '"', esc(src))]
     if q_text:
@@ -317,7 +305,10 @@ def _add_translation(entry, zh_record):
         return
     entry["fields"].append(("t", '"', esc(zh)))
     # 机翻署名按生成时记录；缺失元数据时中止，避免错误归因
-    translator = f"{zh_record['provider'].capitalize()} {zh_record['model']}"
+    provider, model = zh_record["provider"], zh_record["model"]
+    if not all(isinstance(x, str) and x.strip() for x in (provider, model)):
+        raise ValueError("正文译文缺少真实 provider 或 model")
+    translator = f"{provider.capitalize()} {model}"
     entry["fields"][0] = (
         "src",
         '"',
@@ -325,31 +316,45 @@ def _add_translation(entry, zh_record):
     )
 
 
-def _prepare_raw_entry(tid, rec, tw, zh_map):
-    entry = raw_tweet_entry(tid, rec, None)
+def _prepare_raw_entry(tid, rec, tw, zh_map, ep_marks=None):
+    entry = raw_tweet_entry(tid, rec, None, ep_marks=ep_marks)
     month = entry["key"].strftime("%Y-%m")
     if not is_valid_tweet_month(month):
-        print(f"  !! 越界月份 {month}（脏 id {tid}），跳过")
         return None
     entry["fields"][1:1] = _question_fields(rec, tw, zh_map)
     _add_translation(entry, zh_map.get(tid, {}))
     return month, entry
 
 
-def merge_raw(buckets, existing_ids):
-    """合流新推（id 级去重）。返回新增条数。中文译文从 zh.json 回填（a/q 字段）。"""
-    tw = json.loads((DATA / "tweets.json").read_text(encoding="utf-8"))
+def merge_raw(
+    buckets,
+    existing_ids,
+    data: Path | None = None,
+    problems: list[str] | None = None,
+):
+    """合流新推（id 级去重）。返回新增条数。中文译文从 zh.json 回填（t/q 字段）。"""
+    root = DATA if data is None else Path(data)
+    tw = json.loads((root / "tweets.json").read_text(encoding="utf-8"))
     zh_map = (
-        json.loads((DATA / "zh.json").read_text(encoding="utf-8"))
-        if (DATA / "zh.json").exists()
+        json.loads((root / "zh.json").read_text(encoding="utf-8"))
+        if (root / "zh.json").exists()
+        else {}
+    )
+    ep_marks = (
+        json.loads((root / "ep_marks.json").read_text(encoding="utf-8"))
+        if (root / "ep_marks.json").exists()
         else {}
     )
     n = 0
-    for tid, rec in tw.items():
+    for tid, rec in sorted(tw.items()):
         if rec.get("author") != "nezumiironyanko" or tid in existing_ids:
             continue
-        prepared = _prepare_raw_entry(tid, rec, tw, zh_map)
+        prepared = _prepare_raw_entry(tid, rec, tw, zh_map, ep_marks=ep_marks)
         if prepared is None:
+            msg = f"越界月份（脏 id {tid}），跳过"
+            print(f"  !! {msg}")
+            if problems is not None:
+                problems.append(msg)
             continue
         month, entry = prepared
         buckets.setdefault(month, []).append(entry)
@@ -368,19 +373,23 @@ def _base_month(fields, source_month, src):
     return month, key, note
 
 
-def _load_base_buckets():
+def _load_base_buckets(data: Path | None = None):
     buckets = {}
     existing_ids = set()
     total = 0
-    for f in sorted((DATA / "lua_base").glob("*.lua")):
+    root = DATA if data is None else Path(data)
+    base_dir = root / "lua_base"
+    for f in sorted(base_dir.glob("*.lua")):
         text = f.read_text(encoding="utf-8")
-        # 仅重放基线中确有的标准空表；解析不到条目不等于空表。
-        if text == emit_table([]):
+        # parse_table 只在完整合法的 p.list 上返回列表；空表返回 []，
+        # 损坏/截断月表直接抛 ValueError，绝不当作空月表。
+        entries = parse_table(text)
+        if not entries:
             buckets.setdefault(f.stem, [])
             continue
-        for fields, block in parse_table(text):
+        for fields, _block in entries:
             total += 1
-            src = fget(fields, "src") or ""
+            src = field_value(fields, "src")
             existing_ids.update(STATUS_RE.findall(src))
             month, key, note = _base_month(fields, f.stem, src)
             buckets.setdefault(month, []).append(
@@ -389,37 +398,92 @@ def _load_base_buckets():
     return buckets, existing_ids, total
 
 
-def _write_buckets(buckets):
-    outdir = DATA / "lua"
+def _sort_datetime(entry):
+    key = entry["key"]
+    if key is None:
+        src = field_value(entry["fields"], "src")
+        parsed = _date_from_iso(src)
+        if parsed is not None:
+            return parsed[1]
+        return datetime(1, 1, 1, tzinfo=JST)
+    if key.tzinfo is None:
+        return key.replace(tzinfo=JST)
+    return key.astimezone(JST)
+
+
+def _entry_sort_key(entry):
+    src = field_value(entry["fields"], "src")
+    tids = STATUS_RE.findall(src)
+    tid = int(tids[0]) if tids else 0
+    return (
+        _sort_datetime(entry),
+        0 if tids else 1,
+        tid,
+        src,
+        tuple(entry["fields"]),
+    )
+
+
+def base_status_ids(data: Path) -> set[str]:
+    """从 ``data/'lua_base'`` 各月表条目的 ``src`` 字段提取长月推 ID 集合。
+
+    只检索 ``src``（不扫 ``jt``/正文或整份源码里的转推链接），严格解析月表。
+    """
+    root = Path(data)
+    ids: set[str] = set()
+    for f in sorted((root / "lua_base").glob("*.lua")):
+        for fields, _block in parse_table(f.read_text(encoding="utf-8")):
+            ids.update(STATUS_RE.findall(field_value(fields, "src")))
+    return ids
+
+
+def _write_buckets(buckets, data: Path | None = None):
+    root = DATA if data is None else Path(data)
+    # 先在内存完成排序与渲染，失败时不产生半写产物。
+    rendered = [
+        (month, emit_table(sorted(entries, key=_entry_sort_key)))
+        for month, entries in sorted(buckets.items())
+    ]
+    outdir = root / "lua"
+    if outdir.exists():
+        # 剔除旧产物，避免已迁移/删除月份残留掩盖重放缺口；清理失败直接抛错。
+        if outdir.is_dir() and not outdir.is_symlink():
+            shutil.rmtree(outdir)
+        else:
+            outdir.unlink()
     outdir.mkdir(parents=True, exist_ok=True)
-    for month, entries in sorted(buckets.items()):
-        # 排序：有时间键的按时刻，无键的（日期精度）排当日最前
-        entries.sort(
-            key=lambda e: (
-                (e["key"] or datetime(1, 1, 1, tzinfo=JST)).strftime("%Y-%m-%d %H:%M")
-                if e["key"]
-                else e["fields"][0][2][:10]
-            )
-        )
-        (outdir / f"{month}.lua").write_text(emit_table(entries), encoding="utf-8")
-    emit_main(buckets.keys())
+    for month, text in rendered:
+        (outdir / f"{month}.lua").write_text(text, encoding="utf-8")
+    emit_main(buckets.keys(), data=root)
     return outdir
 
 
-def main():
+def main(data: Path | None = None) -> None:
+    """构建月表到 ``data``（默认 ``build.DATA``）；允许空 lua_base 本地重放 raw。"""
+    root = DATA if data is None else Path(data)
     # 数据源：本地基线 lua_base（旧主题表已在切流中删除，wiki 上的唯一副本就是月表）
-    buckets, existing_ids, total = _load_base_buckets()
-    problems = []
+    buckets, existing_ids, total = _load_base_buckets(root)
+    problems = [
+        f"{month} {e['note']}: {(fget(e['fields'], 'src') or '')[:40]}"
+        for month, entries in sorted(buckets.items())
+        for e in entries
+        if e.get("note")
+    ]
+    n_raw = merge_raw(buckets, existing_ids, data=root, problems=problems)
     print(
         f"解析 {total} 条，入桶 {sum(len(v) for v in buckets.values())}，问题 {len(problems)}，既有推 id {len(existing_ids)}"
     )
-
-    n_raw = merge_raw(buckets, existing_ids)
+    if problems:
+        print(f"  问题示例：{'；'.join(problems[:3])}")
     print(f"合流新推 {n_raw} 条")
 
-    outdir = _write_buckets(buckets)
-    print(f"emit {len(buckets)} 张月表 → {outdir}，主模块 → {DATA / 'main.lua'}")
+    outdir = _write_buckets(buckets, data=root)
+    print(f"emit {len(buckets)} 张月表 → {outdir}，主模块 → {root / 'main.lua'}")
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    with stage_lock(DATA):
+        main()

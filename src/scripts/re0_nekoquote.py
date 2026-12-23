@@ -67,8 +67,12 @@ def _store_new_quotes(found: dict) -> bool:
 
 def _next_state(state: dict, newest: str | None) -> dict:
     previous = state.get("last_original_id") if state.get("source") == SOURCE else None
+    if previous is not None and str(previous).isdigit():
+        previous = str(previous)
+    else:
+        previous = None
     if newest and (not previous or int(newest) > int(previous)):
-        previous = newest
+        previous = str(newest)
     return {"source": SOURCE, "last_original_id": previous}
 
 
@@ -77,25 +81,39 @@ def _main() -> None:
 
     _ensure_baseline(session)
     state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else {}
+    if not isinstance(state, dict):
+        state = {}
     previous = state.get("last_original_id") if state.get("source") == SOURCE else None
+    previous = str(previous) if previous and str(previous).isdigit() else None
     found, newest = fetch_quotes(
         session,
         stop_id=previous,
         stop_before=None if previous else MIGRATION_SINCE,
     )
+
+    # 先恢复旧 pending（此时 tweets.json 尚未混入本批新推），成功后才接纳新批。
+    recovered = False
+    if PENDING.exists():
+        pwb.info("上次语录全链未完成，先恢复旧 pending")
+        run_chain()
+        clear_pending(PENDING)
+        recovered = True
+
     next_state = _next_state(state, newest)
     new = _store_new_quotes(found)
-    if not new and not PENDING.exists():
+    if new:
+        run_chain()  # 任一失败非零退出，原创边界不推进下轮重试
+        clear_pending(PENDING)
+        write_json(STATE, next_state)
+        pwb.info("语录同步全链完成 ✓")
+        return
+    if recovered:
+        write_json(STATE, next_state)
+        pwb.info("旧 pending 恢复完成 ✓")
+        return
+    if not PENDING.exists():
         pwb.info("无库外新推")
         write_json(STATE, next_state)
-        return
-    if not new:
-        pwb.info("上次语录全链未完成，续跑")
-
-    run_chain()  # 任一失败非零退出，原创边界不推进下轮重试
-    clear_pending(PENDING)
-    write_json(STATE, next_state)
-    pwb.info("语录同步全链完成 ✓")
 
 
 def main() -> None:

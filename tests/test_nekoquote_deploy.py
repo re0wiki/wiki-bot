@@ -71,13 +71,23 @@ class FakePage:
             raise EditConflictError(1)
 
     def save(self, **kwargs):
+        fail_map = self.harness.behavior.get("fail_titles_once", {})
+        if self.title in fail_map:
+            exc = fail_map.pop(self.title)
+            raise exc
+        if self.title == MONTH and self.harness.behavior.pop("fail_month_once", False):
+            raise RuntimeError("injected month failure")
         if self.concurrent_edit("create_race") and kwargs.get("createonly"):
             raise PageCreatedConflictError(1)
         self.concurrent_edit("edit_race")
         self.check_conflicts(kwargs)
         if self.title == DOC and self.harness.behavior.pop("fail_doc_once", False):
             raise RuntimeError("injected doc failure")
-        self.harness.pages[self.title] = self.text.rstrip("\n")
+        saved_text = self.text.rstrip("\n")
+        tamper = self.harness.behavior.get("tamper_save", {}).pop(self.title, None)
+        if tamper is not None:
+            saved_text = tamper
+        self.harness.pages[self.title] = saved_text
         self.harness.revisions[self.title] = (
             self.harness.revisions.get(self.title, 0) + 1
         )
@@ -113,6 +123,13 @@ def run_deploy(
     harness = FakeWiki(wiki, {} if behavior is None else behavior)
     monkeypatch.setattr(pwb, "Site", lambda *args: FakeSite())
     monkeypatch.setattr(pwb, "Page", lambda site, title: harness.page(title))
+    from src.nekoquote import bootstrap, verify_rt
+
+    # 本夹具为单月部署场景，使用可区分的纯文本；真实 Lua 校验在全链测试覆盖。
+    monkeypatch.setattr(bootstrap, "needed", lambda: False)
+    monkeypatch.setattr(verify_rt, "main", lambda: 0)
+    monkeypatch.setattr(sys, "argv", ["deploy"])
+    monkeypatch.delitem(sys.modules, "src.nekoquote.deploy", raising=False)
     try:
         runpy.run_module("src.nekoquote.deploy", run_name="__main__")
     except SystemExit as exc:
@@ -217,3 +234,148 @@ def test_doc_failure_is_retried_when_month_matches_snapshot(monkeypatch, tmp_pat
     assert code == 0
     assert wiki[DOC] == "{{NekoQuoteDoc}}"
     assert saved == [DOC]
+
+
+def test_deleted_month_page_with_baseline_is_not_recreated(monkeypatch, tmp_path):
+    code, wiki, saved = run_deploy(
+        monkeypatch, tmp_path, None, "OLD DEPLOYED\n", "NEW LOCAL\n", doc=None
+    )
+    assert code == 1
+    assert MONTH not in wiki
+    assert saved == []
+    assert (tmp_path / "lua_live" / "2026-01.lua").read_text(
+        encoding="utf-8"
+    ) == "OLD DEPLOYED\n"
+
+
+def test_existing_doc_human_content_is_preserved_not_clobbered(monkeypatch, tmp_path):
+    code, wiki, saved = run_deploy(
+        monkeypatch,
+        tmp_path,
+        "NEW LOCAL",
+        "OLD",
+        "NEW LOCAL",
+        doc="人工补充说明，请勿删除",
+    )
+    assert code == 0
+    assert "人工补充说明，请勿删除" in wiki[DOC]
+    assert "{{NekoQuoteDoc}}" in wiki[DOC]
+    assert saved == [DOC]
+
+
+def test_independent_readback_mismatch_fails_without_updating_baseline(
+    monkeypatch, tmp_path
+):
+    live_path = tmp_path / "lua_live" / "2026-01.lua"
+    live_path.parent.mkdir(exist_ok=True)
+    live_path.write_text("OLD DEPLOYED\n", encoding="utf-8")
+    code, wiki, _ = run_deploy(
+        monkeypatch,
+        tmp_path,
+        "OLD DEPLOYED",
+        "OLD DEPLOYED\n",
+        "NEW LOCAL\n",
+        behavior={"tamper_save": {MONTH: "SERVER REVERTED CONTENT"}},
+    )
+    assert code == 1
+    assert wiki[MONTH] == "SERVER REVERTED CONTENT"
+    assert live_path.read_text(encoding="utf-8") == "OLD DEPLOYED\n"
+
+
+def run_months_deploy(monkeypatch, data: Path, wiki: dict, behavior: dict):
+    from src.nekoquote import deploy
+
+    harness = FakeWiki(wiki, behavior)
+    monkeypatch.setattr(deploy, "DATA", data)
+    monkeypatch.setattr(pwb, "Site", lambda *args: FakeSite())
+    monkeypatch.setattr(pwb, "Page", lambda site, title: harness.page(title))
+    return deploy.main(), wiki, harness.saved
+
+
+def test_partial_months_then_new_push_same_month_deploys_cleanly(monkeypatch, tmp_path):
+    m1, m2 = "Module:NekoQuote/2026-01", "Module:NekoQuote/2026-02"
+    d1, d2 = m1 + "/doc", m2 + "/doc"
+    data = tmp_path / "data"
+    (data / "lua").mkdir(parents=True)
+    (data / "lua_live").mkdir()
+    (data / "main.lua").write_text("MAIN\n", encoding="utf-8")
+    for month, base in (("2026-01", "BASE1"), ("2026-02", "BASE2")):
+        (data / "lua_live" / f"{month}.lua").write_text(base + "\n", encoding="utf-8")
+    (data / "lua" / "2026-01.lua").write_text("BASE1+T1\n", encoding="utf-8")
+    (data / "lua" / "2026-02.lua").write_text("BASE2+T2\n", encoding="utf-8")
+
+    wiki = {
+        "Module:NekoQuote": "MAIN",
+        m1: "BASE1",
+        m2: "BASE2",
+        d1: "{{NekoQuoteDoc}}",
+        d2: "{{NekoQuoteDoc}}",
+    }
+    behavior = {"fail_titles_once": {m2: EditConflictError(1)}}
+    code, wiki, _ = run_months_deploy(monkeypatch, data, wiki, behavior)
+    assert code == 1
+    assert wiki[m1] == "BASE1+T1"
+    assert wiki[m2] == "BASE2"
+    assert (data / "lua_live" / "2026-01.lua").read_text(
+        encoding="utf-8"
+    ) == "BASE1+T1\n"
+    assert (data / "lua_live" / "2026-02.lua").read_text(encoding="utf-8") == "BASE2\n"
+
+    # 同月又有新推：本地构建变为 BASE1+T1+T3，线上 M1 已是上一轮部分部署的 BASE1+T1。
+    (data / "lua" / "2026-01.lua").write_text("BASE1+T1+T3\n", encoding="utf-8")
+    code, wiki, saved = run_months_deploy(monkeypatch, data, wiki, behavior)
+    assert code == 0
+    assert wiki[m1] == "BASE1+T1+T3"
+    assert wiki[m2] == "BASE2+T2"
+    assert set(saved) == {m1, m2}
+    for month in ("2026-01", "2026-02"):
+        assert (data / "lua_live" / f"{month}.lua").read_bytes() == (
+            data / "lua" / f"{month}.lua"
+        ).read_bytes()
+
+
+def test_main_module_update_saves_and_reads_back(monkeypatch, tmp_path):
+    code, wiki, saved = run_deploy(
+        monkeypatch,
+        tmp_path,
+        "OLD DEPLOYED",
+        "OLD DEPLOYED\n",
+        "NEW LOCAL\n",
+        wiki={"Module:NekoQuote": "STALE MAIN"},
+    )
+    assert code == 0
+    assert wiki["Module:NekoQuote"] == "MAIN"
+    assert saved == ["Module:NekoQuote", MONTH]
+
+
+def test_partial_deploy_does_not_overwrite_human_edit_on_pending_month(
+    monkeypatch, tmp_path
+):
+    m1, m2 = "Module:NekoQuote/2026-01", "Module:NekoQuote/2026-02"
+    data = tmp_path / "data"
+    (data / "lua").mkdir(parents=True)
+    (data / "lua_live").mkdir()
+    (data / "main.lua").write_text("MAIN\n", encoding="utf-8")
+    for month, base in (("2026-01", "BASE1"), ("2026-02", "BASE2")):
+        (data / "lua_live" / f"{month}.lua").write_text(base + "\n", encoding="utf-8")
+    (data / "lua" / "2026-01.lua").write_text("BASE1+T1\n", encoding="utf-8")
+    (data / "lua" / "2026-02.lua").write_text("BASE2+T2\n", encoding="utf-8")
+    wiki = {
+        "Module:NekoQuote": "MAIN",
+        m1: "BASE1",
+        m2: "BASE2",
+        m1 + "/doc": "{{NekoQuoteDoc}}",
+        m2 + "/doc": "{{NekoQuoteDoc}}",
+    }
+    behavior = {"fail_titles_once": {m2: EditConflictError(1)}}
+    code, wiki, _ = run_months_deploy(monkeypatch, data, wiki, behavior)
+    assert code == 1
+
+    wiki[m1] = "人工在 wiki 上改过的月表"
+    (data / "lua" / "2026-01.lua").write_text("BASE1+T1+T3\n", encoding="utf-8")
+    code, wiki, _ = run_months_deploy(monkeypatch, data, wiki, behavior)
+    assert code == 1
+    assert wiki[m1] == "人工在 wiki 上改过的月表"
+    assert (data / "lua_live" / "2026-01.lua").read_text(
+        encoding="utf-8"
+    ) == "BASE1+T1\n"
