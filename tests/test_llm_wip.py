@@ -112,7 +112,7 @@ def test_resolve_wip_missing_page_discards(tmp_path, monkeypatch, capsys):
 @pytest.mark.parametrize("summary", ["K3翻译", "K3", "LLM(K3)", "LLM(K3.1 Pro)", "LLM"])
 @pytest.mark.parametrize("marker", ["", MARKER.replace("100;", "99;"), MARKER * 2])
 def test_resolve_wip_bad_marker_refuses(tmp_path, monkeypatch, summary, marker):
-    """管线摘要的编辑却标记缺失/不匹配 → 怪异态，保留现场响亮退出。"""
+    """管线摘要的编辑却标记缺失/不匹配：保留现场并隔离，不能阻塞队列。"""
     work = make_work(tmp_path, monkeypatch)
     stub_api(
         monkeypatch,
@@ -123,9 +123,9 @@ def test_resolve_wip_bad_marker_refuses(tmp_path, monkeypatch, summary, marker):
             comment=f"{summary}: revid 100（5.0 年无人类编辑）",
         ),
     )
-    with pytest.raises(SystemExit, match="wip 异常"):
-        lt.resolve_wip()
-    assert list(work.iterdir())  # 现场保留
+    lt.resolve_wip()
+    assert META["title"] in lt._load_quarantine()
+    assert (work / "角色_测试.meta.json").exists()
 
 
 def test_resolve_wip_incidental_loop_edit_discards(tmp_path, monkeypatch, capsys):
@@ -201,9 +201,9 @@ def test_incidental_edit_with_marker_is_not_a_publication(
 def test_summary_source_conflict_preserves_wip(tmp_path, monkeypatch):
     work = make_work(tmp_path, monkeypatch)
     stub_api(monkeypatch, make_rev(102, lt.BOT, GOOD_NEW, "LLM(K3): revid 101"))
-    with pytest.raises(SystemExit, match="wip 异常"):
-        lt.resolve_wip()
-    assert list(work.iterdir())
+    lt.resolve_wip()
+    assert META["title"] in lt._load_quarantine()
+    assert (work / "角色_测试.meta.json").exists()
 
 
 def test_marker_only_edit_is_not_translation(tmp_path, monkeypatch):
@@ -304,3 +304,145 @@ def test_agent_rules_discover_candidates_before_name_counting():
         assert f"--target-authority {authority}" in section
     assert "官方简体（天闻角川） > 官方繁体（青文） > 民间译名" in section
     assert "不替代计数与裁决" in section
+
+
+# ------------------------------------------------------------ 发布后 WIP 隔离与恢复入口
+
+
+def _write_meta(work, meta):
+    (work / f"{lt.slugify(meta['title'])}.meta.json").write_text(
+        json.dumps(meta, ensure_ascii=False), encoding="utf-8"
+    )
+
+
+def test_deleted_published_wip_keeps_evidence(tmp_path, monkeypatch):
+    work = make_work(tmp_path, monkeypatch)
+    _write_meta(work, dict(META, published={"revid": 101, "sha256": "0" * 64}))
+    stub_api(monkeypatch, None)
+    lt.resolve_wip()
+    assert (work / "角色_测试.meta.json").is_file()
+    assert META["title"] in lt._load_quarantine()
+
+
+def test_published_wip_nonpipeline_bot_edit_isolated_across_prepares(
+    tmp_path, monkeypatch, capsys
+):
+    work = make_work(tmp_path, monkeypatch)
+    slug = lt.slugify(META["title"])
+    meta = dict(META, published={"revid": 101, "sha256": "0" * 64})
+    _write_meta(work, meta)
+    marker = "<!-- LLM: revid 100; 2026-01-01T00:00:00+00:00 -->"
+    rev = make_rev(
+        102,
+        lt.BOT,
+        f"{{{{Init}}}}\n新文。\n{marker}",
+        comment="机器人：自动替换文本 (-a +b)",
+    )
+    stub_api(monkeypatch, rev)
+    queue_path = tmp_path / "queue.json"
+    monkeypatch.setattr(lt, "QUEUE", queue_path)
+    lt.save_json(
+        queue_path,
+        {
+            "items": [
+                {"title": META["title"], "cold": "2019-01-01T00:00:00"},
+                {"title": "角色:乙", "cold": "2020-01-01T00:00:00"},
+            ],
+            "refreshed_at": 1_800_000_000,
+        },
+    )
+    # 另一干净候选可正常备料
+    real_eval = lt.evaluate_candidate
+
+    def evaluate(item):
+        if item["title"] == META["title"]:
+            return real_eval(item)
+        return (
+            "2020-01-01T00:00:00",
+            "角色:乙",
+            "{{Init}}\n旧\n",
+            5,
+            "B",
+            50,
+            "B prose long enough line",
+        )
+
+    monkeypatch.setattr(lt, "evaluate_candidate", evaluate)
+    monkeypatch.setattr(lt, "get_page", lambda *a: ("{{Init}}\n旧乙\n", 5, "t"))
+    monkeypatch.setattr(lt, "resolve_links", lambda body: ({}, []))
+    monkeypatch.setattr(lt, "convert_en_body", lambda body, zh, mapping, title: body)
+    monkeypatch.setattr(lt, "known_nouns", lambda body, conv: [])
+    monkeypatch.setattr(lt, "noun_clues", lambda body, conv, mapping: [])
+
+    for _round in (1, 2):
+        lt.cmd_prepare()
+        out = capsys.readouterr().out
+        assert "requeue" in out
+        assert (work / f"{slug}.meta.json").exists(), "异常发布 WIP 文件必须保留"
+        assert (work / f"{slug}.zh.txt").read_text(
+            encoding="utf-8"
+        ) == "{{Init}}\n\n旧文。\n"
+        assert (work / f"{lt.slugify('角色:乙')}.meta.json").exists(), (
+            "其他候选须能继续备料"
+        )
+        lt.clean_work(lt.slugify("角色:乙"))  # 模拟另一页完成离开 work
+    quarantine = json.loads((work / "_quarantine.json").read_text(encoding="utf-8"))
+    assert META["title"] in quarantine
+
+
+def test_published_wip_failed_verify_isolated(tmp_path, monkeypatch, capsys):
+    work = make_work(tmp_path, monkeypatch)
+    _write_meta(work, dict(META, published={"revid": 101, "sha256": "0" * 64}))
+    bad = GOOD_NEW.replace("{{Init}}", "{{Init}}\n{{To do}}")
+    stub_api(monkeypatch, make_rev(101, lt.BOT, bad, "LLM: revid 100（模型：m；更新）"))
+    lt.resolve_wip()
+    assert list(work.iterdir()), "核验失败不得清场"
+    quarantine = json.loads((work / "_quarantine.json").read_text(encoding="utf-8"))
+    assert META["title"] in quarantine
+    assert "requeue" in capsys.readouterr().out
+
+
+def test_resolve_wip_systemic_api_error_propagates(tmp_path, monkeypatch):
+    make_work(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        lt, "api", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("HTTP 503"))
+    )
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        lt.resolve_wip()
+
+
+def test_done_refuses_revision_newer_than_confirmed_publish(tmp_path, monkeypatch):
+    work = make_work(tmp_path, monkeypatch)
+    (work / "角色_测试.conv.txt").write_text("新文。\n", encoding="utf-8")
+    meta = dict(META, published={"revid": 101, "sha256": "0" * 64})
+    _write_meta(work, meta)
+    stub_api(
+        monkeypatch, make_rev(105, lt.BOT, GOOD_NEW, "LLM: revid 100（模型：m；更新）")
+    )
+    with pytest.raises(SystemExit, match="发布|最新修订"):
+        lt.cmd_done(lt.slugify(META["title"]))
+    assert list(work.iterdir())
+
+
+def test_todo_rule_text_matches_strip_todo_and_verify(tmp_path, monkeypatch):
+    section = lt.agent_rules()
+    for key in lt.TODO_FULFILLED:
+        assert key in section, f"规则 2 未逐字列出代码判定子串 {key!r}"
+
+    work = make_work(tmp_path, monkeypatch)
+    slug = "角色_测试"
+    for key in lt.TODO_FULFILLED:
+        todo = f"{{{{To do|{key}，待校对；内容待补充}}}}"
+        cleaned = lt.strip_todo(todo)
+        assert cleaned == "{{To do|内容待补充}}", (key, cleaned)
+        (work / f"{slug}.zh.txt").write_text(
+            f"{{{{Init}}}}\n{todo}\n\n旧文。\n", encoding="utf-8"
+        )
+        live = f"{{{{Init}}}}\n{cleaned}\n\n新文。\n[[Category:机翻待校对]]\n{MARKER}\n"
+        stub_api(monkeypatch, make_rev(101, lt.BOT, live, "LLM: revid 100（模型：m）"))
+        lt.verify_edit(slug, META)
+
+    # 非白名单的 K3/AI 提法不清理，文档亦不得宣称可清理
+    assert lt.strip_todo("{{To do|K3 翻译待润色}}") == "{{To do|K3 翻译待润色}}"
+    assert lt.strip_todo("{{To do|AI 翻译待校对}}") == "{{To do|AI 翻译待校对}}"
+    assert "K3 翻译" in section and "AI 翻译" in section

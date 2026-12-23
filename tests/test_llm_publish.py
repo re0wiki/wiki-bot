@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 from repo_loader import load_module
 
-from pywikibot.exceptions import EditConflictError
+from pywikibot.exceptions import EditConflictError, NoCreateError
 
 lt = load_module("llm_translate", "src/tools/llm_translate.py")
 category = load_module("re0_category", "src/scripts/re0_category.py")
@@ -72,6 +72,8 @@ class FakeWiki:
         self.strict_base = strict_base
         self.trim_newline = trim_newline
         self.before_save = None
+        self.after_save = None
+        self.exists = True
         monkeypatch.setattr(lt, "get_page", self.get_page)
         monkeypatch.setattr(lt, "api", self.api)
         monkeypatch.setattr(lt, "backlog_stats", lambda tagged: "统计")
@@ -84,10 +86,14 @@ class FakeWiki:
         )
 
     def get_page(self, base, title):
+        if not self.exists:
+            return None, None, None
         return self.content, self.revid, "2026-01-01T00:00:00Z"
 
     def api(self, base, **params):
         assert params["prop"] == "revisions"
+        if not self.exists:
+            return {"query": {"pages": [{"missing": True}]}}
         rev = {
             "revid": self.revid,
             "user": lt.BOT,
@@ -109,13 +115,17 @@ class FakeWiki:
 
         class FakePage:
             def __init__(self, site, title):
-                self.text = wiki.content
+                self.text = wiki.content if wiki.exists else ""
                 self.latest_revision_id = None
 
             def save(self, **kwargs):
                 wiki.saved.append(kwargs)
                 if wiki.before_save:
                     wiki.before_save()
+                if not wiki.exists:
+                    if kwargs.get("nocreate"):
+                        raise NoCreateError(0)
+                    wiki.exists = True
                 if wiki.strict_base and kwargs.get("baserevid") != wiki.revid:
                     raise EditConflictError(0)
                 wiki.revid += 1
@@ -124,6 +134,8 @@ class FakeWiki:
                 )
                 wiki.comment = kwargs["summary"]
                 self.latest_revision_id = wiki.revid
+                if wiki.after_save:
+                    wiki.after_save()
 
         self.page_class = FakePage
         return FakeSite()
@@ -158,8 +170,10 @@ def test_publication_uses_executing_model(tmp_path, monkeypatch, model):
     assert wiki.comment.startswith(f"LLM: revid 100（模型：{model}；")
     lt.cmd_republish(SLUG)
     assert wiki.comment.startswith(f"LLM: revid 100（模型：{model}；")
-    lt.stamp_page(META["title"], 100, "无增量")
+    lt.stamp_page(META["title"], 100, "无增量", wiki.revid, wiki.content)
     assert wiki.comment == "LLM: revid 100 同步标记：无增量"
+    assert wiki.saved[-1]["baserevid"] == wiki.revid - 1
+    assert wiki.saved[-1]["nocreate"] is True
 
 
 @pytest.mark.parametrize("models", [[], ["unknown"], ["A", "B"], ["坏\n摘要"]])
@@ -362,7 +376,7 @@ def test_nested_category_is_not_moved_to_unconditional_footer(tmp_path, monkeypa
     work = make_work(tmp_path, monkeypatch, old)
     (work / f"{SLUG}.new.txt").write_text("{{Init}}\n新文。", encoding="utf-8")
     wiki = FakeWiki(monkeypatch, old)
-    with pytest.raises(SystemExit, match="分类"):
+    with pytest.raises(ValueError, match="分类"):
         lt.cmd_publish(SLUG)
     assert not wiki.saved
 
@@ -395,6 +409,7 @@ def test_republish_legacy_wip_fails_closed_with_recovery(tmp_path, monkeypatch):
         lt.cmd_republish(SLUG)
     assert "发布元数据" in str(exc.value)
     assert "done" in str(exc.value) and "prepare" in str(exc.value)
+    assert "requeue" in str(exc.value)
     assert not wiki.saved
 
 
@@ -430,6 +445,8 @@ def test_done_rejects_empty_body_and_preserves_work(tmp_path, monkeypatch, empty
         "<!-- LLM: revid 100; 2026-01-01T00:00:00+00:00 -->\n",
         "{{Init}}\n[[Category:机翻待校对]]\n[[en:Test]]\n",
         "{{Init}}\n[[en:Test]]\n[[Category:机翻待校对]]\n",
+        "{{Init}}\n<!-- 这里只有注释，不算正文，长度足够长也不能通过 -->\n",
+        "{{Init}}\n<nowiki>仅 nowiki 示例</nowiki>\n",
     ],
 )
 def test_publish_blank_draft_aborts_before_wiki(tmp_path, monkeypatch, content):
@@ -466,3 +483,219 @@ def test_publish_missing_page_aborts(tmp_path, monkeypatch):
     )
     with pytest.raises(SystemExit, match="不存在"):
         lt.cmd_publish(SLUG)
+
+
+# ------------------------------------------------------------ 发布/打标写后核验与 skip 门控
+
+
+def test_publish_and_republish_pass_nocreate(tmp_path, monkeypatch):
+    work = make_work(tmp_path, monkeypatch)
+    (work / f"{SLUG}.new.txt").write_text("{{Init}}\n\n新文。\n", encoding="utf-8")
+    wiki = FakeWiki(monkeypatch, revid=90)
+    lt.cmd_publish(SLUG)
+    (work / f"{SLUG}.new.txt").write_text("{{Init}}\n\n修正。\n", encoding="utf-8")
+    lt.cmd_republish(SLUG)
+    assert [s["nocreate"] for s in wiki.saved] == [True, True]
+
+
+def test_publish_post_save_overwrite_not_recorded_as_published(tmp_path, monkeypatch):
+    """同账号并发未被服务端冲突拦截：独立回读发现线上不是本次提交则拒绝确认。"""
+    work = make_work(tmp_path, monkeypatch)
+    (work / f"{SLUG}.new.txt").write_text("{{Init}}\n\n新文。\n", encoding="utf-8")
+    wiki = FakeWiki(monkeypatch, revid=90)
+
+    def concurrent_after_save():
+        wiki.revid += 1
+        wiki.content += "\n他人紧接的修改。\n"
+        wiki.comment = "他人并发编辑"
+
+    wiki.after_save = concurrent_after_save
+    with pytest.raises(RuntimeError, match="回读"):
+        lt.cmd_publish(SLUG)
+    meta = json.loads((work / f"{SLUG}.meta.json").read_text(encoding="utf-8"))
+    assert "published" not in meta
+    assert (work / f"{SLUG}.new.txt").exists()
+
+
+def test_publish_pre_save_last_check_blocks_race(tmp_path, monkeypatch):
+    """prepare 基线在 std_summary/login 期间被改：保存前最后核对必须拦下，不发 POST。"""
+    work = make_work(tmp_path, monkeypatch)
+    (work / f"{SLUG}.new.txt").write_text("{{Init}}\n\n新文。\n", encoding="utf-8")
+    wiki = FakeWiki(monkeypatch, revid=90)
+
+    def drift_during_summary(tagged):
+        wiki.revid = 91
+        wiki.content += "\n登录前并发写入\n"
+        return "统计"
+
+    monkeypatch.setattr(lt, "backlog_stats", drift_during_summary)
+    with pytest.raises(SystemExit, match="基线|复核"):
+        lt.cmd_publish(SLUG)
+    assert not wiki.saved
+    assert "新文" not in wiki.content
+
+
+def test_done_rejects_comment_only_body(tmp_path, monkeypatch):
+    work = make_work(tmp_path, monkeypatch)
+    (work / f"{SLUG}.conv.txt").write_text("新文。\n", encoding="utf-8")
+    live = (
+        "{{Init}}\n<!-- 看似很长的正文注释但只是注释 -->\n"
+        "[[Category:机翻待校对]]\n<!-- LLM: revid 100; 2026-01-01T00:00:00+00:00 -->\n"
+    )
+    wiki = FakeWiki(monkeypatch, live, revid=101)
+    with pytest.raises(SystemExit, match="正文为空"):
+        lt.cmd_done(SLUG)
+    assert list(work.iterdir()) and wiki.revid == 101
+
+
+def test_skip_happy_path_binds_baseline_and_cleans_only_after_readback(
+    tmp_path, monkeypatch
+):
+    work = make_work(tmp_path, monkeypatch)
+    wiki = FakeWiki(monkeypatch, revid=90)
+    lt.cmd_skip(SLUG, "en 无增量")
+    assert len(wiki.saved) == 1
+    saved = wiki.saved[0]
+    assert saved["baserevid"] == 90 and saved["nocreate"] is True
+    assert saved["summary"] == "LLM: revid 100 同步标记：en 无增量"
+    assert "<!-- LLM: revid 100;" in wiki.content and "旧文。" in wiki.content
+    assert not list(work.iterdir())
+
+
+def test_skip_refuses_published_wip(tmp_path, monkeypatch):
+    work = make_work(tmp_path, monkeypatch)
+    meta_path = work / f"{SLUG}.meta.json"
+    meta = dict(META, published={"revid": 91, "sha256": "0" * 64})
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    wiki = FakeWiki(monkeypatch, revid=90)
+    with pytest.raises(SystemExit, match="published|发布"):
+        lt.cmd_skip(SLUG, "en 无增量")
+    assert not wiki.saved and (work / f"{SLUG}.meta.json").exists()
+
+
+def test_skip_refuses_post_prepare_drift(tmp_path, monkeypatch):
+    work = make_work(tmp_path, monkeypatch)
+    wiki = FakeWiki(
+        monkeypatch, content="{{Init}}\n\n旧文。\n新加的英文段落。\n", revid=91
+    )
+    with pytest.raises(SystemExit, match="基线"):
+        lt.cmd_skip(SLUG, "en 无增量")
+    assert not wiki.saved and list(work.iterdir())
+
+
+def test_skip_refuses_missing_page_without_recreating(tmp_path, monkeypatch):
+    work = make_work(tmp_path, monkeypatch)
+    wiki = FakeWiki(monkeypatch, revid=90)
+    wiki.exists = False
+    with pytest.raises(SystemExit, match="不存在|删除"):
+        lt.cmd_skip(SLUG, "en 无增量")
+    assert not wiki.saved and not wiki.exists and list(work.iterdir())
+
+
+def test_skip_refuses_redirect_page(tmp_path, monkeypatch):
+    work = make_work(tmp_path, monkeypatch)
+    zh = "#REDIRECT [[角色:别的]]\n"
+    (work / f"{SLUG}.zh.txt").write_text(zh, encoding="utf-8")
+    wiki = FakeWiki(monkeypatch, content=zh, revid=90)
+    with pytest.raises(SystemExit, match="重定向"):
+        lt.cmd_skip(SLUG, "en 无增量")
+    assert not wiki.saved and list(work.iterdir())
+
+
+def test_skip_keeps_wip_when_readback_fails(tmp_path, monkeypatch):
+    work = make_work(tmp_path, monkeypatch)
+    wiki = FakeWiki(monkeypatch, revid=90)
+
+    def tamper():
+        wiki.content = wiki.content.replace("旧文。", "被改掉的正文")
+
+    wiki.after_save = tamper
+    with pytest.raises((ValueError, SystemExit), match="回读"):
+        lt.cmd_skip(SLUG, "en 无增量")
+    assert (work / f"{SLUG}.meta.json").exists() and list(work.iterdir())
+
+
+def test_stamp_page_requires_explicit_baseline(tmp_path, monkeypatch):
+    wiki = FakeWiki(monkeypatch, revid=90)
+    with pytest.raises(ValueError, match="基线"):
+        lt.stamp_page(META["title"], 100, "无增量")
+    assert not wiki.saved
+
+
+def test_auto_skip_uses_decision_baseline_and_nocreate(tmp_path, monkeypatch):
+    """auto-skip 传决策时的 zh 基线：决策后页面被改则不贴标也不出队丢内容。"""
+    zh = "{{Init}}\n\n旧稿。\n[[en:Example]]\n"
+    reads = {"n": 0}
+
+    def get(base, title):
+        if base == lt.EN_API:
+            return None, None, None
+        reads["n"] += 1
+        if reads["n"] == 1:
+            return zh, 90, "2026-01-01T00:00:00Z"
+        # stamp_page 复核时发现已有人改动
+        return zh + "并发新增英文\n", 91, "2026-01-02T00:00:00Z"
+
+    saved = []
+    monkeypatch.setattr(lt, "get_page", get)
+
+    class P:
+        def __init__(self, *a):
+            self.text = ""
+            self.latest_revision_id = None
+
+        def save(self, **kw):
+            saved.append(kw)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "pywikibot",
+        SimpleNamespace(
+            Site=lambda *a: SimpleNamespace(login=lambda: None, user=lambda: lt.BOT),
+            Page=P,
+        ),
+    )
+    monkeypatch.setattr(
+        lt, "real_colds", lambda titles: {t: "2020-01-01" for t in titles}
+    )
+    item = {"title": META["title"], "cold": "2020-01-01"}
+    lt.evaluate_candidate(item)
+    assert not saved and "旧稿" in zh
+
+
+def test_api_delegates_once_to_get_json_without_nested_retries(monkeypatch):
+    calls = []
+
+    def fake_get_json(get, url, params, **kw):
+        calls.append((get, url, params, kw))
+        return {"query": {"pages": []}}
+
+    monkeypatch.setattr(lt, "get_json", fake_get_json, raising=False)
+    monkeypatch.setattr(
+        lt.time,
+        "sleep",
+        lambda s: (_ for _ in ()).throw(AssertionError(f"unexpected sleep {s}")),
+    )
+    out = lt.api(lt.ZH_API, titles="X")
+    assert out == {"query": {"pages": []}} and len(calls) == 1
+    assert calls[0][1] == lt.ZH_API and calls[0][2]["titles"] == "X"
+    assert calls[0][2]["formatversion"] == "2"
+
+
+def test_single_line_merged_infobox_skeleton_publishes_and_done_passes(
+    tmp_path, monkeypatch
+):
+    old = "{{Infobox book| name = 中文书名| isbn_ko = 979-x}}\n旧文。\n"
+    work = make_work(tmp_path, monkeypatch, old)
+    merged = lt.merge_structure(
+        "{{Infobox book| name = Y| pages = 120}}\n正文段落，长度足够作为正文。",
+        old,
+    )
+    (work / f"{SLUG}.conv.txt").write_text(merged, encoding="utf-8")
+    (work / f"{SLUG}.new.txt").write_text(merged, encoding="utf-8")
+    wiki = FakeWiki(monkeypatch, content=old, revid=90)
+    lt.cmd_publish(SLUG)
+    lt.cmd_done(SLUG)
+    assert len(lt.find_infoboxes(wiki.content)) == 1
+    assert "| name = 中文书名" in wiki.content and "| isbn_ko = 979-x" in wiki.content
+    assert not list(work.iterdir())
