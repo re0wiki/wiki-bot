@@ -15,40 +15,96 @@ Scribunto 无免登记探测 API，源头改不掉；且 querypage API 封顶 10
 按红链目标聚合显示位置，正文红链与页脚分类红链分开统计。输出
 logs/redlinks_audit.json + logs/redlinks_audit.md。
 全量约 2800 次 parse 请求，~25 分钟；解析失败的页非零退出并重跑即可。
+部分页面解析失败时，不覆盖既有完整报告 OUT_JSON/OUT_MD，改写同目录
+*.partial.json / *.partial.md 并退出码 1。
 
 注意：分类页（ns14）的 {{Tab/Content}} 折叠导航表裸链全量前缀×后缀矩阵分类，
 未建页的会作为正文红链出现——设计内行为，是否处理人工裁决。
 """
 
-import json
-import re
+import os
+import sys
+import tempfile
 from collections import defaultdict
 from datetime import UTC, datetime
-from html import unescape
+from html.parser import HTMLParser
 from pathlib import Path
+
+if __package__ in (None, ""):
+    _root = str(Path(__file__).resolve().parents[2])
+    if _root not in sys.path:
+        sys.path.insert(0, _root)
 
 from tqdm import tqdm
 
 import pywikibot
 
-RED_TAG = re.compile(r'<(?:a|span)\b[^>]*class="[^"]*\bnew(?:category)?\b[^"]*"[^>]*>')
-TITLE_ATTR = re.compile(r'title="([^"]*)"')
 RED_SUFFIX = "（页面不存在）"
 
 OUT_JSON = "logs/redlinks_audit.json"
 OUT_MD = "logs/redlinks_audit.md"
 
 
+class _RedLinkParser(HTMLParser):
+    """只收 <a>/<span> 中 class 词项精确含 new/newcategory、且自身带 title 属性的元素。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.targets: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag not in ("a", "span"):
+            return
+        cls = None
+        title = None
+        for key, value in attrs:
+            if key == "class" and cls is None:
+                cls = value
+            elif key == "title" and title is None:
+                title = value
+        if cls is None or title is None:
+            return
+        classes = cls.split()
+        if "new" not in classes and "newcategory" not in classes:
+            return
+        target = title.removesuffix(RED_SUFFIX)
+        if target:
+            self.targets.add(target)
+
+
 def red_targets(html: str) -> set[str]:
-    """渲染 HTML 中的红链目标集（title 属性，剥「（页面不存在）」后缀）。"""
-    out = set()
-    for tag in RED_TAG.findall(html):
-        m = TITLE_ATTR.search(tag)
-        if not m:
-            continue
-        t = unescape(m.group(1))
-        out.add(t.removesuffix(RED_SUFFIX))
-    return out
+    """渲染 HTML 中的红链目标集（自身 title 属性，剥「（页面不存在）」后缀）。"""
+    parser = _RedLinkParser()
+    parser.feed(html or "")
+    parser.close()
+    return parser.targets
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _partial_paths(json_path: Path, md_path: Path) -> tuple[Path, Path]:
+    return (
+        json_path.with_name(json_path.stem + ".partial.json"),
+        md_path.with_name(md_path.stem + ".partial.md"),
+    )
+
+
+def _html_text(value) -> str:
+    if isinstance(value, dict):
+        value = value.get("*")
+    if not isinstance(value, str):
+        raise TypeError("缺失或无法解析的 HTML 字段")
+    return value
 
 
 NAMESPACES = (0, 4, 10, 14)  # 主 / Project / Template / Category
@@ -59,6 +115,7 @@ def ns_titles(site) -> list[str]:
     titles = []
     for ns in NAMESPACES:
         cont = {}
+        seen_cursors = set()
         while True:
             data = site.simple_request(
                 action="query",
@@ -73,6 +130,12 @@ def ns_titles(site) -> list[str]:
             if "continue" not in data:
                 break
             cont = data["continue"]
+            token = tuple(sorted(cont.items()))
+            if not token or token in seen_cursors:
+                raise ValueError(f"ns {ns} 标题分页游标为空或重复")
+            seen_cursors.add(token)
+    if len(titles) != len(set(titles)):
+        raise ValueError("标题枚举重复，不能确认扫描范围")
     return titles
 
 
@@ -83,6 +146,8 @@ def fmt_pages(pages: set[str]) -> str:
 
 
 def main():
+    from src.atomic_json import write_json
+
     site = pywikibot.Site("zh", "re0")
     titles = ns_titles(site)
     print(
@@ -102,26 +167,31 @@ def main():
                 formatversion="2",
             ).submit()
             parsed = data["parse"]
-        except (pywikibot.exceptions.Error, KeyError) as e:
+            body_targets = red_targets(_html_text(parsed["text"]))
+            footer_targets = red_targets(_html_text(parsed["categorieshtml"]))
+        except (
+            pywikibot.exceptions.Error,
+            KeyError,
+            TypeError,
+            ValueError,
+            RuntimeError,
+        ) as e:
             failed.append(f"{title} ({e!r})")
             continue
-        for t in red_targets(parsed.get("text", "")):
+        for t in body_targets:
             body[t].add(title)
-        for t in red_targets(parsed.get("categorieshtml", "")):
+        for t in footer_targets:
             footer[t].add(title)
 
     ts = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     result = {
         "generated_at": ts,
-        "pages_scanned": len(titles),
+        "pages_attempted": len(titles),
+        "pages_scanned": len(titles) - len(failed),
         "pages_failed": failed,
         "body_redlinks": {t: sorted(ps) for t, ps in sorted(body.items())},
         "footer_redcats": {t: sorted(ps) for t, ps in sorted(footer.items())},
     }
-    for out in (OUT_JSON, OUT_MD):
-        Path(out).parent.mkdir(parents=True, exist_ok=True)
-    with open(OUT_JSON, "w", encoding="utf-8") as f:
-        json.dump(result, f, ensure_ascii=False, indent=2)
 
     def section(items: dict[str, set[str]]) -> list[str]:
         lines = []
@@ -134,6 +204,7 @@ def main():
             f"# 实际显示红链审计（{ts}）",
             "",
             f"扫描命名空间 {NAMESPACES} 非重定向页 {len(titles)}，解析失败 {len(failed)}。",
+            *(f"- 解析失败：`{item}`" for item in failed),
             "数据源是渲染后 HTML 的红链元素，不含 Init/Tab 存在性探测目标。",
             "",
             f"## 正文红链（{len(body)} 个目标）",
@@ -146,15 +217,33 @@ def main():
             "",
         ]
     )
-    with open(OUT_MD, "w", encoding="utf-8") as f:
-        f.write(md)
+
+    json_path = Path(OUT_JSON)
+    md_path = Path(OUT_MD)
+    partial_json, partial_md = _partial_paths(json_path, md_path)
+
+    if failed:
+        write_json(partial_json, result, indent=2)
+        _write_text_atomic(partial_md, md)
+        print(f"\n正文红链 {len(body)} 个目标，页脚分类红链 {len(footer)} 个目标")
+        print(
+            f"解析失败 {len(failed)} 页（正式报告未覆盖，部分结果另存）: {failed[:10]}"
+        )
+        print(f"部分报告: {partial_md}  部分数据: {partial_json}")
+        raise SystemExit(1)
+
+    write_json(json_path, result, indent=2)
+    _write_text_atomic(md_path, md)
+    partial_json.unlink(missing_ok=True)
+    partial_md.unlink(missing_ok=True)
 
     print(f"\n正文红链 {len(body)} 个目标，页脚分类红链 {len(footer)} 个目标")
     print(f"报告: {OUT_MD}  数据: {OUT_JSON}")
-    if failed:
-        print(f"解析失败 {len(failed)} 页（报告不完整，重跑）: {failed[:10]}")
-        raise SystemExit(1)
+    return result
 
 
 if __name__ == "__main__":
+    import argparse
+
+    argparse.ArgumentParser(description=__doc__).parse_args()
     main()

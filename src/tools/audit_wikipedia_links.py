@@ -1,63 +1,72 @@
 """审计全站指向维基百科非中文站的链接。
 
-扫描 zh 站主空间全部页面源码，找出 ``[[wikipedia:...]]`` 链接，
-按目标语言分组列出。只读，不写 wiki。
+扫描 zh 站主空间全部页面源码（共享 read_namespace 完整取数，active_text 掩蔽注释
+与 nowiki/pre 等标签），找出 ``[[wikipedia:...]]`` 链接，按规范键分组：
+语言码小写（裸写默认 en），目标经 normalize（首字母大写、下划线与空白归一）并去 #锚点。
+scan() 返回 (语言 -> 规范目标 -> 页面集, 完整抓取页数)，保持既有消费者接口。只读，不写 wiki。
 
 用法：uv run python src/tools/audit_wikipedia_links.py
 """
 
 import re
+import sys
 from collections import defaultdict
+from pathlib import Path
+
+if __package__ in (None, ""):
+    _root = str(Path(__file__).resolve().parents[2])
+    if _root not in sys.path:
+        sys.path.insert(0, _root)
 
 import pywikibot
-from pywikibot.data import api
 
-# [[wikipedia:en:X|Y]] / [[wikipedia:X]]（裸写 = en）/ [[wikipedia:zh:X]]
-LINK_RE = re.compile(r"\[\[wikipedia:(?P<body>[^\]|]*)(?:\|[^\]]*)?\]\]")
+# [[wikipedia:en:X|Y]] / [[wikipedia:X]]（裸写 = en）/ [[wikipedia:zh:X]]（前缀大小写不敏感）
+LINK_RE = re.compile(
+    r"\[\[\s*wikipedia\s*:\s*(?P<body>[^\]|]*)(?:\|[^\]]*)?\]\]", re.IGNORECASE
+)
+LANG_RE = re.compile(r"[a-z][a-z0-9-]*")
 
 
-def scan() -> tuple[dict[str, dict[str, set[str]]], int]:
-    """全量扫描主空间源码，返回 (语言 -> 目标 -> 页面集, 抓取页数)。"""
-    site = pywikibot.Site("zh", "re0")
-    hits: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+def scan(site=None) -> tuple[dict[str, dict[str, set[str]]], int]:
+    """全量扫描主空间源码，返回 (语言 -> 规范目标 -> 页面集, 完整抓取页数)。
+
+    read_namespace 内置完整性对账（缺页/缺正文/分页异常直接抛 ValueError），不静默跳过缺页。
+    """
+    from src.wiki_read import page_text, read_namespace
+    from src.wiki_text import active_text, normalize
+
+    if site is None:
+        site = pywikibot.Site("zh", "re0")
+    pages = read_namespace(site, 0)
+    raw_hits: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     total = 0
-    # QueryGenerator 由 pywikibot 内部处理 continue 分页——手搓分页遇到过
-    # Fandom 某批响应缺 continue 导致 764/2206 页静默截断
-    gen = api.QueryGenerator(
-        site=site,
-        parameters={
-            "action": "query",
-            "generator": "allpages",
-            "gapnamespace": "0",
-            "gaplimit": "500",
-            "prop": "revisions",
-            "rvprop": "content",
-            "rvslots": "main",
-            "format": "json",
-            "formatversion": "2",
-        },
-    )
-    for p in gen:
-        revs = p.get("revisions")
-        if not revs:
-            continue
+    for key, p in pages.items():
+        page_title = str(p.get("title") or key)
+        text = active_text(page_text(p))
         total += 1
-        text = revs[0]["slots"]["main"]["content"]
         for m in LINK_RE.finditer(text):
-            body = m.group("body")
-            # 判断是否带语言前缀：en:/ja:/zh: 等
-            lang, _, target = body.partition(":")
-            if not (re.fullmatch(r"[a-z][a-z-]*", lang) and target):
-                lang, target = "en", body  # 裸写默认 en.wikipedia
-            hits[lang][target].add(p["title"])
+            body = m.group("body").strip()
+            lang, sep, rest = body.partition(":")
+            lang_norm = lang.strip().lower().replace("_", "-")
+            if sep and LANG_RE.fullmatch(lang_norm) and rest.strip():
+                target_raw = rest.strip()
+            else:
+                lang_norm, target_raw = "en", body  # 裸写默认 en.wikipedia
+            target_raw = target_raw.split("#", 1)[0].strip()
+            if not target_raw:
+                continue
+            target = normalize(target_raw)
+            if target:
+                raw_hits[lang_norm][target].add(page_title)
+    hits = {lang: dict(targets) for lang, targets in raw_hits.items()}
     return hits, total
 
 
 def main() -> None:
-    hits, total = scan()
-    print(f"pages fetched: {total}")
-    # 完整性兜底：主空间页数不应少于 siteinfo 统计的 articles 数
     site = pywikibot.Site("zh", "re0")
+    hits, total = scan(site=site)
+    print(f"pages fetched: {total}")
+    # 附加粗下限兜底（硬完整性已由 read_namespace 保证）
     stats = site.simple_request(
         action="query",
         meta="siteinfo",
@@ -66,7 +75,8 @@ def main() -> None:
         formatversion="2",
     ).submit()
     articles = stats["query"]["statistics"]["articles"]
-    assert total >= articles, f"只抓到 {total} 页，少于 articles={articles}，分页被截断"
+    if total < articles:
+        raise RuntimeError(f"只抓到 {total} 页，少于 articles={articles}，分页被截断")
 
     for lang in sorted(hits):
         print(f"== wikipedia:{lang} == ({len(hits[lang])} 个目标)")
@@ -76,4 +86,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    import argparse
+
+    argparse.ArgumentParser(description=__doc__).parse_args()
     main()

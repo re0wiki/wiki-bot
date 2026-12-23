@@ -11,6 +11,21 @@ import pywikibot as pwb
 from pywikibot import pagegenerators
 
 TOOLS = [
+    "src/tools/audit_wikipedia_links.py",
+    "src/tools/dump_modules.py",
+    "src/tools/recheck_template_usage.py",
+    "src/tools/redlinks_audit.py",
+    "src/tools/series_nav_audit.py",
+    "src/tools/template_complexity.py",
+    "src/tools/template_inventory.py",
+    "src/nekoquote/bootstrap.py",
+    "src/nekoquote/build.py",
+    "src/nekoquote/chain.py",
+    "src/nekoquote/deploy.py",
+    "src/nekoquote/merge.py",
+    "src/nekoquote/pull_wiki.py",
+    "src/nekoquote/translate.py",
+    "src/nekoquote/verify_rt.py",
     "src/tools/audit_langlinks.py",
     "src/tools/check_css_imports.py",
     "src/tools/scan_title_prefixes.py",
@@ -38,6 +53,7 @@ def test_import_and_help_are_offline(monkeypatch, tmp_path, path):
         requests, "Session", Mock(side_effect=AssertionError("HTTP on import"))
     )
     name = path.removesuffix(".py").replace("/", ".")
+    monkeypatch.delitem(sys.modules, name, raising=False)
     monkeypatch.setattr(sys, "argv", [path, "--help"])
 
     def invoke(run_name):
@@ -51,6 +67,15 @@ def test_import_and_help_are_offline(monkeypatch, tmp_path, path):
         invoke("__main__")
     assert result.value.code == 0
     assert not list(tmp_path.iterdir())
+
+
+def test_import_translation_never_reads_credentials(monkeypatch):
+    from src.nekoquote import llm
+
+    monkeypatch.setattr(
+        llm, "get_config", lambda *a: pytest.fail("import 不得启动翻译或读取配置")
+    )
+    runpy.run_module("src.nekoquote.translate")
 
 
 def test_sandbox_write_requires_apply(monkeypatch):

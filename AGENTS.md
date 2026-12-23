@@ -28,9 +28,9 @@ Re:Zero Fandom Wiki（<https://rezero.fandom.com/zh>）的维护机器人，基�
 ## wiki 侧结构（zh 站）
 
 - 前缀、页首、子页、跨语言链接、分类和导航见 `docs/wiki-structure.md`。伪命名空间清单以 `user-fixes.py` 的 `PSEUDO_PREFIXES` 为准。图库摘掉源码中的 en 链接即退出同步；受管分类改映射，不手改成员行。
-- 模板和 Lua 约定见 `docs/templates.md`、`docs/modules.md`。删模板前加载 **template-usage-audit**；系列 Tab 维护用 **series-nav-sync**。实际显示的红链用 `src/tools/redlinks_audit.py`，源码检索限制见 `docs/wiki-search.md`。
+- 模板和 Lua 约定见 `docs/templates.md`、`docs/modules.md`。删模板前加载 **template-usage-audit**；系列 Tab 维护用 **series-nav-sync**。实际显示的红链用 `src/tools/redlinks_audit.py`（仅 ns 0/4/10/14 的非重定向页），源码检索限制见 `docs/wiki-search.md`。
 - 语录用 **nekoquote-incremental**。数据根统一用 `src/nekoquote/__init__.py` 的 `DATA`。wiki 月表改动后运行 `uv run python -m src.nekoquote.pull_wiki`，确认完整重放成功再继续同步。
-- `src/tools/llm_translate.py` 的 `prepare` 从 `docs/llm-translation.md` 唯一的「agent 规则」小节注入指令。正常 tick 按注入内容执行，异常或维护时查设计文档。管线内的自主登记权限不外推至普通核查。
+- `src/tools/llm_translate.py` 的 `prepare` 从 `docs/llm-translation.md` 唯一的「agent 规则」小节注入指令。正常 tick 按注入内容执行，隔离项核对后用 `requeue` 归档重备，不手删工作文件；恢复边界见设计文档。管线内的自主登记权限不外推至普通核查。
 
 ## 读写 wiki
 

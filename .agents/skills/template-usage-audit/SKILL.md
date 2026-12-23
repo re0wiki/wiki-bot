@@ -28,7 +28,7 @@ version: 1.0.0
 
 ## 取候选与补查
 
-在仓库根运行 `uv run python src/tools/recheck_template_usage.py`。候选及命名空间范围见脚本。自身和自身 `/doc` 示例不计外部调用，功能子页的调用计入。脚本核对标题和修订正文，但不替代 `embeddedin`、展开和链入检查。零命中仅表示**该扫描未命中**。
+在仓库根运行 `uv run python src/tools/recheck_template_usage.py`。候选及命名空间范围见脚本。自身和自身 `/doc` 示例不计外部调用，功能子页的调用计入。脚本核对标题和修订正文，但不替代 `embeddedin`、展开和链入检查。零命中仅表示**该扫描未命中**。主报告 `logs/template_usage_recheck_<日期>.json` 列非文档调用者；仅其他 `/doc` 命中的模板另列于 `logs/template_usage_doc_only_<日期>.json`，两份须配套查看。
 
 - 按目标核实应查的命名空间，补查讨论页等未扫范围、候选的功能子页与别名。排除文档示例不等于排除真实子页依赖。
 - 按 **wiki-access**「批量取内容」逐命名空间对账。独立枚举标题，确认每个应查标题都取得源码；缺页、缺正文、截断或证据冲突先查清，不据此删页。
