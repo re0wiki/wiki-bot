@@ -6,6 +6,7 @@ textlib.replaceExcept 在 marker 为空且不 allowoverlap 时走快速路径：
 行为与原版一致；NekoQuote 月表（jq/jt 行密集）上 10x+ 加速。
 """
 
+import pytest
 import regex as re
 
 from pywikibot import textlib
@@ -51,3 +52,24 @@ def test_callable_replacement():
 
 def test_no_match_fast_return():
     assert rep("无目标", "加護", "加护") == "无目标"
+
+
+@pytest.mark.parametrize("options", [{}, {"allowoverlap": True}, {"marker": "!"}])
+def test_overlap_protects_whole_match_and_preserves_count(options):
+    seen = []
+
+    def replace(m):
+        seen.append(m.group())
+        return "X"
+
+    text = "奇夏·戈尔德あ 甲乙丙 甲乙 丁"
+    updated = textlib.replaceExcept(
+        text,
+        r"奇夏·戈尔德|甲乙丙|甲乙|丁",
+        replace,
+        [re.compile("戈尔德あ|乙丙")],
+        count=1,
+        **options,
+    )
+    assert seen == ["甲乙"]
+    assert updated == "奇夏·戈尔德あ 甲乙丙 X" + options.get("marker", "") + " 丁"
