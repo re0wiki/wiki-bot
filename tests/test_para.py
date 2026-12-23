@@ -3,6 +3,7 @@
 import importlib
 from typing import Any
 
+import pytest
 import regex as re
 
 from pywikibot import textlib
@@ -259,3 +260,174 @@ def test_cram_nested_template_skipped():
         "| pages_ja = 292 (Japanese)<br>312 (Korean)\n}}\n"
     )
     assert apply_para(src) == src
+
+
+# ------------------------------------------------------------ 删行边界与幂等
+
+
+@pytest.mark.parametrize(
+    ("src", "want"),
+    [
+        (
+            "{{Infobox character\n| name_ja_romaji = Pūka}}\n",
+            "{{Infobox character\n}}\n",
+        ),
+        (
+            "{{Infobox character\n| name = A\n| name_ja_romaji = {{Foo|a=b}}}}\n",
+            "{{Infobox character\n| name = A\n}}\n",
+        ),
+        (
+            "{{Infobox character\n| name = A\n| name_ja_romaji = Pūka}}",
+            "{{Infobox character\n| name = A\n}}",
+        ),
+        (
+            "{{Infobox character\n| name = A\n| name_ja_romaji = Pūka",
+            "{{Infobox character\n| name = A\n",
+        ),
+        (
+            "{{Infobox character\r\n| name_ja_romaji = Pūka\r\n| name = A\r\n}}\r\n",
+            "{{Infobox character\r\n| name = A\r\n}}\r\n",
+        ),
+        (
+            "{{Infobox character\r\n| name_ja_romaji = Pūka}}\r\n",
+            "{{Infobox character\r\n}}\r\n",
+        ),
+    ],
+)
+def test_romaji_glued_close_eof_and_crlf(src, want):
+    out = apply_para(src)
+    assert out == want
+    assert apply_para(out) == out
+
+
+def test_romaji_scope_and_tabs_unchanged_outside_character():
+    for src in (
+        "{{Infobox anime\n| name_ja_romaji = Pūka}}\n",
+        "{{Infobox character2\n| name_ja_romaji = Pūka}}\n",
+    ):
+        assert apply_para(src) == src
+    src = "{{Infobox character\n\t| \tname_ja_romaji\t= Pūka}}\n"
+    assert apply_para(src) == "{{Infobox character\n}}\n"
+
+
+@pytest.mark.parametrize("param", ["previous", "Previous", "next", "NEXT"])
+def test_previous_next_inner_template_braces_eof(param):
+    inner = "{{Foo|a=b}}"
+    outer = "}}"
+    base = "{{Infobox book\n| name = X\n"
+    line = base + "| " + param
+    cases = [
+        (
+            line + " = " + inner + " value\n| cover = X\n" + outer,
+            base + "| cover = X\n" + outer,
+        ),
+        (line + " = " + inner + outer + "\n", base + outer + "\n"),
+        (
+            line + " = " + inner + "\n| cover = X\n" + outer,
+            base + "| cover = X\n" + outer,
+        ),
+        (line + " = " + inner + outer, base + outer),
+        (line + " =" + outer, base + outer),
+        (line + " =\n", base),
+        (line + " = \n| cover = X\n" + outer, base + "| cover = X\n" + outer),
+        (line + " = X" + outer, base + outer),
+        (line + " = X", base),
+        (line + " = " + inner + " | cover = X" + outer, base + "| cover = X" + outer),
+    ]
+    for src, want in cases:
+        out = apply_para(src)
+        assert out == want
+        assert apply_para(out) == out
+
+
+def test_previous_next_crlf():
+    crlf = chr(13) + chr(10)
+    cases = [
+        (
+            [
+                "{{Infobox book",
+                "| name = X",
+                "| previous = {{Foo|a=b}}",
+                "| cover = X",
+                "}}",
+                "",
+            ],
+            ["{{Infobox book", "| name = X", "| cover = X", "}}", ""],
+        ),
+        (
+            ["{{Infobox book", "| name = X", "| next = ", "| cover = X", "}}"],
+            ["{{Infobox book", "| name = X", "| cover = X", "}}"],
+        ),
+        (
+            ["{{Infobox book", "| name = X", "| next = {{Foo|a=b}}" + "}}"],
+            ["{{Infobox book", "| name = X", "}}"],
+        ),
+        (
+            ["{{Infobox book", "| name = X", "| next = {{Foo|a=b}}" + "}}", ""],
+            ["{{Infobox book", "| name = X", "}}", ""],
+        ),
+        (
+            ["{{Infobox book", "| name = X", "| next = v"],
+            ["{{Infobox book", "| name = X", ""],
+        ),
+    ]
+    for src_lines, want_lines in cases:
+        out = apply_para(crlf.join(src_lines))
+        assert out == crlf.join(want_lines)
+        assert apply_para(out) == out
+
+
+def test_caption1_reaches_caption_in_one_pass():
+    src = "{{Infobox character\n| caption1 = 一\n| Caption1 = 二\n| Caption = 三\n}}\n"
+    out = apply_para(src)
+    assert (
+        out
+        == "{{Infobox character\n| caption = 一\n| caption = 二\n| caption = 三\n}}\n"
+    )
+    assert apply_para(out) == out
+
+
+# ------------------------------------------------------------ 注释内假表格
+
+
+def test_fake_table_in_comment_does_not_block_para_outside_table():
+    src = "<!--\n{|\n-->\n<!-- {| -->\n{{Infobox character\n| Light Novel = A\n}}\n"
+    assert apply_para(src) == (
+        "<!--\n{|\n-->\n<!-- {| -->\n{{Infobox character\n| novel = A\n}}\n"
+    )
+
+
+def test_fake_table_close_in_comment_does_not_unprotect_real_table():
+    src = (
+        '{| class="wikitable"\n'
+        "| <!-- |} -->\n"
+        "| Light Novel = 内层\n"
+        "|}\n"
+        "| Light Novel = 表外\n"
+    )
+    out = apply_para_exceptions(src)
+    assert out == (
+        '{| class="wikitable"\n'
+        "| <!-- |} -->\n"
+        "| Light Novel = 内层\n"
+        "|}\n"
+        "| novel = 表外\n"
+    )
+
+
+def test_fake_table_open_in_comment_does_not_leak_depth_after_table():
+    src = (
+        '{| class="wikitable"\n'
+        "<!--\n{|\n-->\n"
+        "| Light Novel = 内层\n"
+        "|}\n"
+        "{{Infobox character\n| Light Novel = 表外\n}}\n"
+    )
+    out = apply_para_exceptions(src)
+    assert out == (
+        '{| class="wikitable"\n'
+        "<!--\n{|\n-->\n"
+        "| Light Novel = 内层\n"
+        "|}\n"
+        "{{Infobox character\n| novel = 表外\n}}\n"
+    )

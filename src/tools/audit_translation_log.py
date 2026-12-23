@@ -2,8 +2,10 @@
 
 import argparse
 import ast
+import importlib.util
 import json
 import re
+import sys
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -18,6 +20,8 @@ BOUNDARY = re.compile(LOG + r"={16}(start|end)={16}$")
 COMMAND = re.compile(LOG + r"(\[.*\])$")
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 KANA = re.compile(r"[぀-ヿｦ-ﾝ]")
+KEEP_MARK = re.compile(r"<!--\s*/?as-is\s*-->")
+JQ_FIELD = re.compile(r"[ \t]*(?:jq|jt)[ \t]*=", re.IGNORECASE)
 
 
 @dataclass
@@ -26,6 +30,9 @@ class Hunk:
     span: int
     old: list[str] = field(default_factory=list)
     new: list[str] = field(default_factory=list)
+    new_span: int = 1
+    start: int = 0
+    new_start: int = 0
 
 
 # 保留段头、行序和重复行。空列表表示明确读到的未变页。
@@ -58,6 +65,7 @@ def translation_job(log: str, *, applied: bool) -> list[str]:
 def parse_log(log: str, *, applied: bool) -> Pages:
     pages: Pages = {}
     saves: Counter[str] = Counter()
+    simulations = 0
     reads, writes = [], []
     changed = set()
     current = None
@@ -69,9 +77,29 @@ def parse_log(log: str, *, applied: bool) -> Pages:
             hunks = pages[current]
             if line.startswith("@@"):
                 m = HUNK.fullmatch(line)
-                if not m or (m[2] or "1") != (m[4] or "1"):
-                    raise ValueError(f"{current} 不是等行替换：{line}")
-                hunks.append(Hunk(line, int(m[2] or 1)))
+                if not m:
+                    raise ValueError(f"{current} 差异段头格式错误：{line}")
+                a_span = int(m[2]) if m[2] is not None else 1
+                b_span = int(m[4]) if m[4] is not None else 1
+                # difflib _format_range_unified 对 0 行段用前一行行号输出 start,0。
+                i1 = int(m[1]) - (1 if a_span else 0)
+                j1 = int(m[3]) - (1 if b_span else 0)
+                if hunks:
+                    prev = hunks[-1]
+                    gap_old = i1 - (prev.start + prev.span)
+                    gap_new = j1 - (prev.new_start + prev.new_span)
+                    # 两个 super hunk 之间必为非空等行块，old/new 间隔长度一致。
+                    if gap_old < 1 or gap_old != gap_new:
+                        raise ValueError(f"{current} 差异段间隔范围不对应：{line}")
+                hunks.append(
+                    Hunk(
+                        line,
+                        a_span,
+                        new_span=b_span,
+                        start=i1,
+                        new_start=j1,
+                    )
+                )
             elif not hunks:
                 raise ValueError(f"{current} 缺少差异段头")
             else:
@@ -86,6 +114,15 @@ def parse_log(log: str, *, applied: bool) -> Pages:
             title = m[1]
             current = None
         else:
+            # 非差异正文里的退出/中断标记：BaseBot.run 捕获后会照常打印
+            # Script terminated successfully. 且退出码为 0，不能当作完整成功。
+            # 差异行（- / + 开头）已在上方分支处理，正文里的同名字符串不受影响。
+            if "KeyboardInterrupt" in line or re.search(r"User quit .* bot run", line):
+                raise ValueError(f"任务中断或退出：{line}")
+            if line.startswith("SIMULATION:"):
+                if applied:
+                    raise ValueError(f"正式日志出现模拟写回标记：{line}")
+                simulations += 1
             if m := re.fullmatch(r"Page \[\[(.+)\]\] saved", line):
                 saves[m[1]] += 1
                 current = None
@@ -104,16 +141,62 @@ def parse_log(log: str, *, applied: bool) -> Pages:
         if not pages[title]:
             raise ValueError(f"{title} 缺少差异")
         for hunk in pages[title]:
-            if (
-                not hunk.old
-                or len(hunk.old) != len(hunk.new)
-                or len(hunk.old) > hunk.span
-            ):
-                raise ValueError(f"{title} 增删行不配对：{hunk.header}")
-    expected = changed if applied else []
-    if saves != Counter(expected) or writes != ([len(expected)] if expected else []):
-        raise ValueError("保存回执、写入次数与应改页面不一致")
+            # pwb 段内隐藏的 ndiff 等行在 old/new 两侧各占一行且不显示，
+            # 故两侧隐藏行数必须相等；纯删/纯插 hunk 可只有一侧可见行。
+            hidden_old = hunk.span - len(hunk.old)
+            hidden_new = hunk.new_span - len(hunk.new)
+            if hidden_old < 0 or hidden_old != hidden_new or not (hunk.old or hunk.new):
+                raise ValueError(f"{title} 差异行与段头范围不符：{hunk.header}")
+    total_saved = sum(saves.values())
+    if applied:
+        if saves != Counter(changed) or writes != ([len(changed)] if changed else []):
+            raise ValueError("保存回执、写入次数与应改页面不一致")
+    elif (
+        # -simulate 下 fork 仍会走 page.save：先打 SIMULATION: edit action blocked.
+        # （去色后行尾带 ***），再打 Page [[...]] saved 并计入 write 计数。
+        # 交互干跑未 -always，用户可只对部分页确认保存；拒绝无模拟标记的来源不明保存。
+        not set(saves) <= changed
+        or any(n != 1 for n in saves.values())
+        or simulations != total_saved
+        or writes != ([total_saved] if total_saved else [])
+    ):
+        raise ValueError("干跑保存回执、模拟写回标记或写入次数不一致")
     return pages
+
+
+def _load_replace_module():
+    # 按已加载 pywikibot 包的位置定位同树的 scripts/replace.py，不经 import pwb，
+    # 避免 sys.path 上的 pwb/pwb.py 作为普通模块 pwb 遮蔽 pwb/ 命名空间包。
+    if not fixes.__file__:
+        raise ValueError("无法定位 pywikibot fixes 模块路径")
+    path = Path(fixes.__file__).resolve().parent.parent / "scripts" / "replace.py"
+    name = "_audit_translation_log_replace"
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"无法加载 replace 规则构建器：{path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _protection_local(text: str) -> bool:
+    """可见文本的保护标记成对闭合，不延伸到段外或不可见上下文。
+
+    含未闭合的跨行 <!--as-is--> 时，单行回放无法判断段首是否处于 keep 保护内：
+    既可能误拒合法日志，也可能把被保护词的改写当作规则允许而假通过。
+    """
+    keep = textlib.get_regexes(["keep"])[0]
+    spans = [m.span() for m in keep.finditer(text)]
+    for mark in KEEP_MARK.finditer(text):
+        if not any(s <= mark.start() and mark.end() <= e for s, e in spans):
+            return False
+    for line in text.split("\n"):
+        if JQ_FIELD.match(line):
+            unescaped = line.replace("\\\\", "").replace('\\"', "")
+            if unescaped.count('"') % 2:
+                return False
+    return True
 
 
 def counted(replacement, counts):
@@ -130,37 +213,84 @@ def counted(replacement, counts):
 
 def summarize(pages: Pages) -> dict:
     # fixes 导入仓库根的 user-fixes.py；用不带 API 通信的 BaseSite 解析跨语言保护区。
-    from pwb.scripts.replace import _build_fix_set
-
     site = BaseSite("zh", "re0")
-    rules, _ = _build_fix_set("translation", deepcopy(fixes.fixes["translation"]), None)
+    builder = _load_replace_module()
+    rules, _ = builder._build_fix_set(
+        "translation", deepcopy(fixes.fixes["translation"]), None
+    )
     counts: Counter[str] = Counter()
     for rule in rules:
         rule.compile(False, 0)
         rule.new = counted(rule.new, counts)
+
+    def apply_rules(text: str) -> str:
+        result = text
+        for rule in rules:
+            result = textlib.replaceExcept(
+                result,
+                rule.old_regex,
+                rule.new,
+                rule.get_inside_exceptions(),
+                site=site,
+            )
+        return result
+
     kana = set()
     partial = []
+    manual_review = []
     pairs = 0
     for title, hunks in pages.items():
+        if not hunks:
+            continue
+        all_old = [source for hunk in hunks for source in hunk.old]
+        all_new = [target for hunk in hunks for target in hunk.new]
+        for source in all_old:
+            if KANA.search(source):
+                kana.add(title)
         for hunk in hunks:
             # pwb 的格式化 diff 不输出 ndiff 等行；不能从范围猜测替换数。
             if hunk.span != len(hunk.old):
                 partial.append(f"{title} {hunk.header}")
-            for source, target in zip(hunk.old, hunk.new, strict=True):
-                if KANA.search(source):
-                    kana.add(title)
-                result = source
-                for rule in rules:
-                    result = textlib.replaceExcept(
-                        result,
-                        rule.old_regex,
-                        rule.new,
-                        rule.get_inside_exceptions(),
-                        site=site,
-                    )
-                if result != target or source == target:
-                    raise ValueError(f"{title} {hunk.header} 现行规则不能解释日志差异")
-                pairs += 1
+
+        # SequenceMatcher / ndiff 会把同名行跨段对齐、在段内重排 -/+ 顺序，
+        # 不能逐段 zip 配对。对幂等的逐行规则（隐藏等行满足 f(L)==L，不贡献替换），
+        # 全页可见旧行的改写多重集恒等于可见新行多重集，且改写计数与全页一致。
+        if all(_protection_local(s) for s in (*all_old, *all_new)):
+            mapped = [apply_rules(line) for line in all_old]
+            # 无隐藏行且两侧范围完全对齐时，顺序是可核验信息，不许互换两行。
+            aligned = all(
+                h.start == h.new_start
+                and h.span == len(h.old) == h.new_span == len(h.new)
+                for h in hunks
+            )
+            match = (
+                mapped == all_new if aligned else Counter(mapped) == Counter(all_new)
+            )
+            if not match or mapped == all_old:
+                raise ValueError(f"{title} 现行规则不能解释日志差异")
+            pairs += min(len(all_old), len(all_new))
+            continue
+
+        # 段内跨行 as-is（保护对两端都在段内且无隐藏行、起止行对齐）整段多行回放。
+        if all(
+            h.span == len(h.old)
+            and h.new_span == len(h.new)
+            and len(h.old) == len(h.new)
+            and h.start == h.new_start
+            and _protection_local("\n".join(h.old))
+            and _protection_local("\n".join(h.new))
+            for h in hunks
+        ):
+            for h in hunks:
+                old_text = "\n".join(h.old)
+                if apply_rules(old_text) != "\n".join(h.new) or h.old == h.new:
+                    raise ValueError(f"{title} {h.header} 现行规则不能解释日志差异")
+            pairs += sum(len(h.old) for h in hunks)
+            continue
+
+        # 保护跨界到段外/隐藏行时单行或段内回放不可信（既可能误拒也可能假通过）：
+        # 整页标为需人工复核，不把未核行计入已核行对和替换统计；main 非零退出。
+        manual_review.extend(f"{title} {h.header}" for h in hunks)
     return {
         "read_pages": len(pages),
         "changed_pages": sum(bool(lines) for lines in pages.values()),
@@ -169,6 +299,7 @@ def summarize(pages: Pages) -> dict:
         "by_target": counts,
         "kana_pages": sorted(kana),
         "partial_hunks": partial,
+        "manual_review": manual_review,
     }
 
 
@@ -189,6 +320,11 @@ def main(argv=None):
     try:
         dry = parse_log(args.dry_run.read_text(encoding="utf-8-sig"), applied=False)
         report = summarize(dry)
+        if report["manual_review"]:
+            raise ValueError(
+                "存在需人工复核的跨行保护或不可见上下文差异："
+                + "；".join(report["manual_review"])
+            )
         moves = dict(args.move)
         if len(moves) != len(args.move) or not moves.keys() <= dry.keys():
             raise ValueError("移动映射的源标题重复或未出现在干跑中")
@@ -211,8 +347,10 @@ def main(argv=None):
             after = parse_log(
                 args.verify.read_text(encoding="utf-8-sig"), applied=False
             )
-            if after.keys() != expected.keys() or any(after.values()):
-                raise ValueError("复跑范围变化或仍有译名差异")
+            if after.keys() != expected.keys():
+                raise ValueError("复跑页面键集与预期范围不一致")
+            if any(after.values()):
+                raise ValueError("复跑仍有译名差异")
             report["remaining_pages"] = 0
     except (OSError, SyntaxError, ValueError) as exc:
         parser.error(str(exc))

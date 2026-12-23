@@ -167,16 +167,61 @@ user_fixes["date"] = base | {
 }
 # endregion
 
+_HTML_COMMENT = re.compile(r"<!--[\s\S]*?(?:-->|$)")
+_TABLE_DELIM = re.compile(r"(?m)^[ \t]*(\{\||\|\})")
+_HTML_TABLE_DELIM = re.compile(r"(?i)<table\b[^>]*>|</table\s*>")
+
+
+def _nested_table_depth(text: str) -> int:
+    """前缀中的 wikitable 嵌套深度（忽略 HTML 注释里的假表格标记）。"""
+    masked = _HTML_COMMENT.sub(lambda m: re.sub(r"[^\x0d\n]", " ", m.group()), text)
+    depth = 0
+    for m in _TABLE_DELIM.finditer(masked):
+        if m.group(1) == "{|":
+            depth += 1
+        else:
+            depth = max(0, depth - 1)
+    return depth
+
+
+def _html_table_depth(text: str) -> int:
+    """前缀中的 HTML <table> 嵌套深度（忽略 HTML 注释里的假标签）。"""
+    masked = _HTML_COMMENT.sub(lambda m: re.sub(r"[^\x0d\n]", " ", m.group()), text)
+    depth = 0
+    for m in _HTML_TABLE_DELIM.finditer(masked):
+        if m.group().startswith("</"):
+            depth = max(0, depth - 1)
+        else:
+            depth += 1
+    return depth
+
+
+def _outside_nested_tables(m: re.Match, replacement, *, html: bool = False):
+    prefix = m.string[: m.start()]
+    if _nested_table_depth(prefix) or (html and _html_table_depth(prefix)):
+        return m.group(0)
+    if callable(replacement):
+        return replacement(m)
+    # callable 的返回值是最终文本；字符串替换仍须按当前 match 展开捕获组。
+    return m.expand(replacement)
+
+
 # region anti-ve
 user_fixes["anti-ve"] = {
     "regex": True,
     "nocase": True,
     "exceptions": {
-        "inside-tags": ["keep", "interwiki", "template", "table"],
+        # wikitable（含嵌套）与 HTML <table> 由 _outside_nested_tables 保护（同时覆盖
+        # 只传 inside-tags 的离线复刻器）；不用 textlib 的 table 正则，避免注释里的
+        # 假 {| 跨到真实 |} 形成异常区间并罩住表外文本。
+        "inside-tags": ["keep", "interwiki", "template"],
     },
     "generator": generator_base,
     "replacements": [
-        ("<br>", r"\n\n"),
+        (
+            "<br>",
+            partial(_outside_nested_tables, replacement="\n\n", html=True),
+        ),
     ],
 }
 # endregion
@@ -292,29 +337,16 @@ def split_crammed_params(m: re.Match) -> str:
     return head + ("\n" + "\n".join(out) if out else "") + tail_nl + "}}"
 
 
-def _nested_table_depth(text: str) -> int:
-    depth = 0
-    i = 0
-    while i < len(text) - 1:
-        if text.startswith("{|", i):
-            depth += 1
-            i += 2
-        elif text.startswith("|}", i) and depth:
-            depth -= 1
-            i += 2
-        else:
-            i += 1
-    return depth
-
-
-def _outside_nested_tables(m: re.Match, replacement):
-    if _nested_table_depth(m.string[: m.start()]):
-        return m.group(0)
-    if callable(replacement):
-        return replacement(m)
-    # callable 的返回值是最终文本；字符串替换仍须按当前 match 展开捕获组。
-    return m.expand(replacement)
-
+# 参数值片段：内层 [[...]] / {{...}}（含嵌套）作为整体消耗，内层管道与内层 }} 不触发
+# 参数边界；顶层遇换行、|（同行下一参数）或 }}（外层闭合）即止。\x0d 即 CR，兼容 CRLF。
+_PARAM_VALUE = (
+    r"(?:"
+    r"(?P<ptblk>\{(?:[^{}\[\]\x0d\n]|(?P>ptblk))*+\}"
+    r"|\[(?:[^\[\]{}\x0d\n]|(?P>ptblk))*+\])"
+    r"|(?!\}\})[^\x0d\n|]"
+    r")*+"
+)
+_PARAM_LINE_TAIL = r"(?:\x0d?\n|(?=\}\})|(?=\|)|(?=\Z))"
 
 user_fixes["para"] = base | {
     "generator": generator_more,
@@ -409,7 +441,7 @@ user_fixes["para"] = base | {
             ("compositor", "composer"),
             ("image1", "image"),
             ("title1", "name"),
-            ("caption1", "Caption"),
+            ("caption1", "caption"),
         ]
     ]
     + [
@@ -417,18 +449,22 @@ user_fixes["para"] = base | {
         # Kana2Romaji 自动生成）：删除该模板内的残留行（含上面刚由 Romaji 归一的行，
         # 即 transferbot 新搬运页带入的 en 手写值也会被清掉）。作用域用 (?!\{\{)
         # 限定在 character 信息框内（不跨 {{ 与 }}），不波及其他信息框合法的同名字段。
+        # 值内嵌套模板/链接整体消耗；贴在外层 }} 前时匹配止于 }} 之前，不吞闭合。
         (
-            r"(?ms)(\{\{Infobox character(?:(?!\{\{|\}\}).)*?)^\| *name_ja_romaji *= *[^\n]*\n?",
-            r"\1",
+            r"(?m)(\{\{[ \t]*Infobox character\b(?:(?!\{\{|\}\})[\s\S])*?)"
+            r"^[ \t]*\|[ \t]*name_ja_romaji[ \t]*=" + _PARAM_VALUE + _PARAM_LINE_TAIL,
+            r"\g<1>",
         ),
         # previous/next 参数删除：en 搬运残留，系列跳转由 Tab/* 承担，信息框一律
         # 不保留（见 docs/templates.md）；常驻以防 transferbot 复发（nocase 覆盖
         # Previous/Next 大小写变体）。
-        # = 两侧用 [ \t]* 不用 \s*（\s 吃换行会把下一行吞成值）；
-        # 值常以模板闭合 }} 结尾（该参数通常是信息框最后一行），须保留。
+        # = 两侧用 [ \t]* 不用 \s*（\s 吃换行会把下一行吞成值）；普通行连同自身
+        # 换行符删除，贴外层 }} 或同行后续参数时止于边界前，EOF/CRLF/空值均只删目标参数。
         (
-            r"(?m)^[ \t]*\|[ \t]*(?:previous|next)[ \t]*=[^\n]*?(\}\})?[ \t]*\r?\n",
-            lambda m: "}}\n" if m.group(1) else "",
+            r"(?m)^[ \t]*\|[ \t]*(?:previous|next)[ \t]*="
+            + _PARAM_VALUE
+            + _PARAM_LINE_TAIL,
+            "",
         ),
         # 多语言堆积参数拆分（放列表最后，在上方参数名归一之后跑）：
         # en 把各语言塞在单行参数里（值 (语言)<br>值 (语言)…），
@@ -645,8 +681,9 @@ def expand_class_pattern(pattern):
     return set(out)
 
 
-# 别名机制：精确对由 Entry.aliases 生成，繁体写法一并归一。正则形式的别名
-# （写法含字符类或 lookaround）生成 guard 对（p2st 简繁展开，手写字符类原样保留），
+# 别名机制：Entry.aliases 统一走 p2st 简繁展开（纯文本先 re.escape 再 p2st），
+# 混合简繁写法与纯简体/纯繁体同样命中；纯繁简差异由 _AltSub 判等不改写。
+# 正则形式的别名（含字符类或 lookaround）直接 p2st（手写字符类内补繁），
 # 别名位于更长他名内部时防子串误伤。
 def _regex_form(s):
     """别名写法是否为正则形式（含字符类或 lookaround）。"""
@@ -669,11 +706,10 @@ def _build_translation_rules(entries):
     name_rules.sort(key=lambda r: (-len(r[1]), r[0], r[1]))
     name_items = [(len(n), p2st(pat), n) for pat, n in name_rules]
     pair_items = [
-        (len(a2), re.escape(a2), e.std)
+        (len(a), p2st(re.escape(a)), e.std)
         for e in entries
         for a in e.aliases
         if not _regex_form(a)
-        for a2 in dict.fromkeys((a, s2t(a)))
     ] + [
         (_match_len(a), p2st(a), e.std)
         for e in entries
@@ -744,10 +780,19 @@ user_fixes["translation"] = base | {
     "exceptions": base["exceptions"]
     | {
         "inside": [
-            # NekoQuote 月表的日文原文字段（Lua 字符串）不归一；replace.py 自行编译，这里只给字符串
-            r'(?m)^\s*(?:jq|jt)\s*=\s*"(?:[^"\\]|\\.)*"',
-            # 信息框日文原名字段不归一
-            r"(?m)^\s*\|\s*name_ja\s*=[^\n]*$",
+            # NekoQuote 月表的日文原文字段（Lua 单/双引号字符串，含反斜杠转义）不归一；
+            # replace.py 自行编译，这里只给字符串；保护区止于本字符串真实收尾引号。
+            r"""(?m)^[ \t]*(?:jq|jt)[ \t]*=[ \t]*(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')""",
+            # 信息框日文原名字段只保护值本身（含内联形态）：值内链接/模板整体消耗，
+            # 顶层 | 或 }} 或换行即值末，不吞同行后续参数。
+            (
+                r"(?m)\|[ \t]*name_ja[ \t]*=[ \t]*"
+                r"(?:"
+                r"(?P<njblk>\{(?:[^{}\[\]\x0d\n]|(?P>njblk))*+\}"
+                r"|\[(?:[^\[\]{}\x0d\n]|(?P>njblk))*+\])"
+                r"|(?!\}\})[^\x0d\n|]"
+                r")*+"
+            ),
             # 含假名的 CJK 连段 = 日文语境，整段不归一：兜住「实质别名出现在日文里」
             # 的情况（アナスタシアの最優紀行、王選前日譚 等书名/曲名/{{R}} 日文参数/
             # 日文引文；实测主空间命中全日文、零中文误挡）。仅繁简差异的写法已由
@@ -760,13 +805,25 @@ user_fixes["translation"] = base | {
             r"\[\[[ \t]*:?[ \t]*(?:File|Image|文件|檔案)[ \t]*:[^|\]\n]+",
             # gallery 每行仅保护文件名（含常见媒体扩展名）；| 后的说明文字照常归一
             r"(?m)^[ \t]*[^<>\n|]+?\.(?:png|jpe?g|gif|svg|webp|avif|bmp|tiff?|mp4|webm|ogv|ogg|mp3|wav|flac|pdf)(?=[ \t]*(?:\||$))",
-            # 分类名位置整体不归一：[[Category:...]] 分类行（含 [[:Category:
-            # 链接形式）归 re0_category 从 en 映射管理，{{Category redirect|...}}
-            # 软重定向目标同理；在此改写会与分类同步互相覆盖（模板化目标如
-            # {{Seirei or Elf}} 使分类链接/重定向失效，category sync 还原、
-            # cosmetic 再删，三任务循环）。
-            r"\[\[[ \t]*:?[ \t]*(?:Category|分类|分類)[ \t]*:[^\n]*\]\]",
-            r"\{\{\s*Category redirect\s*\|[^}\n]*\}\}",
+            # 分类名位置只保护到本链接/本模板第一个完整闭合边界，不跨到同行下一
+            # 分类或模板后的正文；内层模板/链接整体消耗，其 }} / ]] 不提前截断。
+            # 在此改写会与 re0_category 同步互相覆盖（见 category sync 循环实证）。
+            (
+                r"\[\[[ \t]*:?[ \t]*(?:Category|分类|分類)[ \t]*:"
+                r"(?:"
+                r"(?P<catblk>\{(?:[^{}\[\]\x0d\n]|(?P>catblk))*+\}"
+                r"|\[(?:[^\[\]{}\x0d\n]|(?P>catblk))*+\])"
+                r"|(?!\]\])[^\x0d\n]"
+                r")*+\]\]"
+            ),
+            (
+                r"\{\{[ \t]*Category redirect[ \t]*\|"
+                r"(?:"
+                r"(?P<crblk>\{(?:[^{}\[\]\x0d\n]|(?P>crblk))*+\}"
+                r"|\[(?:[^\[\]{}\x0d\n]|(?P>crblk))*+\])"
+                r"|(?!\}\})[^\x0d\n]"
+                r")*+\}\}"
+            ),
         ],
     },
     "replacements": [(_alt_pattern, _alt_sub)] + list(translation_manual),
