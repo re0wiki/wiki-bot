@@ -38,6 +38,12 @@ Re:Zero Fandom Wiki（<https://rezero.fandom.com/zh>）的维护机器人，基�
 - **门规**：读写 re0 wiki 或编写任何 wiki 交互代码前（含临时脚本和裸 API）加载 **wiki-access**；批量取数、会话和派生表的实测坑见该技能。凭据诊断用 `uv run python src/tools/verify_wiki_access.py`（只读 wiki）；`src/tools/test_pwb_throttle.py` 会实际写沙盒。
 - `user-config.py` 只给 zh 配账号，外站匿名读，避免会话互踢。保持 `minthrottle >= 0.25`、`put_throttle >= 2` 和轮间休眠；限速与恢复验证见 `docs/cloudflare-429.md`。批量写前干跑审查，获准后按实际目标回读验证。
 
+## GitHub Issues
+
+- **译名提案**：按 `.github/ISSUE_TEMPLATE/` 选表单。从改动起草时核对 `translations.py` 在指定范围的实际差异。用新旧写法查重，追溯误引或子串误替换的旧提案。独立改名分开提，同一模式可合并列明细。先交草稿，缺图标待补，复用附件先核原图；发布另需授权。
+- **拒绝**：先拟关闭理由。维护者明确确认按该理由关闭后，重查目标议题，添加 `wontfix`，用 `gh issue close` 附已确认的理由关闭。回读标签、评论与关闭状态；部分成功时只补尚缺的步骤。
+- **采纳**：复核修复差异并通过离线验证后，在解决问题的提交中逐项写 `Close #N`，由维护者推送。等提交进入默认分支后自动关闭，不手动关。合入后回读议题状态再报告关闭结果。
+
 ## 译名维护工作流（最常见的改动）
 
 1. 译名选择见 wiki `ReZero Wiki:译名表`（官方简中 > 官方繁体 > 民间 > 保留英文）；翻译管线缺名裁决按其专项规则。已有条目的标题和正文即为用例，不逐条同步 wiki 清单。译名提议走 GitHub Issues，不手工全站替换或移动。
