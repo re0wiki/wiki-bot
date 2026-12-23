@@ -18,13 +18,19 @@ pywikibot 自带 fixing_redirects 对每页每个链接逐条发 API 查询
 （不带冒号前缀的不在 links 表，原脚本也不处理）。
 """
 
+import sys
+from pathlib import Path
+
 import regex as re
 
 import pywikibot as pwb
 from pywikibot import config
+from pywikibot.exceptions import EditConflictError
 from pywikibot.pagegenerators import GeneratorFactory
-from pywikibot.textlib import isDisabled
 from pywikibot.tools import first_lower, first_upper
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.wiki_text import active_text, normalize
 
 SUMMARY = "机器人：修正重定向"
 
@@ -52,11 +58,6 @@ def is_interwiki(site, title: str) -> bool:
     return prefix in {e["prefix"] for e in site.siteinfo["interwikimap"]}
 
 
-def normalize(title: str) -> str:
-    """归一到 MediaWiki 规范标题（下划线转空格、首字母大写）。"""
-    return first_upper(title.replace("_", " ").strip())
-
-
 def extract_redirects(pages) -> dict[str, tuple[str, str | None]]:
     """从预载页面内容提取重定向表 {重定向标题: (目标标题, 锚点)}（未解链）。"""
     raw = {}
@@ -65,6 +66,9 @@ def extract_redirects(pages) -> dict[str, tuple[str, str | None]]:
         if not m:
             continue
         title, _, frag = m[1].partition("#")
+        title = title.strip()
+        if not title or title.startswith(":"):
+            continue
         if is_interwiki(page.site, title):
             continue  # 跨站重定向目标，不改写指向它的链接
         raw[page.title()] = (normalize(title), frag or None)
@@ -158,11 +162,18 @@ def resolve_link(
 
 
 def _editable_link_title(text: str, m, site) -> str | None:
-    """返回可处理的链接标题；空标题、禁用区与跨站链接返回 None。"""
+    """返回可处理的链接标题；空标题与跨站链接返回 None（禁用区由调用方筛除）。"""
     title = m["title"].strip()
-    if not title or isDisabled(text, m.start()) or is_interwiki(site, title):
+    if not title or is_interwiki(site, title):
         return None
     return title
+
+
+def _needs_colon(title: str, skip_prefixes: set[str]) -> bool:
+    """目标在分类/文件/媒体命名空间时须带前导冒号，保持文本链接不归类/嵌图。"""
+    t = title.lstrip(": ")
+    ns_prefix = t.split(":", 1)[0].lower() if ":" in t else None
+    return ns_prefix in skip_prefixes
 
 
 def _resolve_match(m, title: str, rmap: dict, site, skip_prefixes: set[str]):
@@ -184,8 +195,8 @@ def _resolve_match(m, title: str, rmap: dict, site, skip_prefixes: set[str]):
         *hit,
         site.linktrail(),
     )
-    if newlink and had_colon:
-        newlink = "[[:" + newlink[2:]
+    if newlink and (had_colon or _needs_colon(hit[0], skip_prefixes)):
+        newlink = "[[" + ":" + newlink[2:]
     return newlink
 
 
@@ -197,10 +208,14 @@ def rewrite_links(
         r"\[\[(?P<title>[^\]\|#]*)(?P<section>#[^\]\|]*)?"
         r"(\|(?P<label>[^\]]*))?\]\](?P<trail>" + site.linktrail() + ")"
     )
+    masked = active_text(text)
     out = []
     curpos = 0
     changes = []
     for m in link_re.finditer(text):
+        # 整段均在注释/nowiki/pre 等掩蔽区外才处理，避免部分落在禁用区。
+        if masked[m.start() : m.end()] != m.group(0):
+            continue
         title = _editable_link_title(text, m, site)
         if title is None:
             continue
@@ -217,11 +232,11 @@ def rewrite_links(
     return "".join(out), changes
 
 
-if __name__ == "__main__":
+def main() -> None:
     factory = GeneratorFactory()
     factory.handle_args(
         pwb.handle_args()
-    )  # -always 等无需处理：不询问，-s 由 API 层拦截
+    )  # -always 等无需处理：不询问，-s 显式跳过保存
     site = pwb.Site()
     gen = factory.getCombinedGenerator(preload=True)
     assert gen is not None  # -start: 系列参数必定给出生成器
@@ -239,15 +254,27 @@ if __name__ == "__main__":
     for page in pages:
         if normalize(page.title()) in rmap:
             continue  # 重定向页自身不碰（#REDIRECT 行归 redirect-do）
-        newtext, changes = rewrite_links(page.text, rmap, site, skip_prefixes)
+        raw_text = page.text
+        newtext, changes = rewrite_links(raw_text, rmap, site, skip_prefixes)
         if not changes:
             continue
         for old, new in changes:
             pwb.info(f"{page.title()}: {old} -> {new}")
+        if config.simulate:
+            fixed_pages += 1
+            fixed_links += len(changes)
+            continue  # -s 干跑：不调用 save，避免 csrf/登录请求
+        revid = page.latest_revision.revid  # 与 raw_text 对应的已读修订
+        page.text = newtext
+        try:
+            page.save(summary=SUMMARY, bot=True, baserevid=revid, nocreate=True)
+        except EditConflictError:
+            pwb.warning(f"{page.title()} 并发编辑冲突，跳过不覆盖")
+            continue
         fixed_pages += 1
         fixed_links += len(changes)
-        if config.simulate:
-            continue  # -s 干跑：改动已逐条打印；保存前检查权限会触发登录而被模拟层拦截
-        page.text = newtext
-        page.save(summary=SUMMARY, bot=True)
     pwb.info(f"改写 {fixed_pages} 页 / {fixed_links} 处链接")
+
+
+if __name__ == "__main__":
+    main()

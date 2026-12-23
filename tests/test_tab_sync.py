@@ -2,6 +2,9 @@
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
@@ -312,3 +315,444 @@ def test_activate_placeholder_non_entry_comment_untouched():
     src = "{{Tab\n<!-- 注：[[小说:X]] 待议 -->\n|[[小说:Y|Y]]\n}}"
     out, activated = ts.activate_placeholders(src, {"小说:X": "小说:X"})
     assert activated == [] and out == src
+
+
+class FakeSite:
+    """最小 MW fv2 查询替身，供真实 query_pages/batch_query 调用。"""
+
+    def __init__(self, texts, redirs=None):
+        self.texts = texts
+        self.redirs = redirs or {}
+
+    def allpages(self, namespace=0, **kwargs):
+        assert namespace == 0
+        assert kwargs.get("filterredir") is False
+        titles = [
+            t
+            for t in self.texts
+            if not t.startswith(("Template:", "User:", "Category:", "File:"))
+        ]
+        return [SimpleNamespace(title=lambda t=t: t) for t in titles]
+
+    def simple_request(self, **kwargs):
+        params = dict(kwargs)
+        requested = params["titles"].split("|")
+        pages, normalized, redirects = [], [], []
+        seen_final = set()
+        for req in requested:
+            cur = ts.norm(req)
+            if cur != req:
+                normalized.append({"from": req, "to": cur})
+            while cur in self.redirs:
+                nxt = self.redirs[cur]
+                redirects.append({"from": cur, "to": nxt})
+                cur = nxt
+            if cur in seen_final:
+                continue  # MW 对解析到同一终态页的多个请求只返回一条 page
+            seen_final.add(cur)
+            if cur not in self.texts:
+                pages.append({"title": cur, "missing": True})
+                continue
+            pg = {"title": cur}
+            if "revisions" in params.get("prop", "").split("|"):
+                pg["revisions"] = [
+                    {
+                        "revid": 1,
+                        "slots": {"main": {"content": self.texts[cur]}},
+                    }
+                ]
+            pages.append(pg)
+        query = {"pages": pages}
+        if normalized:
+            query["normalized"] = normalized
+        if redirects:
+            query["redirects"] = redirects
+        return SimpleNamespace(submit=lambda: {"query": query})
+
+
+class FakePage:
+    def __init__(self, wiki, title):
+        self._wiki = wiki
+        self._title = title
+        self.text = wiki["texts"].get(title, "")
+        self.latest_revision = SimpleNamespace(revid=41)
+
+    def exists(self):
+        return self._title in self._wiki["texts"]
+
+    def save(self, summary="", bot=True, **kwargs):
+        if self.exists():
+            assert kwargs == {"baserevid": 41, "nocreate": True}
+        else:
+            assert kwargs == {"createonly": True}
+        self._wiki["saves"].append((self._title, self.text))
+        self._wiki["texts"][self._title] = self.text
+
+
+def _install_fake_wiki(monkeypatch, texts, redirs=None, simulate=False):
+    wiki = {"texts": dict(texts), "saves": []}
+    site = FakeSite(wiki["texts"], redirs)
+    fake_pwb = SimpleNamespace(
+        Page=lambda s, title: FakePage(wiki, title),
+        Site=lambda *a, **k: site,
+        handle_args=lambda *a, **k: None,
+        info=lambda *a, **k: None,
+        warning=lambda *a, **k: None,
+    )
+    monkeypatch.setattr(ts, "pwb", fake_pwb)
+    monkeypatch.setattr(ts, "config", SimpleNamespace(simulate=simulate))
+    return wiki, site
+
+
+# region 精确 Tab 块与直接锚
+def test_insert_entry_anchor_in_other_template_rejected():
+    src = (
+        "{{Tab\n|[[小说:44卷|44]]\n|[[小说:45卷|45]]\n}}\n"
+        "{{Other\n|[[小说:60卷|60]]\n}}\n"
+    )
+    assert ts.insert_entry(src, "小说:60卷", "小说:61卷", "next") is None
+
+
+def test_insert_entry_nested_anchor_not_direct_rejected():
+    src = (
+        "{{Tab\n|[[小说:44卷|44]]\n"
+        "|param = {{Other\n|[[小说:45卷|45]]\n}}\n"
+        "|[[小说:50卷|50]]\n}}"
+    )
+    assert ts.insert_entry(src, "小说:45卷", "小说:46卷", "next") is None
+    # 正例：外层直接锚不受同块内嵌套模板影响（块内无注释）
+    ok = ts.insert_entry(src, "小说:44卷", "小说:45卷", "next")
+    assert ok is None  # 45 已在块内（嵌套处），防重复插入亦拒绝
+    ok2 = ts.insert_entry(src, "小说:50卷", "小说:51卷", "next")
+    assert ok2 is not None and "|[[小说:50卷|50]]\n|[[小说:51卷|51]]" in ok2
+
+
+def test_insert_entry_inner_close_braces_do_not_hide_comment():
+    src = (
+        "{{Tab\n|[[小说:44卷|44]]\n|[[小说:45卷|45]]\n"
+        "|note = {{Inner\n|x=1\n}}\n"
+        "<!-- 有意注释占位 -->\n}}"
+    )
+    assert ts.insert_entry(src, "小说:45卷", "小说:46卷", "next") is None
+
+    no_comment = src.replace("<!-- 有意注释占位 -->\n", "")
+    out = ts.insert_entry(no_comment, "小说:45卷", "小说:46卷", "next")
+    assert out is not None
+    assert "|[[小说:45卷|45]]\n|[[小说:46卷|46]]\n|note = {{Inner" in out
+
+
+def test_insert_entry_duplicate_target_rejected():
+    assert ts.insert_entry(LN_TAB, "小说:44卷", "小说:45卷", "next") is None
+
+
+def test_do_append_comment_only_target_not_duplicate_not_solved(monkeypatch):
+    src = "{{Tab\n|[[小说:45卷|45]]\n}}\n{{Tab\n<!--|[[小说:46卷|46]]-->\n}}"
+    wiki, site = _install_fake_wiki(monkeypatch, {"Template:Tab/LN": src})
+    why = ts.do_append(site, "LN", "小说:45卷", "小说:46卷", "next", True)
+    assert why is not None  # 仅在注释占位里，不能算已解决
+    assert wiki["saves"] == []
+    assert wiki["texts"]["Template:Tab/LN"] == src
+
+
+def test_do_append_live_alias_no_duplicate_save(monkeypatch):
+    src = "{{Tab\n|[[小说:45卷|45]]\n}}\n"
+    wiki, site = _install_fake_wiki(
+        monkeypatch,
+        {"Template:Tab/LN": src, "小说:45卷旧名": "正文", "小说:45卷": "正文"},
+        redirs={"小说:45卷旧名": "小说:45卷"},
+    )
+    why = ts.do_append(site, "LN", "小说:44卷", "小说:45卷旧名", "next", True)
+    assert why is None  # 目标已活链接在模板中（重定向归终态判定）
+    assert wiki["saves"] == []  # 未重复插入
+    assert wiki["texts"]["Template:Tab/LN"] == src
+
+
+def test_do_mount_ignores_commented_tab_and_simulate_no_write(monkeypatch):
+    src = "{{Init}}\n<!-- {{Tab/LN}} -->\n正文\n"
+    wiki, site = _install_fake_wiki(monkeypatch, {"小说:1卷": src}, simulate=False)
+    assert ts.do_mount(site, "小说:1卷", ["LN"], True) is None
+    assert len(wiki["saves"]) == 1
+    saved = wiki["texts"]["小说:1卷"]
+    assert "<!-- {{Tab/LN}} -->" in saved
+    assert saved.startswith("{{Init}}\n{{Tab/LN}}\n")
+
+    wiki2, site2 = _install_fake_wiki(monkeypatch, {"小说:2卷": src}, simulate=True)
+    why = ts.do_mount(site2, "小说:2卷", ["LN"], True)
+    assert why is not None and wiki2["saves"] == []
+
+
+def test_unconfirmed_tab_save_is_not_counted(monkeypatch):
+    _, site = _install_fake_wiki(monkeypatch, {"小说:1卷": "{{Init}}\n正文"})
+    monkeypatch.setattr(FakePage, "save", lambda *a, **k: None)
+    with pytest.raises(RuntimeError, match="回读"):
+        ts.do_mount(site, "小说:1卷", ["LN"], True)
+
+
+def test_do_append_simulate_blocks_write_even_when_write_true(monkeypatch):
+    wiki, site = _install_fake_wiki(
+        monkeypatch, {"Template:Tab/LN": LN_TAB}, simulate=True
+    )
+    why = ts.do_append(site, "LN", "小说:45卷", "小说:46卷", "next", True)
+    assert why is not None
+    assert wiki["saves"] == []
+
+
+def test_activate_placeholders_nowiki_and_unrelated_comment_untouched():
+    src = (
+        "{{Tab\n"
+        "<nowiki>\n<!--|[[小说:9卷|9]]-->\n</nowiki>\n"
+        "<!--说明 [[小说:8卷]]-->\n"
+        "<!--暂未搬运--><!--|[[小说:2卷|2]]-->\n"
+        "}}"
+    )
+    live = {"小说:9卷": "小说:9卷", "小说:8卷": "小说:8卷", "小说:2卷": "小说:2卷"}
+    out, activated = ts.activate_placeholders(src, live)
+    assert activated == ["小说:2卷"]
+    assert "<nowiki>\n<!--|[[小说:9卷|9]]-->\n</nowiki>" in out
+    assert "<!--说明 [[小说:8卷]]-->" in out
+    assert "|[[小说:2卷|2]]" in out
+
+
+def test_activatable_targets_nowiki_placeholder_ignored(monkeypatch):
+    src = "<nowiki>\n<!--|[[小说:9卷|9]]-->\n</nowiki>\n<!--|[[小说:2卷旧|2]]-->\n"
+    texts = {
+        "Template:Tab/Ex": src,
+        "小说:9卷": "正文",
+        "小说:2卷": "正文",
+    }
+    _wiki, site = _install_fake_wiki(
+        monkeypatch, texts, redirs={"小说:2卷旧": "小说:2卷"}
+    )
+    pages = {
+        "小说:9卷": {"en": "", "tabs": set()},
+        "小说:2卷": {"en": "", "tabs": set()},
+    }
+    got = ts.activatable_targets({"Template:Tab/Ex": src}, pages, site)
+    assert got == {"小说:2卷旧": "小说:2卷"}
+
+
+def test_process_dry_run_and_simulate_leave_unwritten_and_pending_activation(
+    monkeypatch,
+):
+    ex_src = "{{Tab\n<!--暂未搬运--><!--|[[小说:46卷|46]]-->\n}}"
+    ln_src = "{{Tab\n|[[小说:45卷|45]]\n}}"
+    texts = {
+        "Template:Tab/Ex": ex_src,
+        "Template:Tab/LN": ln_src,
+        "小说:46卷": "正文",
+    }
+    pages = {
+        "小说:45卷": {"en": "Vol 45", "tabs": {"LN"}},
+        "小说:46卷": {"en": "Vol 46", "tabs": {"LN"}},
+    }
+    checks = [
+        {
+            "zh_page": "小说:45卷",
+            "direction": "next",
+            "en_target": "Vol 46",
+            "zh_target": "小说:46卷",
+            "en_redlink": False,
+        }
+    ]
+    uncovered = [(checks[0], ts.REASON_NOT_IN_TAB)]
+    tab_links = {"LN": {"小说:45卷"}, "Ex": {"小说:46卷"}}
+    tab_links_live = {"LN": {"小说:45卷"}, "Ex": set()}
+    tab_src = {"Template:Tab/Ex": ex_src, "Template:Tab/LN": ln_src}
+
+    for write, simulate in ((False, False), (False, True), (True, True)):
+        wiki, site = _install_fake_wiki(monkeypatch, texts, simulate=simulate)
+        leftovers, edits = ts.process(
+            uncovered,
+            checks,
+            pages,
+            tab_links,
+            tab_links_live,
+            tab_src,
+            site,
+            write,
+        )
+        assert edits == 0
+        assert wiki["saves"] == []
+        assert any("待激活" in item for item in leftovers)
+        # 未写入的补条目/自身条目候选不能被算作已修好而消失
+        assert any("小说:46卷" in item for item in leftovers)
+        assert any("补" in item or "缺自身条目" in item for item in leftovers)
+        report = ts.build_report(leftovers, [])
+        assert "待激活" in report and "小说:46卷" in report
+
+
+def test_main_final_review_keeps_unwritten_candidate_and_simulate_no_write(
+    monkeypatch,
+):
+    texts = {
+        "小说:44卷": "{{Init}}\n{{Tab/LN}}\n正文",
+        "小说:45卷": "{{Init}}\n正文",
+        "小说:46卷": "{{Init}}\n正文",
+        "Template:Tab/LN": LN_TAB,
+        "User:IchiSanNi/tab_sync": "旧报告",
+    }
+
+    orig_build = ts.build_report
+
+    for simulate in (False, True):
+        wiki, site = _install_fake_wiki(monkeypatch, texts, simulate=simulate)
+        monkeypatch.setattr(ts, "MAX_ROUNDS", 1)
+        monkeypatch.setattr(
+            ts.pwb,
+            "Site",
+            lambda *a, _s=site, **k: _s,
+        )
+        # zh 与 en 站点：zh 用 fake site，en 不影响（collect_checks 被替身）
+        monkeypatch.setattr(ts, "check_splits", lambda en, pages, sg: ([], 0))
+
+        audit_round = {"n": 0}
+
+        def fake_scan_zh(zh_site, _wiki=wiki):
+            pages = {}
+            for t in ("小说:44卷", "小说:45卷", "小说:46卷"):
+                src = _wiki["texts"][t]
+                tabs = {
+                    m.split("/")[-1]
+                    for m in ts.re.findall(r"\{\{Tab/([^}\n]+)\}\}", src)
+                }
+                pages[t] = {"en": f"Vol {t.split(':')[1][:-1]}", "tabs": tabs}
+            en2zh = {v["en"]: k for k, v in pages.items()}
+            return pages, en2zh, {}
+
+        def fake_collect_checks(en_site, pages, en2zh, _audit=audit_round):
+            # 第 1 轮只暴露 P1（邻居 P0 有 Tab）；第 2 轮（最终复核）暴露链式新出现的 P2
+            if _audit["n"] == 0:
+                _audit["n"] += 1
+                return [
+                    {
+                        "zh_page": "小说:45卷",
+                        "direction": "previous",
+                        "en_target": "Vol 44",
+                        "zh_target": "小说:44卷",
+                        "en_redlink": False,
+                    }
+                ]
+            return [
+                {
+                    "zh_page": "小说:46卷",
+                    "direction": "next",
+                    "en_target": "Vol 45",
+                    "zh_target": "小说:45卷",
+                    "en_redlink": False,
+                }
+            ]
+
+        monkeypatch.setattr(ts, "scan_zh", fake_scan_zh)
+        monkeypatch.setattr(ts, "collect_checks", fake_collect_checks)
+        monkeypatch.setattr(
+            ts,
+            "load_tab_links",
+            lambda zh_site, pages: (
+                {"LN": {"小说:44卷", "小说:45卷"}},
+                {"LN": {"小说:44卷"}},
+                {"Template:Tab/LN": LN_TAB},
+            ),
+        )
+        monkeypatch.setattr(ts, "check_splits", lambda en, pages, sg: ([], 0))
+
+        reports = []
+
+        def spy_build(leftovers, mismatches, _reports=reports):
+            _reports.append((list(leftovers), mismatches))
+            return orig_build(leftovers, mismatches)
+
+        monkeypatch.setattr(ts, "build_report", spy_build)
+        monkeypatch.setattr(ts.pwb, "handle_args", lambda *a, **k: None)
+
+        if simulate:
+            # __main__ 逻辑抽到 main() 时可直接调用；同时兼容旧版 exec 入口检测
+            if hasattr(ts, "main"):
+                ts.main()
+            else:
+                pytest.fail("缺少可测试的 main() 入口")
+            assert wiki["saves"] == []  # 模拟无写（含报告页）
+            assert reports and reports[-1][0]  # 模拟未写入候选不能从遗留中消失
+        else:
+            if hasattr(ts, "main"):
+                ts.main()
+            else:
+                pytest.fail("缺少可测试的 main() 入口")
+            report_saves = [
+                txt
+                for title, txt in wiki["saves"]
+                if title == "User:IchiSanNi/tab_sync"
+            ]
+            assert report_saves
+            # P2 在第 2 轮（最终复核 write=False）才被审计发现，未写入不得算修好
+            assert "小说:46卷" in report_saves[-1]
+            assert "{{Tab/" not in wiki["texts"]["小说:46卷"]
+
+
+def test_insert_entry_crlf_and_same_line_block_close():
+    cr = chr(13)
+    crlf_src = (
+        "{{Tab" + cr + "\n"
+        "|[[小说:44卷|44]]" + cr + "\n"
+        "|[[小说:45卷|45]]" + cr + "\n"
+        "}}" + cr + "\n"
+    )
+    out = ts.insert_entry(crlf_src, "小说:45卷", "小说:46卷", "next")
+    assert out is not None
+    assert cr + "\n|[[小说:46卷|46]]" + cr + "\n}}" in out
+    # 除新增行外所有原换行保持 CRLF，无裸 LF 混入
+    stripped = out.replace(cr + "\n", "")
+    assert "\n" not in stripped
+
+    same_line = "{{Tab\n|[[小说:44卷|44]]\n|[[小说:45卷|45]]}}"
+    out2 = ts.insert_entry(same_line, "小说:45卷", "小说:46卷", "next")
+    assert out2 == "{{Tab\n|[[小说:44卷|44]]\n|[[小说:45卷|45]]\n|[[小说:46卷|46]]}}"
+
+
+def test_append_entry_already_live_after_prior_write_not_leftover(monkeypatch):
+    # 同轮前序写入已把 46 写进模板：batch_query 返回含 46 活链接的最新源码
+    latest_src = "{{Tab\n|[[小说:45卷|45]]\n|[[小说:46卷|46]]\n}}"
+    _, site = _install_fake_wiki(
+        monkeypatch, {"Template:Tab/LN": latest_src, "小说:46卷": "正文"}
+    )
+    pages = {
+        "小说:45卷": {"en": "Vol 45", "tabs": {"LN"}},
+    }
+    c = {
+        "zh_page": "小说:45卷",
+        "direction": "next",
+        "en_target": "Vol 46",
+        "zh_target": "小说:46卷",
+    }
+    assert ts.append_entry(site, c, pages, {"LN": {"小说:45卷"}}, True) is None
+
+
+def test_main_end_to_end_converges_and_second_run_zero_saves(monkeypatch):
+    zh_texts = {
+        "小说:44卷": "{{Init}}\n{{Tab/LN}}\n[[en:Vol 44]]\n正文",
+        "小说:45卷": "{{Init}}\n[[en:Vol 45]]\n正文",
+        "Template:Tab/LN": "{{Tab\n|[[小说:44卷|44]]\n}}",
+    }
+    en_texts = {
+        "Vol 44": "{{Infobox book\n|next = [[Vol 45]]\n}}",
+        "Vol 45": "{{Infobox book\n|previous = [[Vol 44]]\n}}",
+    }
+    wiki, zh_site = _install_fake_wiki(monkeypatch, zh_texts, simulate=False)
+    en_site = FakeSite(en_texts)
+    monkeypatch.setattr(
+        ts.pwb,
+        "Site",
+        lambda lang=None, *a, **k: en_site if lang == "en" else zh_site,
+    )
+
+    ts.main()
+
+    assert wiki["texts"]["小说:45卷"].startswith("{{Init}}\n{{Tab/LN}}\n")
+    assert "|[[小说:44卷|44]]\n|[[小说:45卷|45]]" in wiki["texts"]["Template:Tab/LN"]
+    report = wiki["texts"][ts.REPORT_PAGE]
+    assert "（无）" in report
+    assert "小说:45卷" not in report
+
+    # 已收敛后再次正式运行：审计零待办、报告无变化 → 完全不写
+    wiki["saves"].clear()
+    ts.main()
+    assert wiki["saves"] == []

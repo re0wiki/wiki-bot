@@ -1,44 +1,82 @@
 """把 en 主空间有、zh 主空间没有的页面批量搬运到 zh（高效版 transferbot）。
 
-pywikibot 自带 transferbot（-lang:en -tolang:zh -start）逐页迭代 en 主空间
-并逐页 targetpage.exists() 单独查询，~2500-4000 请求/轮、15-16 分钟
-（2026-08-13 实测，见 docs/todo.md）。本脚本：
-1. en/zh 主空间标题集各 500/批拉取（~30 请求）内存比对出缺失页；
-2. 缺失页的 en 内容 50/批取回，剥除底部分类行（en 分类在 zh 必为红链，
-   zh 分类由 Module:Init 按标题前缀自动打），按 fork 补丁同款格式加页首
-   （{{Init}}{{To do}} + 来源链接 + [[Category:新搬运待整理]]）后创建；
-3. 缺失但已被 zh 页面源码 [[en:X]] 链接覆盖的 en 页不搬内容——内容已由
-   该 zh 页收录，改建「en 标题 → zh 目标页」的重定向（防 Game Canon 类
-   重复搬运：zh 对应页在异名标题下时标题集比对发现不了）；
-4. 创建前对缺失清单做一次 zh 侧批量复核，防比对间隙的竞争。
-
-与原任务的边界一致：只覆盖 ns 0（原 -start 即主空间，fork 的 ns 8/828
-排除分支用不到）；en 重定向不搬（原生成器不含重定向）；zh 同名重定向
-视为已存在（原 exists() 语义）。
+1. en/zh 主空间标题集内存比对出缺失页；
+2. 缺失页的 en 内容经 query_pages(redirects=1) 批量取回（en 重定向解析到
+   终态），剥除分类链接后按 fork 补丁格式加页首与 [[Category:新搬运待整理]] 创建；
+3. 缺失但已被 zh 正文源码 [[en:X]] 覆盖的 en 页不搬内容，改建指向该 zh 页的
+   重定向（zh 链接先解析到 en 终态标题；多页争同 en 终态时跳过并记明细）；
+4. 创建前对缺失清单做一次 zh 侧批量复核；所有创建均 createonly=True，遇
+   PageCreatedConflictError 跳过不覆盖；-s 模拟下零写入。
 """
 
 import re
+import sys
+from pathlib import Path
+from typing import NamedTuple
 
 import pywikibot as pwb
-from pywikibot import config, pagegenerators
+from pywikibot import config
 from pywikibot.exceptions import PageCreatedConflictError
-from pywikibot.tools import first_upper
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.wiki_read import page_text, query_pages, read_namespace
+from src.wiki_text import active_text, en_title, normalize
 
 HEADER = "{{Init}}\n{{To do}}\n"
 FOOTER_CATEGORY = "\n[[Category:新搬运待整理]]"
 
-CAT_LINE_RE = re.compile(r"(?m)^\[\[Category:[^\n]*\]\]\n?")
-EN_LINK_RE = re.compile(r"\[\[en:([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
+CAT_LINK_RE = re.compile(r"\[\[[ \t]*category[ \t]*:[^\[\]\r\n]*\]\]", re.IGNORECASE)
+CAT_ONLY_LINE_RE = re.compile(
+    r"^[ \t]*(?:\[\[[ \t]*category[ \t]*:[^\[\]\r\n]*\]\][ \t]*)*\r?$",
+    re.IGNORECASE,
+)
 
 
-def normalize(title: str) -> str:
-    """归一到 MediaWiki 规范标题（下划线转空格、首字母大写）。"""
-    return first_upper(title.replace("_", " ").strip())
+class Coverage(NamedTuple):
+    covered: dict[str, str]  # en 终态标题（归一）→ 唯一认领它的 zh 标题
+    conflicts: dict[str, list[str]]  # en 终态标题（归一）→ 争用的 zh 标题列表
+
+
+def _remove_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    """从原文删除指定区间（合并重叠或首尾相接区间，保留其余字节不变）。"""
+    if not spans:
+        return text
+    merged: list[list[int]] = []
+    for s, e in sorted(spans):
+        if merged and s <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    out = []
+    cur = 0
+    for s, e in merged:
+        out.append(text[cur:s])
+        cur = e
+    out.append(text[cur:])
+    return "".join(out)
 
 
 def strip_en_categories(en_text: str) -> str:
-    """剥除 en 源码的分类行（en 分类在 zh 必为红链；zh 分类由 Init 自动打）。"""
-    return CAT_LINE_RE.sub("", en_text)
+    """剥除 en 源码的活跃分类链接（en 分类在 zh 必为红链；zh 分类由 Init 自动打）。
+
+    大小写不敏感；独立成行的分类连同 CRLF/LF 换行一起删，行内分类（如
+    `[[Category:Foo]]另见[[Other]]`）只删分类链接本身、保留其余正文；
+    注释与 nowiki 内的分类样文本不动。
+    """
+    masked = active_text(en_text)
+    spans: list[tuple[int, int]] = []
+    for m in CAT_LINK_RE.finditer(en_text):
+        if masked[m.start() : m.end()] != m.group(0):
+            continue  # 位于注释/nowiki 等掩蔽区内
+        ls = en_text.rfind("\n", 0, m.start()) + 1
+        le = en_text.find("\n", m.end())
+        le = len(en_text) if le == -1 else le
+        if CAT_ONLY_LINE_RE.fullmatch(masked[ls:le]):
+            end = le + 1 if le < len(en_text) else le
+            spans.append((ls, end))
+        else:
+            spans.append((m.start(), m.end()))
+    return _remove_spans(en_text, spans)
 
 
 def build_text(en_text: str, title: str) -> str:
@@ -55,34 +93,51 @@ def build_redirect_summary(title: str, target: str) -> str:
     return f"[[en:{title}]]的内容已由[[{target}]]收录，建重定向"
 
 
-def collect_covered(zh) -> dict[str, str]:
-    """zh 正文页源码 [[en:X]] 覆盖图：en 标题（归一）→ zh 页面标题。
+def collect_covered(zh, en) -> Coverage:
+    """zh 正文页源码 [[en:X]] 覆盖图与多页争同 en 明细。
 
     重定向页携带的链接不算覆盖（属 audit_langlinks 的 redirect_with_link
-    缺陷类，链接应已在最终目标页上）。
+    缺陷类，链接应已在最终目标页上）。en 链接经 redirects=1 解析到 en 终态
+    标题；同一 en 终态被多个 zh 页认领时不猜目标，记入 conflicts 并打日志。
     """
-    covered = {}
-    gen = zh.allpages(namespace=0, filterredir=False)
-    for p in pagegenerators.PreloadingGenerator(gen, groupsize=50):
-        if m := EN_LINK_RE.search(p.text):
-            covered[normalize(m.group(1))] = p.title()
-    return covered
+    claims: dict[str, list[str]] = {}
+    for title, page in read_namespace(zh, 0, filterredir=False).items():
+        target = en_title(page_text(page))
+        if target:
+            claims.setdefault(target, []).append(title)
+
+    # 遗漏任一认领可能给已有正文再搬一份，不把取数不全当作无人认领。
+    resolved = query_pages(en, sorted(claims), prop="info", redirects="1")
+    by_final: dict[str, tuple[str, set[str]]] = {}
+    for req in sorted(claims):
+        p = resolved[req]
+        if "missing" in p:
+            continue
+        final_title = p["title"]
+        entry = by_final.setdefault(normalize(final_title), (final_title, set()))
+        entry[1].update(claims[req])
+
+    covered: dict[str, str] = {}
+    conflicts: dict[str, list[str]] = {}
+    for key, (final_title, zh_titles) in sorted(by_final.items()):
+        if len(zh_titles) > 1:
+            titles = sorted(zh_titles)
+            conflicts[key] = titles
+            pwb.warning(
+                f"多页争同 en 页 en:{final_title}，跳过该 en 页的重定向与搬运: "
+                f"{', '.join(titles)}"
+            )
+        else:
+            covered[key] = next(iter(zh_titles))
+    return Coverage(covered, conflicts)
 
 
 def recheck_missing(zh, titles: list[str]) -> list[str]:
     """竞争防护：创建前 zh 侧批量复核存在性（通常 1 次请求）。"""
-    return [
-        p["title"]
-        for i in range(0, len(titles), 50)
-        for p in zh.simple_request(
-            action="query",
-            prop="info",
-            titles="|".join(titles[i : i + 50]),
-            formatversion="2",
-            format="json",
-        ).submit()["query"]["pages"]
-        if p.get("missing")
-    ]
+    if not titles:
+        return []
+    resolved = query_pages(zh, titles, prop="info")
+    return [t for t in titles if t in resolved and "missing" in resolved[t]]
 
 
 def save_new_page(page, summary: str) -> bool:
@@ -95,7 +150,7 @@ def save_new_page(page, summary: str) -> bool:
         return False
 
 
-if __name__ == "__main__":
+def main() -> None:
     pwb.handle_args()  # -always 等忽略：不询问；-s 走下方分支
     en = pwb.Site("en", "re0")
     zh = pwb.Site()
@@ -107,41 +162,64 @@ if __name__ == "__main__":
     pwb.info(f"en {len(en_titles)} 页，zh {len(zh_titles)} 页，缺失 {len(missing)} 页")
     if missing:
         # zh [[en:X]] 覆盖图：缺失标题里已被覆盖的改建重定向，不搬内容
-        covered = collect_covered(zh)
+        cov = collect_covered(zh, en)
         still_missing = recheck_missing(zh, missing)
-        to_redirect = [t for t in still_missing if t in covered]
-        to_copy = [t for t in still_missing if t not in covered]
-        pwb.info(f"搬运 {len(to_copy)} 页，建重定向 {len(to_redirect)} 页")
+        to_redirect = [t for t in still_missing if t in cov.covered]
+        to_copy = [
+            t for t in still_missing if t not in cov.covered and t not in cov.conflicts
+        ]
+        pwb.info(
+            f"搬运 {len(to_copy)} 页，建重定向 {len(to_redirect)} 页，"
+            f"争用跳过 {len([t for t in still_missing if t in cov.conflicts])} 页"
+        )
         for title in to_redirect:
+            target = cov.covered[title]
             if config.simulate:
-                pwb.info(f"将建重定向 {title} -> {covered[title]}")
+                pwb.info(f"将建重定向 {title} -> {target}")
                 continue
             page = pwb.Page(zh, title)
-            page.text = f"#REDIRECT [[{covered[title]}]]"
-            if save_new_page(page, build_redirect_summary(title, covered[title])):
-                pwb.info(f"已建重定向 {title} -> {covered[title]}")
-        # 批量取 en 内容（50/批）
+            page.text = f"#REDIRECT [[{target}]]"
+            if save_new_page(page, build_redirect_summary(title, target)):
+                pwb.info(f"已建重定向 {title} -> {target}")
+        # en 重定向经 redirects=1 解析到终态，按终态标题建页并去重
+        done_en: set[str] = set()
         for i in range(0, len(to_copy), 50):
-            data = en.simple_request(
-                action="query",
+            batch = to_copy[i : i + 50]
+            pages = query_pages(
+                en,
+                batch,
                 prop="revisions",
-                rvprop="content",
+                rvprop="ids|content",
                 rvslots="main",
-                titles="|".join(to_copy[i : i + 50]),
-                formatversion="2",
-                format="json",
-            ).submit()
-            for p in data["query"]["pages"]:
-                title = p["title"]
-                if "missing" in p:
-                    pwb.warning(f"en 页 {title} 不存在（比对间隙被删？），跳过")
+                redirects="1",
+            )
+            for req in batch:
+                p = pages.get(req)
+                if p is None or "missing" in p:
+                    pwb.warning(f"en 页 {req} 不存在（比对间隙被删？），跳过")
                     continue
+                final_title = p["title"]
+                final_key = normalize(final_title)
+                if final_key != normalize(req):
+                    pwb.info(f"en {req} 已重定向到终态 {final_title}")
+                if final_key in cov.covered or final_key in cov.conflicts:
+                    pwb.warning(f"en 终态页 {final_title} 已被认领，跳过 {req}")
+                    continue
+                if final_key in zh_titles or final_key in done_en:
+                    pwb.warning(
+                        f"en 终态页 {final_title} 已在 zh 或本轮处理，跳过 {req}"
+                    )
+                    continue
+                text = build_text(page_text(p), final_title)
+                done_en.add(final_key)
                 if config.simulate:
-                    pwb.info(f"将搬运 {title}")
+                    pwb.info(f"将搬运 {final_title}")
                     continue
-                page = pwb.Page(zh, title)
-                page.text = build_text(
-                    p["revisions"][0]["slots"]["main"]["content"], title
-                )
-                if save_new_page(page, build_summary(title)):
-                    pwb.info(f"已搬运 {title}")
+                page = pwb.Page(zh, final_title)
+                page.text = text
+                if save_new_page(page, build_summary(final_title)):
+                    pwb.info(f"已搬运 {final_title}")
+
+
+if __name__ == "__main__":
+    main()

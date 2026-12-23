@@ -8,23 +8,25 @@
 pywikibot login() 有 cookie jar 即跳过重新认证），apihighlimits 的
 500 titles/批会间歇 toomanyvalues（2026-08-13 实证，见 AGENTS.md 坑节）。
 行为差异：同词干多前缀页时保留排序最前者为创建目标（与旧逐页处理顺序
-等效）；词干含真实命名空间前缀的（如 小说:Category:X → Category:X）跳过
-——跨命名空间存在性不在标题集覆盖范围，实践中不存在。
+等效）；词干含真实命名空间前缀或跨语言/跨站前缀的跳过（后者经 pwb.Page
+会解析到外站 Site）。创建统一走 createonly=True，不覆盖并发已存在页，
+冲突项跳过并保留明细，-s 模拟下零写入。
 """
+
+import sys
+from pathlib import Path
 
 import regex as re
 
 import pywikibot as pwb
 from pywikibot import config
+from pywikibot.exceptions import PageCreatedConflictError
 from pywikibot.pagegenerators import GeneratorFactory
-from pywikibot.tools import first_upper
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.wiki_text import normalize
 
 REGEX = re.compile(r".+?:(.+)")
-
-
-def normalize(title: str) -> str:
-    """归一到 MediaWiki 规范标题（下划线转空格、首字母大写）。"""
-    return first_upper(title.replace("_", " ").strip())
 
 
 def collect_stems(titles) -> dict[str, str]:
@@ -45,7 +47,30 @@ def all_ns_prefixes(site) -> set[str]:
     return prefixes
 
 
-if __name__ == "__main__":
+def interwiki_prefixes(site) -> set[str]:
+    """跨语言与跨站链接前缀（小写）：词干带这些前缀会被 pwb.Page 解析到外站。"""
+    prefixes = {str(lang).lower() for lang in site.family.langs}
+    prefixes.update(e["prefix"].lower() for e in site.siteinfo.get("interwikimap", []))
+    return prefixes
+
+
+def save_new_redirect(site, stem: str, target: str) -> bool:
+    """仅以 createonly 新建重定向；源/目标跨站或并发已存在时跳过不覆盖。"""
+    page = pwb.Page(site, stem)
+    target_page = pwb.Page(site, target)
+    if page.site != site or target_page.site != site:
+        pwb.warning(f"重定向源或目标跨站，拒绝写入: {stem} -> {target}")
+        return False
+    page.text = f"#REDIRECT [[{target}]]"
+    try:
+        page.save(summary=f"{stem} -> {target}", bot=True, createonly=True)
+        return True
+    except PageCreatedConflictError:
+        pwb.warning(f"词干页已被并发创建，跳过: {stem}")
+        return False
+
+
+def main() -> None:
     factory = GeneratorFactory()
     factory.handle_args(pwb.handle_args())  # -always 无需处理：不询问，-s 走下方分支
     site = pwb.Site()
@@ -54,23 +79,24 @@ if __name__ == "__main__":
     stem_to_prefixed = collect_stems(page.title() for page in gen)
     zh_titles = {normalize(p.title()) for p in site.allpages(namespace=0)}
     missing = [s for s in stem_to_prefixed if s not in zh_titles]
-    ns_prefixes = all_ns_prefixes(site)
+    blocked_prefixes = all_ns_prefixes(site) | interwiki_prefixes(site)
     created = 0
     for stem in missing:
         prefix = stem.split(":", 1)[0].lower() if ":" in stem else None
-        if prefix in ns_prefixes:
-            pwb.warning(f"词干 {stem} 属其他命名空间，跳过")
+        if stem.startswith(":") or prefix in blocked_prefixes:
+            pwb.warning(f"词干 {stem} 属其他命名空间或跨站前缀，跳过")
             continue
         prefixed = stem_to_prefixed[stem]
         if config.simulate:
             pwb.info(f"将创建 {stem} -> {prefixed}")
-        else:
-            pwb.Page(site, stem).set_redirect_target(
-                pwb.Page(site, prefixed),
-                create=True,
-                summary=f"{stem} -> {prefixed}",
-            )
-        created += 1
+            created += 1
+            continue
+        if save_new_redirect(site, stem, prefixed):
+            created += 1
     pwb.info(
         f"词干 {len(stem_to_prefixed)} 个，缺失 {len(missing)} 个，创建 {created} 个重定向"
     )
+
+
+if __name__ == "__main__":
+    main()

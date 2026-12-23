@@ -117,6 +117,8 @@ site.expand_text("{{NUMBEROFPAGES}}", title="任意页名")
 
 Fandom 外部视频是 `mime=video/youtube` 的无扩展名伪文件页，文件实体只有缩略图，播放走 YouTube embed，不能当普通图片上传。`src/scripts/re0_image.py` 的 `fetch_video_ids`、`fresh_csrf`、`import_videos` 是现有实现。它使用 Special:NewFiles「添加视频」调用的内部端点 `wikia.php`（`Fandom\Video\IngestionController` 的 `uploadVideo`），不是公开 API。不要把直接调用导入函数当成模拟操作。
 
+`fetch_video_ids(site, titles)` 返回 `(ids, errors)`；`import_videos` 按 `videoId` 去重并返回失败数。en 个别元数据缺失不阻止其他项，zh 清单有缺口时暂停新投递。POST 前先记入 `.cache/re0_image_pending_videos.json`；独立回读确认同 ID 后核销，明确失败才允许另次投递。超时、进程中断或结果不明时，先核对 zh 文件清单与 `imageinfo`，未确认前不删记录、不重投。图片传递绑定的 `(FilePage, 独占路径)`，不用净化后的文件名重新定位原图。
+
 实测要点（2026-09-11）：
 
 - en 侧视频的 YouTube `videoId` 从 `prop=imageinfo&iiprop=metadata` 匿名读
@@ -184,7 +186,7 @@ Fandom 外部视频是 `mime=video/youtube` 的无扩展名伪文件页，文件
 1. 在仓库根目录用 `terminal` 跑 `uv run python main.py move fix:translation -s`，将完整 stdout、stderr 合并保存为独占的 UTF-8 日志（先建日志目录，Bash 可用 `set -C` 禁止覆盖，再重定向 `> logs/dry.log 2>&1`；各阶段使用不同的新文件）。确认进程成功，独立检查移动清单、碰撞与跳过项。模拟移动不改变后续替换读到的标题。
 2. 用 `uv run python src/tools/audit_translation_log.py logs/dry.log` 核对正文。只接受与本次意图一致的替换；逐项看 `by_target` 和实际 diff，复核 `kana_pages` 中的日文引文及纯汉字原文，需保护时按 AGENTS.md 处理后重新干跑。`partial_hunks` 列出段头范围大于可见行对的片段，回查上下文，不把日志当成完整页面。
 3. 正式执行须单独获准。执行后重跑同一模拟命令，用 `uv run python src/tools/audit_translation_log.py logs/dry.log --applied logs/apply.log --verify logs/after.log`。仅对干跑正文日志中出现过且已核实的移动源标题追加 `--move '旧标题' '新标题'`。对照相同版本的规则、逐页增删内容、保存回执和复跑范围；失败时先核实已写入的页面，不盲目重跑正式任务。
-4. 脚本只审每份日志中唯一的 `fix:translation` 任务，按当前规则回放可见行。`changed_pages` 是页面数，`line_pairs` 是差异行对，`replacements` 是逐次实际改写（同一行可多次，分阶段规则分别计）；不要从摘要去重后的词对数推算次数。跨行保护或不可见上下文须另核。标题移动另查复跑零剩余，并回读新标题、重定向和需保护的引文。
+4. 脚本只审每份日志中唯一的 `fix:translation` 任务，按当前规则回放可见行。`changed_pages` 是页面数，`line_pairs` 是差异行对，`replacements` 是逐次实际改写（同一行可多次，分阶段规则分别计）；不要从摘要去重后的词对数推算次数。干跑可含模拟保存回执，但模拟标记、保存页和写计数必须对账；正式日志不接受模拟标记。中断即使有成功尾行仍判失败。不等长差异按页核销；跨行保护无法可靠回放时列入 `manual_review`，命令非零退出且不输出通过报告，须复核完整上下文。标题移动另查复跑零剩余，并回读新标题、重定向和需保护的引文。
 
 ## MediaWiki Conversiontable
 
