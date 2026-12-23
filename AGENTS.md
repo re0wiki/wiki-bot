@@ -18,7 +18,7 @@ Re:Zero Fandom Wiki（<https://rezero.fandom.com/zh>）的维护机器人，基�
 
 ## 架构地图
 
-- 自有代码统一放 `src/`，不增加顶层目录。多模块功能放 `src/<feature>/`，常驻工具放 `src/tools/`，需复跑或被文档引用的一次性脚本放 `src/oneoff/`。`src/scripts/` 只放 pwb 按名查找的 `re0_*` 入口，`user_script_paths` 不递归。
+- 自有代码统一放 `src/`，不增加顶层目录。多模块功能放 `src/<feature>/`，常驻工具放 `src/tools/`，只保留仍需复跑的专项检查在 `src/oneoff/`，已完成迁移由 Git 留档。工具导入和 `--help` 不访问站点、不读写运行状态；测试写入必须显式选择。`src/scripts/` 只放 pwb 按名查找的 `re0_*` 入口，`user_script_paths` 不递归。
 - `scratch/` 放临时探索脚本和一次性产物；`logs/` 只放可再生成的输出；`.cache/` 放跨运行状态、队列和昂贵缓存。状态路径是接口，迁移须保证断点连续。代码不放后两者，文档不依赖本地临时产物。
 - `uv run python main.py -h` 列任务；用稳定任务名指定执行范围和顺序。**不指定任务会无限循环**，每轮间隔见 `main.py` 的 `CYCLE_SLEEP`。子进程非零退出即停，用法错误还要看输出。任务与顺序查 `src/jobs/jobs.py`，模拟和正式参数查 `src/jobs/run_job.py`（保留 `sys.executable` 与 UTF-8 管道），命名空间生成器见 `src/jobs/starts.py` 和 `user-fixes.py`，两处同步维护。末尾随机 touch 用于刷新缓存。
 - 先查 `docs/pywikibot-scripts.md` 选现成脚本。干跑明确指定已核验的任务。`-s` 下 `nekoquote` 整项跳过；其他任务的裸请求和独立子进程也须单独核实模拟边界。
@@ -35,7 +35,7 @@ Re:Zero Fandom Wiki（<https://rezero.fandom.com/zh>）的维护机器人，基�
 ## 读写 wiki
 
 - **红线**：写入测试只允许在 zh 站的测试页面——`User:IchiSanNi` 的所有子页面，或任意命名空间的 `Sandbox`/`沙盒` 页及其子页面；正式批量写入需用户明确指示；**绝不写 zh 以外的语言站**；不读不打印 `user-password.py`（pywikibot 会自己加载）。
-- **门规**：读写 re0 wiki 或编写任何 wiki 交互代码前（含临时脚本和裸 API）加载 **wiki-access**；批量取数、会话和派生表的实测坑见该技能。凭据诊断用 `uv run python src/tools/verify_wiki_access.py`（只读 wiki）；`src/tools/test_pwb_throttle.py` 会实际写沙盒。
+- **门规**：读写 re0 wiki 或编写任何 wiki 交互代码前（含临时脚本和裸 API）加载 **wiki-access**；批量取数、会话和派生表的实测坑见该技能。凭据诊断用 `uv run python src/tools/verify_wiki_access.py`（只读 wiki）；`src/tools/test_pwb_throttle.py` 默认只读，加 `--apply` 才实际写 zh 沙盒并回读。
 - `user-config.py` 只给 zh 配账号，外站匿名读，避免会话互踢。保持 `minthrottle >= 0.25`、`put_throttle >= 2` 和轮间休眠；限速与恢复验证见 `docs/cloudflare-429.md`。批量写前干跑审查，获准后按实际目标回读验证。
 
 ## GitHub Issues

@@ -26,10 +26,10 @@
 - 写：间隔 ~5s，BotPassword 登录会话 → 293 次编辑零 429（2026-07）。
 - pywikibot UA / 浏览器 UA / curl UA 对照测试均返回 200；改 UA 不是已验证的恢复手段。
 - 事故前配置 `minthrottle=0, put_throttle=0`：~7-8 req/s 读，约 4500 次请求 / 10 分钟后触发 429。
-- 复测（2026-07，探测脚本 `src/oneoff/probe_read_rate.py` / `probe_write_rate.py`）：
+- 复测（2026-07）：
   - 读：`list=allpages` GET，间隔 0.35s / 0.25s / 0.20s 各 300 请求（~3.8 req/s 持续 4.5 分钟）→ 零 429。
   - 写：沙盒连续小编辑，间隔 2s×10 + 1s×10 → 零 429（样本小，故配置取 2s 而非 1s）。
-- 边界探测（2026-07，`src/oneoff/probe_read_boundary.py` / `probe_write_boundary.py`）：
+- 边界探测（2026-07）：
   - 读：间隔 0.15s → 0.10s → 0.05s → 0.02s → **全速** 逐级加压，共 3000 请求 / 14 分钟
     → **零 429**。当时单连接受 RTT（约 0.26s）限制，吞吐约 3.8 req/s；继续减小间隔未见提速。
   - 写：0.5s×20 + 0.25s×20 通过后，全速档在第 40+ 次编辑被拦——但不是 Cloudflare 429，
@@ -57,10 +57,10 @@
   由**单个**后台守护线程（`_putthread`，`pywikibot.async_manager`）串行取出执行。
   不是多线程并发写，写仍然排队逐个发。
 - 后台保存仍走 `site.throttle`。读写锁分离，写只等 `last_write`，读参考 `last_read` 和 `last_write` 中较晚者，所以写可以紧接着读发出。不同站点的 Throttle 和其他进程还会影响同一主机的合计负载。
-- `src/oneoff/probe_async_concurrency.py` 的样本中，主线程预载 2000 页与 80 次异步沙盒写交叠，结束时 `retry_after=0`。这个终值不能排除中途出现过退避。
+- 异步并发探测样本中，主线程预载 2000 页与 80 次异步沙盒写交叠，结束时 `retry_after=0`。这个终值不能排除中途出现过退避。
 
 ## 执行与验证
 
 - 优先使用 pywikibot、`site.simple_request` 和批量预取。减少单轮请求数、保留轮间休眠，不能靠缩短 `retry_after` 治理限流；不为此给 fork 加钳制补丁。
-- 只有库无法覆盖时才用裸 requests。显式设置 UA，读写间隔不低于项目配置，并遵守各动作更严格的限额和 `Retry-After`。登录 POST 也需退避；认证诊断 `src/tools/verify_wiki_access.py` 不提供通用重试封装。
-- `src/tools/test_pwb_throttle.py` 预载最多 100 页并实际追加一次 zh 沙盒编辑。只在获准测试写入时运行并回读；`ALL CHECKS PASSED` 不包含 `get_delay()` 断言，也不能代替检查 429、退避日志和持续负载。
+- 裸请求须显式设置 UA，间隔不低于项目配置，遵守各动作限额和 `Retry-After`。翻译和巡查的只读请求复用 `src/wiki_http.py`，超过本轮退避预算时中止，不把长等待截短后提前重发。诊断工具的登录 POST 不自动重试，失败后先核对状态和服务端退避。
+- `src/tools/test_pwb_throttle.py` 默认只预载最多 100 页。仅获准测试写入时加 `--apply`，向 zh 沙盒追加一次并独立回读。`ALL CHECKS PASSED` 不能替代检查 429、退避日志和持续负载。

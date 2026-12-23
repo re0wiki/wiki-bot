@@ -14,7 +14,7 @@ version: 1.0.0
 
 未使用模板体内的 `<includeonly>{{SomeOther}}</includeonly>` 在自身页面上不展开。`SomeOther` 显示 0 引用，源码里仍有依赖。
 
-对每个候选名交叉检查 `embeddedin`、源码和实际展开。正则 `\{\{\s*(?:subst\s*:\s*)?Name\s*[|}]` 只找字面候选：magic word、注释、文档示例会误报，别名、动态调用和 Lua 依赖可能漏报。拿不准时检查调用页 `action=parse&prop=templates`；未展开的依赖另查源码。
+对每个候选名交叉检查 `embeddedin`、源码和实际展开。识别字面调用时区分 `{{Template:Name}}`、`{{{Name|}}}`、禁用区和文档示例。magic word 会误报，别名、动态调用和 Lua 依赖可能漏报。拿不准时检查调用页 `action=parse&prop=templates`；未展开的依赖另查源码。
 
 ## grep 的三个坑（2026-07-28 复核实测，曾造成漏判/误判）
 
@@ -28,11 +28,11 @@ version: 1.0.0
 
 ## 取候选与补查
 
-在仓库根运行 `uv run python src/tools/recheck_template_usage.py`。脚本只选 Template 顶层页（含重定向），扫描 ns 0/2/4/6/8/10/14/828；正则忽略大小写，排除自身及全部自身子页。它将缺失 revisions 当作空文本，既不核实抓取完整性，也不查 `embeddedin`、展开或链入。输出的「真零引用」仅表示**该扫描未命中**。
+在仓库根运行 `uv run python src/tools/recheck_template_usage.py`。候选及命名空间范围见脚本。自身和自身 `/doc` 示例不计外部调用，功能子页的调用计入。脚本核对标题和修订正文，但不替代 `embeddedin`、展开和链入检查。零命中仅表示**该扫描未命中**。
 
 - 按目标核实应查的命名空间，补查讨论页等未扫范围、候选的功能子页与别名。排除文档示例不等于排除真实子页依赖。
 - 按 **wiki-access**「批量取内容」逐命名空间对账。独立枚举标题，确认每个应查标题都取得源码；缺页、缺正文、截断或证据冲突先查清，不据此删页。
-- 必要时用 `api.QueryGenerator(site=site, generator="allpages", gapnamespace=str(nsid), gaplimit="50", prop="revisions", rvprop="content", rvslots="main")` 逐页取得 dict；检查 `revisions[0].slots.main` 的内容键，区分空字符串与缺失字段。
+- 使用 `src.wiki_read.read_namespace(site, nsid)`，按 `page["revisions"][0]["slots"]["main"]["content"]` 取 `formatversion=2` 正文。`QueryGenerator` 会自行设置每批上限，不能只靠构造参数 `gaplimit` 限制实际请求数。
 - `gapnamespace="*"` 会被拒（`badvalue`）——显式迭代命名空间 id。
 - 多页 generator 查询禁止 `rvlimit`/`rvdir=newer`（`invalidparammix`）——省略即可，
   `prop=revisions` 本来就只返回每页最新版本。（单页查首版本另发 `simple_request`
@@ -57,5 +57,5 @@ version: 1.0.0
 
 1. **查链入与连带影响**：用 `page.backlinks(follow_redirects=False)` 补查经 `{{T|Name}}` 等辅助模板产生的索引链接、导航和菜单；另查信息框参数、模块、CSS 引用等源码依赖。导航源是 `Project:Wiki-navigation`，由模块读取，见 `docs/wiki-structure.md`。线上仍有入口就先处理依赖，不能删成红链。
 2. **确认清单**：逐页列出候选、保留理由、需修改的入口、孤立的 `/doc`、模块、gadget 与空分类。未获准的连带项只报告。授权后按 `AGENTS.md` 的站点边界及 **wiki-access** 的账号和节流规则执行；删除前复核目标、版本和引用。管理员可 undelete，无需另存本地内容归档。
-3. **删除与回读**：仅对批准项用 `page.delete(summary=..., prompt=False)`。核对返回值（1 才是已删除），再以新读取的目标逐项确认不存在。遇到范围变化或失败，先对账已完成项。
+3. **删除与回读**：先确认 `site.has_right("delete")`，无权限时不要走交互挂删分支。仅对批准项用 `page.delete(summary=..., prompt=False)`。核对返回值（1 才是已删除），再以新读取的目标逐项确认不存在。遇到范围变化或失败，先对账已完成项。
 4. **复核残留**：重查链入、孤儿和空分类，回读获准修改的导航与索引，确认渲染无意外红链。手工编辑指定页面显式关闭 bot/minor。长期结论归 `docs/templates.md` 或 `docs/modules.md`，未决项才进 `docs/todo.md`。

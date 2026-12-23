@@ -90,7 +90,7 @@ for page in pagegenerators.PreloadingGenerator(gen, groupsize=50):
 ```
 
 - `groupsize=50` 是默认值。内容查询每批最多 50 个标题，读路径不依赖登录后的高限额。可混用多个站点，内部按站点分组。
-- **全量扫描**：按明确的命名空间和过滤条件独立枚举标题（`list=allpages`），按批取正文，逐页核实修订和内容键存在，再按相同归一口径对账标题、重复项与缺失项。空文本和未取到正文不同。差异先复查移动、删除及分页；未查清不能判零或批量写入。`src/tools/audit_langlinks.py` 有标题对账示例；`siteinfo.articles` 只是粗略下限，不能替代对账。
+- **全量扫描**：按明确的命名空间和过滤条件独立枚举标题（`list=allpages`），按批取正文，逐页核实修订和内容键存在，再按相同归一口径对账标题、重复项与缺失项。空文本和未取到正文不同。差异先复查移动、删除及分页；未查清不能判零或批量写入。用 `src/wiki_read.py` 的 `read_namespace` 或 `query_pages` 合并属性续页并核对标题、修订和内容（`formatversion=2`），按原始请求标题取终态页；`siteinfo.articles` 只是粗略下限，不能替代对账。
 
 ## 裸 API（库没封装的功能走这里）
 
@@ -111,7 +111,7 @@ site.expand_text("{{NUMBEROFPAGES}}", title="任意页名")
 
 优先 pywikibot，其次 `site.simple_request`。确需裸请求时显式带 User-Agent（2026-08-18 实测 urllib 默认 UA 被拒），遵守 `docs/cloudflare-429.md` 的节流和退避要求。`formatversion=2` 的页面集合为列表。
 
-凭据交给已配置的库和项目诊断入口处理，不在临时脚本中自行读取、求值或输出凭据文件。`src/tools/verify_wiki_access.py` 的裸 API 路径只验证登录和读取，不是编辑示范，也没有实现登录 POST 的 429 重试封装。新增请求路径须为登录和业务请求处理限速；写入结果不明时先回读，避免重复提交。
+凭据交给已配置的库和项目诊断入口处理，不在临时脚本中读取、求值或输出凭据文件。`src/tools/verify_wiki_access.py` 通过 `LoginManager` 取对应站点账号，独立 API 会话只验证登录和读取。裸 GET 复用 `src/wiki_http.py`；POST 不套用只读重试，结果不明先回读。
 
 ## Fandom 外部视频（video/youtube）导入
 
@@ -201,4 +201,4 @@ uv run python src/tools/verify_wiki_access.py
 ```
 
 只读不写，同时验证 pywikibot 库和裸 API 两条路径，期望输出 `ALL CHECKS PASSED`。
-`src/tools/test_pwb_throttle.py` 会预载页面并**实际写一次 zh 沙盒**，不是离线测试。其成功输出不证明未发生过退避，也不证明长期负载安全。
+`src/tools/test_pwb_throttle.py` 默认只预载页面，获准后加 `--apply` 才实际写一次 zh 沙盒并回读。成功不证明未发生过退避或长期负载安全。

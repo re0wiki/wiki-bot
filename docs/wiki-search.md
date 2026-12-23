@@ -5,7 +5,7 @@
 ## 结论
 
 - Fandom **没有 CirrusSearch**。全站扩展清单里搜索相关只有 `UnifiedSearch`（Fandom 自研引擎，2016 年底起替换默认搜索，官方说明见 community 中央站 `Help:Searching`）。
-- 因此 MediaWiki/CirrusSearch 的高级搜索关键词**全部不可用**：`insource:`（含正则 `insource:/…/`）、`intitle:`、`hastemplate:`、`incategory:`、`linksto:`、`prefix:`。
+- 实测以下 MediaWiki/CirrusSearch 高级搜索关键词不可用或退化：`insource:`（含正则 `insource:/…/`）、`intitle:`、`hastemplate:`、`incategory:`、`linksto:`、`prefix:`。
 - **失败形态是静默退化，不报错**：`insource:昴` 这类「关键词 + 冒号」token 会让整个查询返回 0 命中（即使 `昴` 裸搜有数千结果）；`prefix:漫画` 不报错但结果并非标题前缀匹配。写工具时不能靠异常发现不支持。
 - 索引对象是**渲染后的文本，不是 wikitext 源码**：`<!--as-is-->` 这类只存在于源码的 HTML 注释搜不到（`as-is` 的少量「命中」是连字符被剥离后词干匹配 `as`/`is` 的噪音）。
 
@@ -19,7 +19,7 @@
 
 ## 对本仓库的意义
 
-需要**源码级检索**时（审计某模板写法、找某字符串出现位置）不能走搜索接口，按既有做法全量拉源码内存扫描（`rvprop=content`，同款原则见 wiki-access skill「实测结论与坑」节的派生表条目）。搜索接口只适用于检索渲染文本。
+需要**源码级检索**时，先独立枚举标题，分批取修订与正文并对账，再在本地检索（见 **wiki-access**「批量取内容」及 `src/wiki_read.py`）。搜索接口只用于渲染文本线索；`fix:isbn` 也显式指定主空间生成器和正文过滤，不用内置 `insource:`。
 
 ## 实测速查
 

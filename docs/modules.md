@@ -10,7 +10,7 @@
 
 Scribunto 自动在代码上方渲染模块的 `/doc`，不靠 `{{Documentation}}`。功能模块文档参照 `Module:Kana2Romaji/doc`：导航模板首行（没有对应 Tab 则省略），正文用 `;` 定义列表。`-{...}-`、`[[en:...]]` 等字面示例用 `<nowiki>`，分类链接加前导冒号。`Dev:` 是 `require` 前缀，不是链接前缀；链接写 `[[w:c:dev:Module:Arguments|Dev:Arguments]]`。
 
-- 对照 `action=parse` 时固定输入、页面标题、版本和语言环境。确认实际展开的是待比较的模块版本，再归一 PortableInfobox 每次生成的 `pi-tab-<哈希>-N` / `pi-tabpanel-<哈希>-N`（参考 `src/oneoff/deploy_module_cleanup.py` 的 `parse_html`）。保留正文、链接和警告的差异。
+- 对照 `action=parse` 时固定输入、页面标题、版本和语言环境。确认实际展开的是待比较的模块版本，再归一 PortableInfobox 每次生成的 `pi-tab-<哈希>-N` / `pi-tabpanel-<哈希>-N`（仅对这些 ID 用 `re.sub(r"pi-tab(panel)?-[0-9a-f]+-", r"pi-tab\1-", html)`）。保留正文、链接和警告的差异。
 - 解析缓存可能陈旧；连续两次结果相同不能证明基线新鲜。优先在允许的沙盒对照，必要时按批准范围刷新缓存并重取。不要为取基线擅自回退线上模块。
 - **post-expand include size 按整页聚合**。2026-08 语录实测：同页多次调用合计超过 2 MB 时出现 `template omitted, post-expand include size too large`，拆成同页多个调用无效。相同样本裸 `#invoke` 为 22.6 KB，经一、两层模板为 45.2、67.8 KB。接近上限时查实际展开量，优先分页或减少包装；样本倍数不是所有模板的通式。
 
@@ -32,7 +32,7 @@ Scribunto 自动在代码上方渲染模块的 `/doc`，不靠 `{{Documentation}
 | NoteTA / WikitextLC | 1 | 仅 `Template:NoteTA`（该模板本身 2 引用） |
 | Sandbox | 0 | 空沙盒模块（2026-07-30 后新建），按沙盒惯例保留 |
 
-排查消费者时，查模块间 `require` 和各相关命名空间源码的 `#invoke:`，并核对别名、动态拼接与实际展开。本站 `insource:` 不能代替扫源码，见 `docs/wiki-search.md`。`src/tools/dump_modules.py` 先清理快照目录顶层的旧文件，再拉 Module 源码；排除 `/doc`，无 revisions 时会写空文件。须另核标题覆盖、空内容、文档调用和抓取失败，不能以快照 grep 无命中判定零引用。
+排查消费者时，查模块间 `require` 和各相关命名空间源码的 `#invoke:`，并核对别名、动态拼接与实际展开。本站 `insource:` 不能代替扫源码，见 `docs/wiki-search.md`。`src/tools/dump_modules.py` 按标题核对修订和正文，排除 `/doc`，成功后才替换模块快照，保留 `logs/modules/new/`。核对清单、空内容、文档调用和抓取失败；不能以快照 grep 无命中判定零引用。
 
 ## 维护约定
 
