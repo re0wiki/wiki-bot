@@ -1,8 +1,12 @@
 """src/scripts/re0_gallery.py 的测试（不触碰 wiki、不触网）。"""
 
+from collections import Counter
 from types import SimpleNamespace
 
+import pytest
 from repo_loader import load_module
+
+from src.tools.audit_translation_log import _build_replay
 
 g = load_module("re0_gallery", "src/scripts/re0_gallery.py")
 
@@ -163,13 +167,53 @@ def test_commented_and_nowiki_galleries_not_counted():
     assert res.text.endswith("{{注释列表}}")
 
 
+def test_galleries_inside_parser_functions_not_counted_or_replaced():
+    """解析函数（#if、#tag:tabber）内的画廊受保护，两侧计数与替换都只针对外部画廊。"""
+    zh = (
+        "{{#if:yes|<gallery>KEEP</gallery>}}\n"
+        "{{#tag:tabber|A=<gallery>TABKEEP</gallery>}}\n"
+        "<gallery>old.png</gallery>\n"
+        "{{注释列表}}"
+    )
+    en = (
+        "{{#if:yes|<gallery>ENKEEP</gallery>}}\n"
+        "{{#tag:tabber|A=<gallery>ENTAB</gallery>}}\n"
+        "<gallery>new.png</gallery>"
+    )
+    res = g.merge_galleries(zh, en)
+    assert res.text is not None and not res.is_tabber
+    assert "{{#if:yes|<gallery>KEEP</gallery>}}" in res.text
+    assert "{{#tag:tabber|A=<gallery>TABKEEP</gallery>}}" in res.text
+    assert "ENKEEP" not in res.text and "ENTAB" not in res.text
+    assert "<gallery>new.png</gallery>" in res.text
+    assert "old.png" not in res.text
+    assert res.text.endswith("{{注释列表}}")
+
+
+def test_galleries_in_deeply_nested_templates_protected():
+    """多层嵌套模板及其参数里的画廊不被替换，外部正常画廊仍同步。"""
+    inner = "{{Note|{{B|{{C|abc}}}}|<gallery>KEEP</gallery>}}"
+    pf_inner = f"{{{{#if:yes|{inner}}}}}"
+    zh = f"{inner}\n{pf_inner}\n<gallery>old.png</gallery>\n<gallery>{{{{Ruby|示例|text}}}}</gallery>"
+    en = "<gallery>new1.png</gallery>\n<gallery>new2.png</gallery>"
+    res = g.merge_galleries(zh, en)
+    assert res.text is not None and not res.is_tabber
+    assert inner in res.text
+    assert pf_inner in res.text
+    assert "<gallery>new1.png</gallery>" in res.text
+    assert "<gallery>new2.png</gallery>" in res.text
+    assert "old.png" not in res.text
+
+
 # endregion
 
 
 # region GalleryBot 写入基线与模拟
 class _FakeZhPage:
-    def __init__(self, text, revid=777):
-        self._title = "菜月·昴/图库"
+    def __init__(self, text, revid=777, title="菜月·昴/图库", ns=0, redirect=False):
+        self._title = title
+        self._ns = ns
+        self._redirect = redirect
         self.text = text
         self.latest_revision = SimpleNamespace(revid=revid)
         self.latest_revision_id = revid
@@ -177,6 +221,12 @@ class _FakeZhPage:
 
     def title(self):
         return self._title
+
+    def namespace(self):
+        return self._ns
+
+    def isRedirectPage(self):
+        return self._redirect
 
     def save(self, **kwargs):
         self.saves.append(kwargs)
@@ -267,6 +317,133 @@ def test_gallery_bot_edit_conflict_does_not_raise(monkeypatch):
 
     monkeypatch.setattr(page, "save", conflict_save)
     _run_treat(monkeypatch, page, "<gallery>new.png</gallery>")
+
+
+# endregion
+
+
+# region 受管图注规范化与成员过滤
+def _run_with_real_translation(monkeypatch, page, en_text):
+    """跑真实 merge + 图注译名归一，并用独立 fix:translation 回放模拟下游任务。"""
+    replay = _build_replay(Counter())
+    monkeypatch.setattr(g.pwb.config, "simulate", False)
+    monkeypatch.setattr(g.pwb, "Site", lambda *a, **k: SimpleNamespace(code="en"))
+    monkeypatch.setattr(
+        g,
+        "query_pages",
+        lambda site, titles, **params: {
+            t: {
+                "title": t,
+                "revisions": [{"revid": 1, "slots": {"main": {"content": en_text}}}],
+            }
+            for t in titles
+        },
+    )
+    monkeypatch.setattr(
+        g,
+        "page_text",
+        lambda p: p["revisions"][0]["slots"]["main"]["content"],
+    )
+    monkeypatch.setattr(
+        g,
+        "CosmeticChangesToolkit",
+        lambda p: SimpleNamespace(change=lambda text: text),
+    )
+    results = []
+    for _ in range(3):
+        before_saves = len(page.saves)
+        bot = SimpleNamespace(current_page=page)
+        g.GalleryBot.treat_page(bot)
+        after_gallery = page.text
+        fixed = replay(after_gallery)
+        replace_writes = int(fixed != after_gallery)
+        page.text = fixed
+        results.append((len(page.saves) - before_saves, replace_writes, after_gallery))
+    return results
+
+
+@pytest.mark.parametrize(
+    "title,ns,redirect,expected_saves",
+    [
+        ("角色:某甲", 0, False, 1),  # 普通 ns0 不要求 /图库 后缀
+        ("例/图库", 0, False, 1),
+        ("File:Example.png", 6, False, 0),
+        ("Template:Test", 10, False, 0),
+        ("Category:图库", 14, False, 0),
+        ("例", 0, True, 0),
+    ],
+)
+def test_gallery_bot_filters_non_mainspace_and_redirects(
+    monkeypatch, title, ns, redirect, expected_saves
+):
+    page = _FakeZhPage(
+        "<gallery>\nOld.png\n</gallery>\n[[en:X]]",
+        title=title,
+        ns=ns,
+        redirect=redirect,
+    )
+    saves = _run_treat(monkeypatch, page, "<gallery>\nNew.png\n</gallery>")
+    assert len(saves) == expected_saves
+    if not expected_saves:
+        assert "Old.png" in page.text and "New.png" not in page.text
+
+
+def test_gallery_caption_translation_converges_with_fix_translation(monkeypatch):
+    zh = (
+        "页首保持原样\n"
+        "<gallery>\nFile:Old.png\n</gallery>\n"
+        "<!--as-is-->贝阿托莉丝<!--/as-is-->\n[[en:Example/Gallery]]\n"
+    )
+    page = _FakeZhPage(zh)
+    en = (
+        "<gallery>\n"
+        "File:Old.png\n"
+        "贝阿托莉丝.png|贝阿托莉丝 贝阿托莉丝\n"
+        "File:Sample.png|<!--as-is-->贝阿托莉丝<!--/as-is--> 贝阿托莉丝\n"
+        "</gallery>"
+    )
+    results = _run_with_real_translation(monkeypatch, page, en)
+    # 首轮只写图库一次、fix:translation 再改 0 次；后两轮两者均零写
+    assert results[0][:2] == (1, 0)
+    assert results[1][:2] == (0, 0)
+    assert results[2][:2] == (0, 0)
+    text = results[-1][2]
+    assert "贝阿托莉丝.png|碧翠丝 碧翠丝" in text  # 文件名不改、图注归一
+    assert "File:Sample.png|<!--as-is-->贝阿托莉丝<!--/as-is--> 碧翠丝" in text
+    assert text.startswith("页首保持原样\n<gallery>")
+    assert "<!--as-is-->贝阿托莉丝<!--/as-is-->\n[[en:Example/Gallery]]" in text
+
+
+def test_gallery_caption_normalization_never_edits_extensionless_filename(
+    monkeypatch,
+):
+    page = _FakeZhPage("<gallery>\nOld.png\n</gallery>\n[[en:Example/Gallery]]")
+    saves = _run_treat(
+        monkeypatch,
+        page,
+        "<gallery>\n无扩展名贝阿托莉丝|贝阿托莉丝\n</gallery>",
+    )
+    assert len(saves) == 1
+    assert "无扩展名贝阿托莉丝|碧翠丝" in page.text
+
+
+def test_gallery_new_image_still_syncs_with_normalized_caption(monkeypatch):
+    zh = "{{Init}}\n<gallery>\nFile:Old.png\n</gallery>\n\n[[en:Example/Gallery]]"
+    page = _FakeZhPage(zh)
+    en = "<gallery>\nFile:Old.png\nFile:New.png|贝阿托莉丝\n</gallery>"
+    results = _run_with_real_translation(monkeypatch, page, en)
+    assert [r[:2] for r in results] == [(1, 0), (0, 0), (0, 0)]
+    assert "File:New.png|碧翠丝" in results[-1][2]
+    assert "File:New.png|贝阿托莉丝" not in results[-1][2]
+
+
+def test_gallery_already_normalized_caption_zero_writes(monkeypatch):
+    zh = "{{Init}}\n<gallery>\nFile:Sample.png|碧翠丝\n</gallery>\n\n[[en:Example/Gallery]]"
+    page = _FakeZhPage(zh)
+    en = "<gallery>\nFile:Sample.png|贝阿托莉丝\n</gallery>"
+    results = _run_with_real_translation(monkeypatch, page, en)
+    assert [r[:2] for r in results] == [(0, 0), (0, 0), (0, 0)]
+    assert results[-1][2] == zh
 
 
 # endregion

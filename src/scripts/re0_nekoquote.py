@@ -2,7 +2,7 @@
 
 数据流：FxTwitter v2 拉长月原创（含 Note Tweet 长文，RT 剥除）→ 新推入
 tweets.json（src=fxtwitter_v2）→ nekoquote.chain 全链（翻译→归一→构建→校验→部署）
-→ 推进原创边界。
+→ 推进原创边界；被越过的新空正文 id 记入 empty_ids 续查，补到正文后同样入库。
 
 - 无 Discord token 依赖；公共实例失败时非零退出，不推进边界
 - 本地基线缺失时自动从 wiki 重建（nekoquote.bootstrap）——新 clone 开箱即用
@@ -31,6 +31,7 @@ from src.nekoquote.state import (
     state_lock,
     write_json,
 )
+from src.wiki_cli import script_args
 
 SOURCE = "fxtwitter_v2"
 MIGRATION_SINCE = int(datetime(2026, 8, 18, tzinfo=UTC).timestamp())
@@ -58,7 +59,7 @@ def _store_new_quotes(found: dict) -> bool:
         return False
     pwb.info(f"库外新推 {len(new)} 条")
     # 先落待完成标记再入库：任何后续失败都会在下一轮续跑，不会被当成已完成。
-    mark_pending(PENDING)
+    mark_pending(PENDING, {"ids": sorted(new)})
     for tid, text in new.items():
         tw[tid] = {"text": text, "author": "nezumiironyanko", "src": SOURCE}
     write_json(tw_path, tw)
@@ -85,10 +86,19 @@ def _main() -> None:
         state = {}
     previous = state.get("last_original_id") if state.get("source") == SOURCE else None
     previous = str(previous) if previous and str(previous).isdigit() else None
+    raw_gaps = state.get("empty_ids") if previous else None
+    old_gaps = (
+        {x for x in raw_gaps if isinstance(x, str) and x.isdigit()}
+        if isinstance(raw_gaps, list)
+        else set()
+    )
+    round_empties: set[str] = set()
     found, newest = fetch_quotes(
         session,
         stop_id=previous,
         stop_before=None if previous else MIGRATION_SINCE,
+        check_ids=old_gaps,
+        empty_ids=round_empties,
     )
 
     # 先恢复旧 pending（此时 tweets.json 尚未混入本批新推），成功后才接纳新批。
@@ -100,6 +110,14 @@ def _main() -> None:
         recovered = True
 
     next_state = _next_state(state, newest)
+    watermark = next_state["last_original_id"]
+    gaps = {
+        tid
+        for tid in (old_gaps | round_empties) - found.keys()
+        if watermark is None or int(tid) <= int(watermark)
+    }
+    if gaps:
+        next_state["empty_ids"] = sorted(gaps, key=int)
     new = _store_new_quotes(found)
     if new:
         run_chain()  # 任一失败非零退出，原创边界不推进下轮重试
@@ -117,7 +135,7 @@ def _main() -> None:
 
 
 def main() -> None:
-    pwb.handle_args()
+    script_args()
     # 锁本身会创建数据目录，且翻译、部署子进程不继承 pwb 的模拟状态。
     if config.simulate:
         pwb.info("模拟：跳过 NekoQuote 采集、入库及翻译部署全链")

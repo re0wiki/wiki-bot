@@ -21,9 +21,6 @@ META = {
     "en_revid": 100,
     "zh_revid": 90,
     "cold": "2020-01-01T00:00:00+00:00",
-    "head": ["{{Init}}"],
-    "tail": [],
-    "zh_body_len": 3,
     "link_map": {},
     "unresolved_links": [],
 }
@@ -67,6 +64,8 @@ class FakeWiki:
     ):
         self.content = content
         self.revid = revid
+        self.parentid = revid - 1
+        self.history = None
         self.saved = []
         self.comment = "LLM: revid 100（模型：test；更新）"
         self.strict_base = strict_base
@@ -94,8 +93,11 @@ class FakeWiki:
         assert params["prop"] == "revisions"
         if not self.exists:
             return {"query": {"pages": [{"missing": True}]}}
+        if self.history is not None and str(params.get("rvlimit", "1")) != "1":
+            return {"query": {"pages": [{"revisions": self.history[:20]}]}}
         rev = {
             "revid": self.revid,
+            "parentid": self.parentid,
             "user": lt.BOT,
             "comment": self.comment,
             "timestamp": "2026-01-01T00:00:00Z",
@@ -128,6 +130,7 @@ class FakeWiki:
                     wiki.exists = True
                 if wiki.strict_base and kwargs.get("baserevid") != wiki.revid:
                     raise EditConflictError(0)
+                wiki.parentid = wiki.revid
                 wiki.revid += 1
                 wiki.content = (
                     self.text.rstrip("\n") if wiki.trim_newline else self.text
@@ -324,7 +327,7 @@ def test_preserves_zh_categories_through_publication_and_sync(
     lt.write_work_files((META["cold"], META["title"], old, 90, "Test", 100, body))
     assert (work / f"{SLUG}.zh.txt").read_text(encoding="utf-8") == old
     meta = json.loads((work / f"{SLUG}.meta.json").read_bytes())
-    assert meta["tail"] == links.splitlines()
+    assert not {"head", "tail", "zh_body_len"} & meta.keys()
     draft = work / f"{SLUG}.new.txt"
     for command, content in [
         (lt.cmd_publish, "新文。"),
@@ -699,3 +702,86 @@ def test_single_line_merged_infobox_skeleton_publishes_and_done_passes(
     assert len(lt.find_infoboxes(wiki.content)) == 1
     assert "| name = 中文书名" in wiki.content and "| isbn_ko = 979-x" in wiki.content
     assert not list(work.iterdir())
+
+
+# ------------------------------------------------------------ 重复 publish 与成稿重定向门控
+
+
+def test_publish_refuses_published_wip_even_after_manual_revert_to_baseline(
+    tmp_path, monkeypatch
+):
+    work = make_work(tmp_path, monkeypatch)
+    (work / f"{SLUG}.new.txt").write_text("{{Init}}\n\n新文。\n", encoding="utf-8")
+    wiki = FakeWiki(monkeypatch, revid=90)
+    lt.cmd_publish(SLUG)
+    assert len(wiki.saved) == 1
+
+    # 人工把线上回退成与 prepare 基线逐字相同的源码，但 revid 已是新修订
+    wiki.content = "{{Init}}\n\n旧文。\n"
+    wiki.revid = 95
+    with pytest.raises(SystemExit, match="published|已发布"):
+        lt.cmd_publish(SLUG)
+    assert len(wiki.saved) == 1
+
+
+@pytest.mark.parametrize("header", ["#REDIRECT [[角色:别的]]", "#重定向 [[角色:别的]]"])
+def test_publish_redirect_draft_aborts_before_saving(tmp_path, monkeypatch, header):
+    make_work(tmp_path, monkeypatch)
+    (tmp_path / "work" / f"{SLUG}.new.txt").write_text(
+        f"{header}\n\n补充说明文字。\n", encoding="utf-8"
+    )
+    wiki = FakeWiki(monkeypatch, revid=90)
+    with pytest.raises(SystemExit, match="重定向"):
+        lt.cmd_publish(SLUG)
+    assert not wiki.saved and wiki.revid == 90
+
+
+def test_republish_redirect_draft_aborts_before_saving(tmp_path, monkeypatch):
+    work = make_work(tmp_path, monkeypatch)
+    (work / f"{SLUG}.new.txt").write_text("{{Init}}\n\n新文。\n", encoding="utf-8")
+    wiki = FakeWiki(monkeypatch, revid=90)
+    lt.cmd_publish(SLUG)
+    (work / f"{SLUG}.new.txt").write_text(
+        "#REDIRECT [[角色:别的]]\n\n补充说明文字。\n", encoding="utf-8"
+    )
+    with pytest.raises(SystemExit, match="重定向"):
+        lt.cmd_republish(SLUG)
+    assert len(wiki.saved) == 1
+
+
+def test_publish_commented_redirect_is_not_a_redirect(tmp_path, monkeypatch):
+    work = make_work(tmp_path, monkeypatch)
+    (work / f"{SLUG}.new.txt").write_text(
+        "<!-- #REDIRECT [[角色:别的]] -->\n{{Init}}\n\n新文。\n", encoding="utf-8"
+    )
+    wiki = FakeWiki(monkeypatch, revid=90)
+    lt.cmd_publish(SLUG)
+    assert len(wiki.saved) == 1
+
+
+def test_republish_interrupted_before_meta_write_guides_requeue(tmp_path, monkeypatch):
+    work = make_work(tmp_path, monkeypatch)
+    draft = work / f"{SLUG}.new.txt"
+    draft.write_text("{{Init}}\n\n第一稿。\n", encoding="utf-8")
+    wiki = FakeWiki(monkeypatch, revid=90)
+    lt.cmd_publish(SLUG)
+
+    draft.write_text("{{Init}}\n\n修正第二稿。\n", encoding="utf-8")
+    real_save_json = lt.save_json
+    crash = [True]
+
+    def flaky_save_json(path, data, *a, **kw):
+        if crash[0] and path.name == f"{SLUG}.meta.json":
+            raise RuntimeError("进程在写 published 元数据前中断")
+        return real_save_json(path, data, *a, **kw)
+
+    monkeypatch.setattr(lt, "save_json", flaky_save_json)
+    with pytest.raises(RuntimeError, match="中断"):
+        lt.cmd_republish(SLUG)
+    crash[0] = False
+    assert wiki.revid == 92  # wiki 已写入第二次，但 meta.published 仍是 revid 91
+
+    with pytest.raises(SystemExit) as exc:
+        lt.cmd_republish(SLUG)
+    assert "requeue" in str(exc.value)
+    assert len(wiki.saved) == 2

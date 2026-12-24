@@ -34,20 +34,25 @@ TEMPLATE_CALL_RE = re.compile(r"(?<!\{)\{\{(?!\{)(?![#!])")
 
 
 def max_depth(text: str) -> int:
-    """{{ }} 最大嵌套深度；{{{ }}} 参数括号成对跳过，不计入模板嵌套。"""
+    """{{ }} 最大嵌套深度；{{{ }}} 参数括号与模板括号按栈分别配对，不计入模板深度。"""
+    stack: list[str] = []
     depth = best = 0
     i, n = 0, len(text)
     while i < n:
         if text.startswith("{{{", i):
+            stack.append("param")
             i += 3
         elif text.startswith("{{", i):
+            stack.append("tpl")
             depth += 1
             best = max(best, depth)
             i += 2
-        elif text.startswith("}}}", i):
+        elif text.startswith("}}}", i) and stack and stack[-1] == "param":
+            stack.pop()
             i += 3
         elif text.startswith("}}", i):
-            depth = max(0, depth - 1)
+            if stack and stack.pop() == "tpl":
+                depth -= 1
             i += 2
         else:
             i += 1
@@ -104,7 +109,7 @@ def main(out_path: str | Path | None = None, *, site=None) -> list[dict[str, Any
             f"{r['max_depth']:>4} {r['uses_module']!s:>6}  {','.join(r['func_kinds'])}"
         )
     print(
-        "\n零 parser function 且零嵌套的简单模板数:",
+        "\n零 parser function 且嵌套深度不超过 2 的简单模板数:",
         sum(1 for r in rows if r["parser_funcs"] == 0 and r["max_depth"] <= 2),
     )
     return rows

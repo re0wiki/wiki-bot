@@ -254,7 +254,8 @@ class _FakeFRRedirectPage:
 
 
 class _FakeFRContentPage:
-    def __init__(self, title, text, revid):
+    def __init__(self, title, text, revid, site=None):
+        self.site = site
         self._title = title
         self.text = text
         self.latest_revision = SimpleNamespace(revid=revid)
@@ -284,6 +285,9 @@ class _MainFRSite(FakeSite):
 
 def _run_fr_main(monkeypatch, pages, simulate=False):
     site = _MainFRSite()
+    for page in pages:
+        if page.site is None:
+            page.site = site
 
     class FakeFactory:
         def handle_args(self, args):
@@ -294,8 +298,8 @@ def _run_fr_main(monkeypatch, pages, simulate=False):
 
     infos = []
     monkeypatch.setattr(fr, "GeneratorFactory", FakeFactory)
-    monkeypatch.setattr(fr.pwb, "handle_args", lambda *a, **k: [])
-    monkeypatch.setattr(fr.pwb, "Site", lambda *a, **k: site)
+    monkeypatch.setattr(fr, "script_args", lambda factory: False)
+    monkeypatch.setattr(fr, "zh_site", lambda: site)
     monkeypatch.setattr(fr.pwb, "info", lambda *a, **k: infos.append(a))
     monkeypatch.setattr(fr.pwb, "warning", lambda *a, **k: None)
     monkeypatch.setattr(fr.config, "simulate", simulate)
@@ -318,3 +322,19 @@ def test_fixing_redirects_simulate_never_saves(monkeypatch):
     infos = _run_fr_main(monkeypatch, [p1], simulate=True)
     assert p1.saves == []
     assert infos  # 干跑仍输出变更日志
+
+
+def test_fixing_redirects_filters_foreign_generator_pages(monkeypatch):
+    foreign = _FakeFRContentPage("Other", "[[A]]", 101, site=object())
+    local = _FakeFRContentPage("Local", "[[A]]", 102)
+    _run_fr_main(monkeypatch, [foreign, local])
+    assert not foreign.saves and foreign.text == "[[A]]"
+    assert len(local.saves) == 1
+
+
+def test_fixing_redirects_ignores_site_js_not_messages(monkeypatch):
+    script = _FakeFRContentPage("MediaWiki:Common.js", "// [[A]]", 101)
+    message = _FakeFRContentPage("MediaWiki:Sidebar", "[[A]]", 102)
+    _run_fr_main(monkeypatch, [script, message])
+    assert not script.saves and script.text == "// [[A]]"
+    assert len(message.saves) == 1

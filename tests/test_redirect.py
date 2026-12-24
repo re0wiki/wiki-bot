@@ -106,8 +106,8 @@ def _run_rd_main(monkeypatch, titles, simulate=False, conflict_stems=()):
 
     zh_site.allpages = lambda **kwargs: []
     monkeypatch.setattr(rd, "GeneratorFactory", FakeFactory)
-    monkeypatch.setattr(rd.pwb, "handle_args", lambda *a, **k: [])
-    monkeypatch.setattr(rd.pwb, "Site", lambda *a, **k: zh_site)
+    monkeypatch.setattr(rd, "script_args", lambda factory: False)
+    monkeypatch.setattr(rd, "zh_site", lambda: zh_site)
     monkeypatch.setattr(rd.pwb, "Page", fake_page)
     monkeypatch.setattr(rd.pwb, "info", lambda *a: infos.append(" ".join(map(str, a))))
     monkeypatch.setattr(

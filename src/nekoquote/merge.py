@@ -50,7 +50,7 @@ def _read_export_messages(export_dir: Path) -> list[dict]:
 
 def _store_new_tweets(tw_path, tw, new):
     # 先落待完成标记再入库，失败后的同一导出或其他入口都会续跑。
-    mark_pending(PENDING)
+    mark_pending(PENDING, {"ids": sorted(new)})
     for tid, text in new.items():
         tw[tid] = {"text": text, "author": "nezumiironyanko", "src": "dc_manual"}
     write_json(tw_path, tw)

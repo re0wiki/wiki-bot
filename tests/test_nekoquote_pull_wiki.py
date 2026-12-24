@@ -3,15 +3,29 @@
 import json
 import runpy
 import sys
+from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from filelock import FileLock
 
 import pywikibot as pwb
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
+from test_nekoquote_deploy import FakeSite, FakeWiki
+
 import src.nekoquote as pkg
-from src.nekoquote import build, llm, pull_wiki
+from src.nekoquote import (
+    bootstrap,
+    build,
+    deploy,
+    llm,
+    pull_wiki,
+    verify_rt,
+)
+from src.nekoquote import state as nq_state
+from src.tools.audit_translation_log import _build_replay
 
 TID = "2105311705297846272"  # 2026-10-01
 QID = "456"
@@ -364,3 +378,323 @@ def test_missing_raw_entry_aborts_without_writing(monkeypatch, tmp_path):
         json.loads((tmp_path / "tweets.json").read_text(encoding="utf-8"))[TID]["text"]
         == "原文"
     )
+
+
+OCT = "2026-10"
+OCT_TITLE = f"Module:NekoQuote/{OCT}"
+OCT_DOC = f"{OCT_TITLE}/doc"
+SEP_TITLE = "Module:NekoQuote/2026-09"
+TID2 = "2105311705297846273"
+
+
+def make_world(monkeypatch, tmp_path, tw, zh):
+    data = tmp_path / "data"
+    (data / "lua_base").mkdir(parents=True)
+    base_sep = build.emit_table(
+        [
+            {
+                "fields": [
+                    ("src", '"', "2026-09-01 [https://example.com 基线]"),
+                    ("jt", '"', "九月基线"),
+                ]
+            }
+        ]
+    )
+    (data / "lua_base" / "2026-09.lua").write_text(base_sep, encoding="utf-8")
+    (data / "tweets.json").write_text(json.dumps(tw), encoding="utf-8")
+    (data / "zh.json").write_text(json.dumps(zh), encoding="utf-8")
+    (data / "ep_marks.json").write_text("{}", encoding="utf-8")
+    build.main(data)
+    (data / "lua_live").mkdir()
+    for p in (data / "lua").glob("*.lua"):
+        (data / "lua_live" / p.name).write_bytes(p.read_bytes())
+    bootstrap.write_complete(data / "lua_base", data / "lua_base.complete")
+    wiki = {
+        "Module:NekoQuote": build.MAIN.rstrip("\n"),
+        SEP_TITLE: (data / "lua/2026-09.lua").read_text(encoding="utf-8").rstrip("\n"),
+        OCT_DOC: "{{NekoQuoteDoc}}",
+        "Module:NekoQuote/2026-09/doc": "{{NekoQuoteDoc}}",
+    }
+    for p in (data / "lua").glob("*.lua"):
+        wiki[f"Module:NekoQuote/{p.stem}"] = p.read_text(encoding="utf-8").rstrip("\n")
+    harness = FakeWiki(wiki, {})
+
+    monkeypatch.setattr(pkg, "DATA", data)
+    for mod in (pull_wiki, build, deploy, verify_rt):
+        monkeypatch.setattr(mod, "DATA", data)
+    monkeypatch.setattr(bootstrap, "DATA", data)
+    monkeypatch.setattr(bootstrap, "BASE", data / "lua_base")
+    monkeypatch.setattr(bootstrap, "COMPLETE", data / "lua_base.complete")
+    monkeypatch.setattr(pwb, "Site", lambda *a, **k: FakeSite())
+    monkeypatch.setattr(pwb, "Page", lambda site, title: harness.page(title))
+    monkeypatch.setattr(
+        pull_wiki.pagegenerators, "PreloadingGenerator", lambda it: list(it)
+    )
+
+    def fake_collect(site):
+        months = set()
+        for key in wiki:
+            if key.startswith("Module:NekoQuote/") and not key.endswith("/doc"):
+                stem = key.rsplit("/", 1)[-1]
+                if len(stem) == 7 and stem[4] == "-":
+                    months.add(stem)
+        return {
+            m: SimpleNamespace(text=wiki[f"Module:NekoQuote/{m}"])
+            for m in sorted(months)
+        }
+
+    monkeypatch.setattr(pull_wiki, "collect_pages", fake_collect)
+    return data, harness, wiki
+
+
+def _raw_rec(text):
+    return {"text": text, "author": "nezumiironyanko"}
+
+
+def test_pull_pending_merges_human_jt_keeps_pending_and_deploys(monkeypatch, tmp_path):
+    zh1 = {"zh": "译文甲", "provider": "kimi", "model": "K3"}
+    zh2 = {"zh": "译文乙", "provider": "kimi", "model": "K3"}
+    data, _, wiki = make_world(
+        monkeypatch, tmp_path, {TID: _raw_rec("原文甲")}, {TID: dict(zh1)}
+    )
+
+    # 同月新推入库但尚未部署：本地 lua 含 TID2，线上与 lua_live 不含。
+    tw = {TID: _raw_rec("原文甲"), TID2: _raw_rec("原文乙")}
+    zh = {TID: dict(zh1), TID2: dict(zh2)}
+    (data / "tweets.json").write_text(json.dumps(tw), encoding="utf-8")
+    (data / "zh.json").write_text(json.dumps(zh), encoding="utf-8")
+    build.main(data)
+    nq_state.mark_pending(data / "chain_pending.json", {"ids": [TID2]})
+
+    # 同月线上有人改了已上线条目的 jt，deploy 因三方不一致拒绝。
+    wiki[OCT_TITLE] = wiki[OCT_TITLE].replace("原文甲", "原文甲人工修订")
+    online_before = wiki[OCT_TITLE]
+    assert deploy.main() == 1
+    assert wiki[OCT_TITLE] == online_before
+
+    # pull_wiki 吸收线上 jt、验证已上线部分、保留未发 pending 并更新 live 快照。
+    assert pull_wiki.main() == 0
+    assert nq_state.pending_ids(data / "chain_pending.json") == {TID2}
+    assert json.loads((data / "tweets.json").read_text())[TID2]["text"] == "原文乙"
+    assert wiki[OCT_TITLE] == online_before  # pull 本身不写 wiki
+    live_snap = (data / "lua_live/2026-10.lua").read_text(encoding="utf-8")
+    assert live_snap == online_before + "\n"
+    lua_now = (data / "lua/2026-10.lua").read_text(encoding="utf-8")
+    assert "原文甲人工修订" in lua_now and "译文乙" in lua_now
+    assert bootstrap.needed() is False
+    assert verify_rt.main() == 0
+
+    # 模拟重启后未部署先再次 pull：幂等且 pending 仍在。
+    assert pull_wiki.main() == 0
+    assert nq_state.pending_ids(data / "chain_pending.json") == {TID2}
+
+    # 随后直接部署即可合并上线，且保留线上人工 jt 与新推。
+    assert deploy.main() == 0
+    assert "原文甲人工修订" in wiki[OCT_TITLE]
+    assert "译文乙" in wiki[OCT_TITLE]
+    assert (data / "lua_live/2026-10.lua").read_text(encoding="utf-8") == (
+        data / "lua/2026-10.lua"
+    ).read_text(encoding="utf-8")
+    nq_state.clear_pending(data / "chain_pending.json")
+    assert pull_wiki.main() == 0
+    assert "译文乙" in (data / "lua/2026-10.lua").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "mode", ["empty", "legacy_dict", "other_id", "published_deleted"]
+)
+def test_pull_pending_does_not_forgive_unverified_missing(monkeypatch, tmp_path, mode):
+    zh1 = {"zh": "译文甲", "provider": "kimi", "model": "K3"}
+    zh2 = {"zh": "译文乙", "provider": "kimi", "model": "K3"}
+    if mode == "published_deleted":
+        # TID 已在 lua_live 上线；线上删掉 TID，pending 谎报 TID 未发也不能豁免。
+        data, _, wiki = make_world(
+            monkeypatch,
+            tmp_path,
+            {TID: _raw_rec("原文甲"), TID2: _raw_rec("原文乙")},
+            {TID: dict(zh1), TID2: dict(zh2)},
+        )
+        entries = build.parse_table(wiki[OCT_TITLE])
+        only_tid2 = build.emit_table(
+            [{"fields": f} for f, _ in entries if TID not in str(f)]
+        ).rstrip("\n")
+        wiki[OCT_TITLE] = only_tid2
+        nq_state.mark_pending(data / "chain_pending.json", {"ids": [TID]})
+        old_live = (data / "lua_live/2026-10.lua").read_bytes()
+        assert pull_wiki.main() == 1
+        assert (data / "lua_live/2026-10.lua").read_bytes() == old_live
+        return
+
+    data, _, wiki = make_world(
+        monkeypatch, tmp_path, {TID: _raw_rec("原文甲")}, {TID: dict(zh1)}
+    )
+    tw = {TID: _raw_rec("原文甲"), TID2: _raw_rec("原文乙")}
+    (data / "tweets.json").write_text(json.dumps(tw), encoding="utf-8")
+    (data / "zh.json").write_text(
+        json.dumps({TID: dict(zh1), TID2: dict(zh2)}), encoding="utf-8"
+    )
+    pending = data / "chain_pending.json"
+    if mode == "empty":
+        pending.touch()
+    elif mode == "legacy_dict":
+        nq_state.write_json(pending, {})
+    else:
+        nq_state.mark_pending(pending, {"ids": ["9999999999999999999"]})
+    old_live = (data / "lua_live/2026-10.lua").read_bytes()
+    assert pull_wiki.main() == 1
+    assert (data / "lua_live/2026-10.lua").read_bytes() == old_live
+    assert pending.exists()
+
+
+@pytest.mark.parametrize("kind", ["ok", "human_t", "human_jt_too", "human_src"])
+def test_pull_rule_normalized_tq_keeps_model_attribution(monkeypatch, tmp_path, kind):
+    qid = "456"
+    tw = {
+        TID: {**_raw_rec("贝阿托莉丝 原文"), "reply_to": qid},
+        qid: {"text": "@fan 贝阿托莉丝 提问", "author": "fan"},
+    }
+    zh = {
+        TID: {"zh": "贝阿托莉丝", "provider": "kimi", "model": "K3"},
+        qid: {"qzh": "贝阿托莉丝是谁"},
+    }
+    data, _, wiki = make_world(monkeypatch, tmp_path, tw, zh)
+    apply_rules = _build_replay(Counter())
+    live_text = (data / "lua_live/2026-10.lua").read_text(encoding="utf-8")
+    online = apply_rules(live_text).rstrip("\n")
+    assert 't = "碧翠丝"' in online
+    assert 't = "贝阿托莉丝"' not in online
+    assert 'jt = "贝阿托莉丝 原文"' in online  # jq/jt 受保护不归一
+    if kind == "human_t":
+        online = online.replace('t = "碧翠丝"', 't = "人工私改"')
+    elif kind == "human_jt_too":
+        online = online.replace('jt = "贝阿托莉丝 原文"', 'jt = "人工改日文"')
+    elif kind == "human_src":
+        online = online.replace(" · 译：Kimi K3", " · 译：Kimi K3 人工加签")
+    wiki[OCT_TITLE] = online
+    old_zh_bytes = (data / "zh.json").read_bytes()
+
+    rc = pull_wiki.main()
+    if kind != "ok":
+        assert rc == 1
+        assert (data / "zh.json").read_bytes() == old_zh_bytes
+        return
+
+    assert rc == 0
+    saved_zh = json.loads((data / "zh.json").read_text(encoding="utf-8"))
+    assert saved_zh[TID]["zh"] == "碧翠丝"
+    assert saved_zh[TID]["provider"] == "kimi"
+    assert saved_zh[TID]["model"] == "K3"
+    assert saved_zh[qid]["qzh"] == "碧翠丝是谁"
+    # 后续 build 保持线上归一结果，不对 zh.json 全局跑规则，也不反弹。
+    build.main(data)
+    rebuilt = (data / "lua/2026-10.lua").read_text(encoding="utf-8").rstrip("\n")
+    assert rebuilt == online
+
+
+@pytest.mark.parametrize("field", ["t", "q"])
+@pytest.mark.parametrize("mode", ["empty", "remove"])
+def test_pull_non_base_empty_or_removed_tq_tombstone_full_cycle(
+    monkeypatch, tmp_path, field, mode
+):
+    qid = "456"
+    tw = {
+        TID: {**_raw_rec("日文回答"), "reply_to": qid},
+        qid: {"text": "@fan 日文提问", "author": "fan"},
+    }
+    zh = {
+        TID: {"zh": "中文回答", "provider": "kimi", "model": "K3"},
+        qid: {"qzh": "中文提问"},
+    }
+    data, _, wiki = make_world(monkeypatch, tmp_path, tw, zh)
+    assert not (data / "lua_base/2026-10.lua").exists()
+
+    new_lines = []
+    for line in wiki[OCT_TITLE].split("\n"):
+        if line.strip().startswith(f"{field} = "):
+            if mode == "empty":
+                new_lines.append(f'      {field} = "",')
+            # mode == "remove" 时直接删行
+        else:
+            new_lines.append(line)
+    wiki[OCT_TITLE] = "\n".join(new_lines)
+    online_text = wiki[OCT_TITLE]
+
+    assert pull_wiki.main() == 0
+    saved_zh = json.loads((data / "zh.json").read_text(encoding="utf-8"))
+    rec = saved_zh[TID if field == "t" else qid]
+    key = "zh" if field == "t" else "qzh"
+    assert key not in rec and rec[f"{key}_deleted"] is True
+    if field == "t":
+        assert "provider" not in rec and "model" not in rec
+    assert (data / "lua_live/2026-10.lua").read_text(encoding="utf-8") == (
+        online_text + "\n"
+    )
+    assert verify_rt.main() == 0
+
+    # 完整链后续 build + deploy 可上线收敛，墓碑不被补回。
+    build.main(data)
+    assert verify_rt.main() == 0
+    assert deploy.main() == 0
+    assert (data / "lua_live/2026-10.lua").read_bytes() == (
+        data / "lua/2026-10.lua"
+    ).read_bytes()
+    saved_zh2 = json.loads((data / "zh.json").read_text(encoding="utf-8"))
+    assert saved_zh2[TID if field == "t" else qid][f"{key}_deleted"] is True
+    assert "日文回答" in wiki[OCT_TITLE]
+
+
+@pytest.mark.parametrize("edit", ["format", "new_credit", "new_footnote"])
+def test_tombstone_does_not_license_unrelated_changes(monkeypatch, tmp_path, edit):
+    zh = {TID: {"zh": "译文", "provider": "kimi", "model": "K3"}}
+    data, _, wiki = make_world(monkeypatch, tmp_path, {TID: _raw_rec("原文")}, zh)
+    before = (data / "zh.json").read_bytes()
+    text = wiki[OCT_TITLE].replace('t = "译文"', 't = ""')
+    if edit == "format":
+        text = text.replace("jt =", "jt  =")
+    elif edit == "new_credit":
+        text = text.replace("Kimi K3", "别人")
+    else:
+        text = text.replace("Kimi K3", "Kimi K3 · 须保留的人工注记")
+    wiki[OCT_TITLE] = text
+    assert pull_wiki.main() == 1
+    assert (data / "zh.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("cause", ["build_error", "local_edit"])
+def test_rule_alignment_never_publishes_partial_or_stale_state(
+    monkeypatch, tmp_path, cause
+):
+    zh = {TID: {"zh": "贝阿托莉丝", "provider": "kimi", "model": "K3"}}
+    tw = {TID: _raw_rec("原文")}
+    data, harness, wiki = make_world(monkeypatch, tmp_path, tw, zh)
+    wiki[OCT_TITLE] = _build_replay(Counter())(wiki[OCT_TITLE])
+    tw[TID2] = _raw_rec("新推")
+    nq_state.write_json(data / "tweets.json", tw)
+    if cause == "local_edit":
+        zh[TID]["zh"] = "待核实的另一译文"
+        nq_state.write_json(data / "zh.json", zh)
+    build.main(data)
+    online = wiki.copy()
+    lock_path = data / "state.lock"
+
+    def snapshot():
+        # Unix 释放锁后仍保留锁文件；它不属于发布数据。
+        return {
+            p: p.read_bytes() for p in data.rglob("*") if p.is_file() and p != lock_path
+        }
+
+    before = snapshot()
+    if cause == "build_error":
+
+        def fail_build(*args, **kwargs):
+            raise OSError("no space")
+
+        monkeypatch.setattr(build, "main", fail_build)
+        with pytest.raises(OSError, match="no space"):
+            deploy.main()
+    else:
+        assert deploy.main() == 1
+    with FileLock(lock_path, timeout=0, is_singleton=False):
+        assert before == snapshot()
+    assert not harness.saved
+    assert wiki == online

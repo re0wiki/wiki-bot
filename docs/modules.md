@@ -32,7 +32,7 @@ Scribunto 自动在代码上方渲染模块的 `/doc`，不靠 `{{Documentation}
 | NoteTA / WikitextLC | 1 | 仅 `Template:NoteTA`（该模板本身 2 引用） |
 | Sandbox | 0 | 空沙盒模块（2026-07-30 后新建），按沙盒惯例保留 |
 
-排查消费者时，查模块间 `require` 和各相关命名空间源码的 `#invoke:`，并核对别名、动态拼接与实际展开。本站 `insource:` 不能代替扫源码，见 `docs/wiki-search.md`。`src/tools/dump_modules.py` 按标题核对修订和正文，排除 `/doc`，成功后才替换模块快照，保留 `logs/modules/new/`。按 `logs/modules/manifest.json` 的 `modules` 映射从模块短名定位文件，勿按标题猜文件名。核对清单、空内容、文档调用和抓取失败；不能以快照 grep 无命中判定零引用。
+排查消费者时，查模块间 `require` 和各相关命名空间源码的 `#invoke:`，并核对别名、动态拼接与实际展开。本站 `insource:` 不能代替扫源码，见 `docs/wiki-search.md`。`src/tools/dump_modules.py` 按标题核对修订和正文，排除 `/doc`；变更内容另存，整批就绪后原子替换 `manifest.json`，再清理过期顶层 `.lua`。中断时以清单为准，重跑可清理未引用的文件；`logs/modules/new/` 等子目录与非 `.lua` 文件始终保留。按 `logs/modules/manifest.json` 的 `modules` 映射从模块短名定位文件，勿按标题猜文件名。核对清单、空内容、文档调用和抓取失败；不能以快照 grep 无命中判定零引用。
 
 ## 维护约定
 

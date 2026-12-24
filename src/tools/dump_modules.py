@@ -3,7 +3,8 @@
 - 经共享 src.wiki_read.read_namespace 完整读取正文；抓取/对账失败抛错，不改动旧快照。
 - 排除 /doc 文档子页（记入清单 excluded_doc），其余模块写入 Windows 合法且互不冲突的 .lua 文件名。
 - logs/modules/manifest.json 记录模块短名到落盘文件名的映射及排除清单；文件名规则见 snapshot_filenames。
-- 全部抓取完成后才原子写入新文件并清理过期顶层 .lua；logs/modules/new/ 等子目录始终保留。
+- 变更内容另存，不覆盖旧清单引用的文件。原子提交清单后才清理过期顶层 .lua；
+  logs/modules/new/ 等子目录始终保留。
 """
 
 import hashlib
@@ -86,13 +87,45 @@ def _write_text_atomic(path: Path, text: str) -> None:
             os.unlink(tmp)
 
 
-def main(outdir: str | Path | None = None, *, site=None) -> dict:
-    from src.atomic_json import write_json
-    from src.wiki_read import page_text, read_namespace
+def _write_module_files(
+    target_dir: Path, modules: dict[str, str], old: dict[str, Path], created: list[Path]
+) -> dict[str, str]:
+    """复用相同内容，另存变更版；逐个登记新文件供清单提交失败时回滚。"""
+    filenames = snapshot_filenames(modules)
+    old_keys = {name.casefold() for name in old}
+    reserved = {name.casefold() for name in filenames.values()}
+    used = old_keys | reserved
+    for short, name in filenames.items():
+        text = modules[short]
+        # 不在原位覆盖：清单切换前即使进程消失，读者拿到的仍是完整旧批次。
+        # 变更版已有且内容相同则复用，避免相同输入反复换名。
+        stem = name[:-4]
+        version = f"{stem}-{_filename_suffix(text)}.lua"
+        if name in old and old[name].read_text(encoding="utf-8") == text:
+            continue
+        if (
+            version in old
+            and version.casefold() not in reserved
+            and old[version].read_text(encoding="utf-8") == text
+        ):
+            filenames[short] = version
+            reserved.add(version.casefold())
+            continue
+        if name.casefold() in old_keys:
+            suffix = 2
+            while version.casefold() in used:
+                version = f"{stem}-{suffix}.lua"
+                suffix += 1
+            name = filenames[short] = version
+            used.add(name.casefold())
+        path = target_dir / name
+        created.append(path)
+        _write_text_atomic(path, text)
+    return filenames
 
-    target_dir = Path(OUT_DIR if outdir is None else outdir)
-    if site is None:
-        site = pywikibot.Site("zh", "re0")
+
+def _read_modules(site) -> tuple[dict[str, str], list[str]]:
+    from src.wiki_read import page_text, read_namespace
 
     pages = read_namespace(site, NAMESPACE)
     modules: dict[str, str] = {}
@@ -105,23 +138,46 @@ def main(outdir: str | Path | None = None, *, site=None) -> dict:
             excluded_doc.append(short)
             continue
         modules[short] = text
+    return modules, excluded_doc
 
-    filenames = snapshot_filenames(list(modules))
+
+def main(outdir: str | Path | None = None, *, site=None) -> dict:
+    from src.atomic_json import write_json
+
+    target_dir = Path(OUT_DIR if outdir is None else outdir)
+    if site is None:
+        site = pywikibot.Site("zh", "re0")
+    modules, excluded_doc = _read_modules(site)
+
     target_dir.mkdir(parents=True, exist_ok=True)
-    for short, fname in filenames.items():
-        _write_text_atomic(target_dir / fname, modules[short])
+    old = {p.name: p for p in target_dir.glob("*.lua") if p.is_file()}
+    manifest_path = target_dir / MANIFEST_NAME
+    previous = manifest_path.read_bytes() if manifest_path.exists() else None
+    created = []
+    try:
+        filenames = _write_module_files(target_dir, modules, old, created)
+        manifest = {
+            "count": len(filenames),
+            "modules": dict(sorted(filenames.items())),
+            "excluded_doc": sorted(excluded_doc),
+        }
+        write_json(manifest_path, manifest, indent=1)
+    except BaseException:
+        # write_json 可能已完成原子替换才被中断，不能删除新清单的文件。
+        current = manifest_path.read_bytes() if manifest_path.exists() else None
+        if current == previous:
+            for path in created:
+                path.unlink(missing_ok=True)
+        raise
 
-    current = set(filenames.values())
-    for old in target_dir.iterdir():
-        if old.is_file() and old.suffix == ".lua" and old.name not in current:
-            old.unlink()
-
-    manifest = {
-        "count": len(filenames),
-        "modules": dict(sorted(filenames.items())),
-        "excluded_doc": sorted(excluded_doc),
-    }
-    write_json(target_dir / MANIFEST_NAME, manifest, indent=1)
+    for stale in old.keys() - set(filenames.values()):
+        try:
+            old[stale].unlink(missing_ok=True)
+        except OSError as exc:
+            print(
+                f"快照已提交，旧文件 {stale} 清理失败，重跑可重试：{exc}",
+                file=sys.stderr,
+            )
 
     for short in sorted(filenames):
         print(f"{short:<40} {len(modules[short]):>6} chars")

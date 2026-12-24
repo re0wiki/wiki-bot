@@ -36,7 +36,9 @@ from src.wiki_read import page_text, query_pages, read_namespace
 from src.wiki_text import active_text, en_title, normalize
 
 RE_LINK = re.compile(r"\[\[([^\]|#]+)")
-RE_TAB = re.compile(r"\{\{\s*Tab/([^}|]+)", re.IGNORECASE)
+RE_TAB_CALL = re.compile(
+    r"\{\{\s*(?:(?:Template|模板)\s*:\s*)?Tab/([^}|]+)", re.IGNORECASE
+)
 RE_SPLIT = re.compile(
     r"^(.*?)(（前篇）|（中篇）|（后篇）|（後篇）|前篇|中篇|后篇|後篇)$"
 )
@@ -48,6 +50,21 @@ RE_NON_COMMENT_DISABLED = re.compile(
     r"<(?P<tag>nowiki|pre|source|syntaxhighlight|math|code)\b[^>]*?"
     r"(?:/\s*>|>.*?(?:</(?P=tag)\s*>|\Z))",
     re.IGNORECASE | re.DOTALL,
+)
+_RE_NOINCLUDE = re.compile(
+    r"<noinclude\b[^>]*?(?:/\s*>|>.*?(?:</noinclude\s*>|\Z))",
+    re.IGNORECASE | re.DOTALL,
+)
+_RE_ONLYINCLUDE = re.compile(
+    r"<onlyinclude\b(?![^>]*?/\s*>)[^>]*?>(?P<body>.*?)</onlyinclude\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_RE_INCLUDETAG = re.compile(r"</?includeonly\b[^>]*?>", re.IGNORECASE)
+# 严格整行占位：整行全为注释、恰好一个注释包裹单条目，可带 <!--暂未搬运--> 类前注
+RE_PLACEHOLDER = re.compile(
+    r"^[ \t]*(?:<!--[^\[>]*?-->[ \t]*)*"
+    r"<!--(?P<entry>\|\[\[(?P<link>[^\]|]+)(?:\|(?P<disp>[^\]]*))?\]\])-->"
+    r"[ \t]*$"
 )
 
 # en 站信息框模板名（另认 Infobox* 前缀与 Re:Zero … Manga；navbox/navigation 一律排除）
@@ -89,13 +106,11 @@ def chunks(seq, n):
 
 
 def tab_template_title(tab: str) -> str:
-    """接受 'LN'、'Tab/LN' 或 'Template:Tab/LN'，返回完整模板标题。"""
-    t = tab.strip()
-    if t.startswith("Template:"):
-        return t
-    if t.startswith("Tab/"):
-        return f"Template:{t}"
-    return f"Template:Tab/{t}"
+    """接受 'LN'、'Tab/LN'、'Template:Tab/LN' 或 '模板:Tab/LN'，返回完整模板标题。"""
+    t = re.sub(r"^(?:Template|模板)\s*:\s*", "", tab.strip(), flags=re.IGNORECASE)
+    if not t.lower().startswith("tab/"):
+        t = f"Tab/{t}"
+    return f"Template:{t}"
 
 
 def brace_spans(s: str) -> list[tuple[int, int, int, int]]:
@@ -146,6 +161,47 @@ def template_name(s: str, span: tuple[int, int, int, int]) -> str:
 def mask_non_comment_disabled(text: str) -> str:
     """掩蔽 nowiki/pre/source 等禁用区但保留 HTML 注释（坐标、换行不变）。"""
     return RE_NON_COMMENT_DISABLED.sub(lambda m: re.sub(r"[^\r\n]", " ", m[0]), text)
+
+
+def _blank_spans(s: str, spans) -> str:
+    chars = list(s)
+    for a, b in spans:
+        for i in range(a, b):
+            if chars[i] not in "\r\n":
+                chars[i] = " "
+    return "".join(chars)
+
+
+def mask_non_transcluded(text: str, *, keep_comments: bool = False) -> str:
+    """掩蔽转置到引用页时不可见的区域（长度、坐标、换行不变）。
+
+    不可见：nowiki/pre 等禁用区、<noinclude> 块（keep_comments=False 时含 HTML 注释）；
+    有配对 <onlyinclude>…</onlyinclude> 时，其体外内容同样不转置、一并掩蔽。
+    <includeonly> 体内内容会转置而保留（仅掩标签本身）。标签边界在剥除注释与
+    禁用区的视图上定位，注释/nowiki 里的假标签不干扰判定。
+    """
+    base = mask_non_comment_disabled(text) if keep_comments else active_text(text)
+    structural = active_text(text)
+    noinc = [(m.start(), m.end()) for m in _RE_NOINCLUDE.finditer(structural)]
+    structural = _blank_spans(structural, noinc)
+    only = [
+        (m.start("body"), m.end("body")) for m in _RE_ONLYINCLUDE.finditer(structural)
+    ]
+    inc_tags = [(m.start(), m.end()) for m in _RE_INCLUDETAG.finditer(structural)]
+    out = _blank_spans(base, noinc + inc_tags)
+    if only:
+        keep = bytearray(len(out))
+        for a, b in only:
+            keep[a:b] = b"\x01" * (b - a)
+        out = "".join(
+            ch if (keep[i] or ch in "\r\n") else " " for i, ch in enumerate(out)
+        )
+    return out
+
+
+def transcluded_text(text: str) -> str:
+    """转置到引用页后可见的活跃文本视图（注释、noinclude、禁用区等已掩蔽）。"""
+    return mask_non_transcluded(text, keep_comments=False)
 
 
 def _query_by_request(site, titles, **params) -> dict:
@@ -254,7 +310,9 @@ def scan_zh(site):
         en_link = norm(en_raw) if en_raw else ""
         pages[t] = {
             "en": en_link,
-            "tabs": {norm(x) for x in RE_TAB.findall(active_text(text)) if x.strip()},
+            "tabs": {
+                norm(x) for x in RE_TAB_CALL.findall(active_text(text)) if x.strip()
+            },
         }
         if en_link:
             en2zh.setdefault(en_link, t)
@@ -427,22 +485,42 @@ def collect_checks(en_site, pages, en2zh):
 RE_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 
 
+def placeholder_matches(source: str) -> list[re.Match]:
+    """可转置范围内的严格整行占位匹配（不含 noinclude、禁用区或 onlyinclude 体外）。"""
+    masked = mask_non_transcluded(source, keep_comments=True)
+    out = []
+    for mline in masked.splitlines():
+        m = RE_PLACEHOLDER.match(mline)
+        if m:
+            out.append(m)
+    return out
+
+
+def _links_in(s: str) -> set[str]:
+    return {
+        norm(x)
+        for x in RE_LINK.findall(s)
+        if x.strip() and not norm(x).lower().startswith(("template:", "模板:"))
+    }
+
+
 def link_sets(src: str) -> tuple[set[str], set[str]]:
-    """模板源码的 (全量链接集, 活链接集)。
+    """模板源码的 (覆盖/占位链接集, 可转置活链接集)。
 
-    全量含注释暂存条目但不含 nowiki/pre 等禁用区文本（存在性语义：覆盖判定用
-    ——占位条目视同目标已在册，激活占位是 tab-sync 的职责）；活链接集再剥除
-    注释（可见性语义：检测「已挂 Tab 但自身未被列出」用）。
+    可转置活链接集只含转置到引用页时可见的链接：剥除 HTML 注释、<noinclude> 块、
+    nowiki/pre 等禁用区；有 <onlyinclude> 时只取体内，<includeonly> 体内算转置。
+    第一集 = 活链接 ∪ 可转置范围内严格整行占位的链接（覆盖判定把合法占位视同
+    目标已在册、插入防重也不重复加活条目）；普通说明注释里的链接不冒充占位，
+    两集均不计入，<noinclude> 里的链接/占位同样不计入。
     """
-
-    def links(s):
-        return {
-            norm(x)
-            for x in RE_LINK.findall(s)
-            if x.strip() and not norm(x).lower().startswith(("template:", "模板:"))
-        }
-
-    return links(mask_non_comment_disabled(src)), links(active_text(src))
+    live = _links_in(mask_non_transcluded(src))
+    placeholders = {
+        norm(m["link"])
+        for m in placeholder_matches(src)
+        if m["link"].strip()
+        and not norm(m["link"]).lower().startswith(("template:", "模板:"))
+    }
+    return live | placeholders, live
 
 
 def load_tab_links(zh_site, pages):
@@ -591,10 +669,11 @@ def group_problems(base, members, en_base, en_existing, zh_en):
         return ["整组无 en 链接"]
     en_base_n = norm(en_base)
     en_parts = sorted(
-        i
-        for i in (1, 2, 3, 4)
-        if f"{en_base} Part {i}" in en_existing
-        or norm(f"{en_base_n} Part {i}") in en_existing
+        {
+            int(m.group(2))
+            for t in en_existing
+            if (m := RE_PART.match(norm(t))) and norm(m.group(1)) == en_base_n
+        }
     )
     problems = []
     if not en_parts:
@@ -617,23 +696,53 @@ def group_problems(base, members, en_base, en_existing, zh_en):
     return problems
 
 
+def _part_titles_for_base(en_site, en_base: str) -> set[str]:
+    """按 en 前缀枚举该基名下现存非重定向 Part 页（norm 标题），不扫全空间。"""
+    en_base_n = norm(en_base)
+    prefix = f"{en_base} Part "
+    out = set()
+    for page in en_site.allpages(namespace=0, prefix=prefix, filterredir=False):
+        t = norm(page.title())
+        m = RE_PART.match(t)
+        if m and norm(m.group(1)) == en_base_n:
+            out.add(t)
+    return out
+
+
 def check_splits(en_site, pages, split_groups):
     """检查 2：zh 拆分页与 en Part 结构对应。返回 (失配清单, 组数)。"""
     zh_en = {t: i["en"] for t, i in pages.items() if i["en"]}
     groups = real_split_groups(split_groups, zh_en)
-    group_en_base = resolve_en_bases(groups, zh_en)
+    if not groups:
+        return [], 0
+    group_titles = {t for members in groups.values() for t in members.values()} | set(
+        groups
+    )
+    raw_links = {zh_en[t] for t in group_titles if zh_en.get(t)}
+    rmap = redirect_map(en_site, raw_links) if raw_links else {}
+    # 成员与裸页 en 链接经重定向归一到终态标题，与 en 现存 Part 集合同口径
+    zh_en_r = dict(zh_en)
+    for t in group_titles:
+        link = zh_en.get(t)
+        if link:
+            zh_en_r[t] = rmap.get(norm(link), norm(link))
+    group_en_base = resolve_en_bases(groups, zh_en_r)
 
+    part_titles_by_base: dict[str, set[str]] = {}
     probe = set()
     for en_base in group_en_base.values():
-        if en_base:
-            probe.add(en_base)
-            probe.update(f"{en_base} Part {i}" for i in (1, 2, 3, 4))
+        if not en_base:
+            continue
+        bn = norm(en_base)
+        if bn not in part_titles_by_base:
+            part_titles_by_base[bn] = _part_titles_for_base(en_site, en_base)
+        probe |= part_titles_by_base[bn]
     en_existing = exists_batch(en_site, probe)
 
     mismatches = []
     for base, members in sorted(groups.items()):
         problems = group_problems(
-            base, members, group_en_base[base], en_existing, zh_en
+            base, members, group_en_base[base], en_existing, zh_en_r
         )
         if problems:
             mismatches.append((base, problems))

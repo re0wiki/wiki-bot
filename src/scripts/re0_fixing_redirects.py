@@ -30,6 +30,8 @@ from pywikibot.pagegenerators import GeneratorFactory
 from pywikibot.tools import first_lower, first_upper
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.jobs.starts import MEDIAWIKI_JS
+from src.wiki_cli import script_args, zh_site
 from src.wiki_text import active_text, normalize
 
 SUMMARY = "机器人：修正重定向"
@@ -234,10 +236,8 @@ def rewrite_links(
 
 def main() -> None:
     factory = GeneratorFactory()
-    factory.handle_args(
-        pwb.handle_args()
-    )  # -always 等无需处理：不询问，-s 显式跳过保存
-    site = pwb.Site()
+    script_args(factory)
+    site = zh_site()
     gen = factory.getCombinedGenerator(preload=True)
     assert gen is not None  # -start: 系列参数必定给出生成器
     redirect_pages = (
@@ -252,6 +252,11 @@ def main() -> None:
     skip_prefixes = build_skip_prefixes(site)
     fixed_pages = fixed_links = 0
     for page in pages:
+        if page.site != site:
+            pwb.warning(f"跳过外站页面：{page}")
+            continue
+        if re.match(MEDIAWIKI_JS, page.title(), re.IGNORECASE):
+            continue
         if normalize(page.title()) in rmap:
             continue  # 重定向页自身不碰（#REDIRECT 行归 redirect-do）
         raw_text = page.text

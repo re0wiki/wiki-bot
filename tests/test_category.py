@@ -555,6 +555,52 @@ def test_sync_excluded_overrides_mapping_and_purges():
     assert unmapped == []
 
 
+@pytest.mark.parametrize("raw", ["Foo_Bar", "foo Bar", "Foo  Bar"])
+def test_sync_category_equivalent_spellings_are_noop_not_deleted(raw):
+    """源码写法与 registered 规范名仅差下划线/首字母大小写/连续空格时不误删。"""
+    mapping = {"Foo Bar": "Foo Bar"}
+    managed = {"Foo Bar"}
+    text = f"正文\n[[Category:{raw}]]\n"
+    new, added, removed, _, _ = rc.compute_sync(
+        text, {"Foo Bar"}, ["Foo Bar"], mapping, managed, set(), set()
+    )
+    assert new is None and added == set() and removed == set()
+
+
+@pytest.mark.parametrize("raw", ["Foo_Bar", "foo Bar", "Foo  Bar"])
+def test_sync_category_spelling_variants_converge_in_one_pass(raw):
+    """en 名残留行的非规范拼写首轮一次替换为目标分类，第二轮幂等，不先删后补。"""
+    mapping = {"Foo Bar": "中文分类"}
+    managed = {"Foo Bar", "中文分类"}
+    text = f"正文\n[[Category:{raw}]]\n"
+    # 首轮：registered 为源码行带入的规范名 Foo Bar（不得误判为模板带入而漏补中文目标）。
+    new, *_ = rc.compute_sync(
+        text, {"Foo Bar"}, ["Foo Bar"], mapping, managed, set(), set()
+    )
+    assert new == "正文\n[[Category:中文分类]]\n"
+    second, added, removed, _, _ = rc.compute_sync(
+        new, {"中文分类"}, ["Foo Bar"], mapping, managed, set(), set()
+    )
+    assert second is None and added == set() and removed == set()
+
+
+def test_sync_category_duplicate_spelling_variants_dedup():
+    """同一规范分类的不同拼写重复行仍按受管重复行去重并收敛。"""
+    mapping = {"Foo Bar": "Foo Bar"}
+    managed = {"Foo Bar"}
+    text = "正文\n[[Category:Foo_Bar]]\n[[Category:Foo  Bar]]\n"
+    new, *_ = rc.compute_sync(
+        text, {"Foo Bar"}, ["Foo Bar"], mapping, managed, set(), set()
+    )
+    assert new == "正文\n[[Category:Foo Bar]]\n"
+    assert (
+        rc.compute_sync(new, {"Foo Bar"}, ["Foo Bar"], mapping, managed, set(), set())[
+            0
+        ]
+        is None
+    )
+
+
 # endregion
 # region find_autoempty
 def test_find_autoempty():
@@ -612,6 +658,104 @@ def test_build_report_no_stray_transclusion_or_assignment():
     r = rc.build_report(Counter({"A": 1}), ["c"], ["h"], {"Browse"}, {"p": ["角色"]})
     assert "{{Category redirect" not in r
     assert "[[Category:" not in r.replace("[[:Category:", "")
+
+
+# endregion
+
+
+# region 排除集合冲突优先级与受管边界
+def test_excluded_target_not_readded_and_converges():
+    """目标自身在自动清空集合：清除残留且不加回，首轮即收敛、次轮零保存。"""
+    mapping = {"Image Gallery": "图库"}
+    managed = {"Image Gallery", "图库"}
+    excluded = {"图库"}
+    text = "文字\n[[Category:图库]]\n[[en:Example]]\n"
+    new, added, removed, unmapped, init_missing = rc.compute_sync(
+        text, {"图库"}, ["Image Gallery"], mapping, managed, excluded, set()
+    )
+    assert new == "文字\n[[en:Example]]\n"
+    assert added == set() and removed == {"图库"}
+    assert new != text and unmapped == [] and init_missing == []
+    second = rc.compute_sync(
+        new, set(), ["Image Gallery"], mapping, managed, excluded, set()
+    )
+    assert second[0] is None
+
+
+def test_excluded_target_absent_emits_no_save():
+    mapping = {"Image Gallery": "图库"}
+    new = rc.compute_sync(
+        "文字\n[[en:Example]]\n",
+        set(),
+        ["Image Gallery"],
+        mapping,
+        {"Image Gallery", "图库"},
+        {"图库"},
+        set(),
+    )
+    assert new[0] is None and new[1] == set() and new[2] == set()
+
+
+def test_excluded_en_key_reader_nav_mapping_not_purged_zh_target():
+    """仅 en 键被排除：映射退为读者导航用，清 en 名残留但保留人工中文分类行。"""
+    mapping = {"Image Gallery": "图库"}
+    managed = {"Image Gallery", "图库"}
+    excluded = {"Image Gallery"}
+    text = "文字\n[[Category:Image Gallery]]\n[[Category:图库]]\n[[en:Example]]\n"
+    new, added, removed, *_ = rc.compute_sync(
+        text, {"图库"}, ["Image Gallery"], mapping, managed, excluded, set()
+    )
+    assert new == "文字\n[[Category:图库]]\n[[en:Example]]\n"
+    assert added == set() and removed == {"Image Gallery"}
+    assert (
+        rc.compute_sync(
+            new, {"图库"}, ["Image Gallery"], mapping, managed, excluded, set()
+        )[0]
+        is None
+    )
+
+
+def test_excluded_en_key_multiple_mappings_same_target_not_dropped():
+    """多 en 键映射同一目标：一条被排除不误删另一条有效映射仍受管的中文目标。"""
+    mapping = {"Image Gallery": "图库", "Other Gallery": "图库"}
+    managed = set(mapping) | set(mapping.values())
+    excluded = {"Image Gallery"}
+    text = "文字\n[[Category:图库]]\n[[en:Example]]\n"
+    # 另一条有效映射仍驱动目标写入与保留
+    new, added, removed, *_ = rc.compute_sync(
+        "文字\n[[en:Example]]\n",
+        set(),
+        ["Other Gallery", "Image Gallery"],
+        mapping,
+        managed,
+        excluded,
+        set(),
+    )
+    assert new == text and added == {"图库"} and removed == set()
+    assert (
+        rc.compute_sync(
+            text, {"图库"}, ["Other Gallery"], mapping, managed, excluded, set()
+        )[0]
+        is None
+    )
+
+
+def test_excluded_en_key_single_source_via_main_style_mapping():
+    """走 __main__ 式 managed 全量装配时，排除中文名残留清除与读者导航区分一致。"""
+    cats = {
+        "图库": "[[en:Category:Image Gallery]]",
+        "Image Gallery": "{{Category redirect|图库}}\n[[Category:自动清空分类]]",
+    }
+    mapping, _, _, conflicted = rc.build_mapping(cats)
+    managed = set(mapping) | set(mapping.values())
+    excluded = rc.find_autoempty(cats) | rc.TRACKING_CATEGORIES
+    assert excluded == {"Image Gallery"} | rc.TRACKING_CATEGORIES
+    src = "文字\n[[Category:Image Gallery]]\n[[Category:图库]]\n[[en:Example]]\n"
+    new, _, removed, *_ = rc.compute_sync(
+        src, {"图库"}, ["Image Gallery"], mapping, managed, excluded, set(), conflicted
+    )
+    assert new == "文字\n[[Category:图库]]\n[[en:Example]]\n"
+    assert removed == {"Image Gallery"}
 
 
 # endregion

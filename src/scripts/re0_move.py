@@ -21,6 +21,9 @@ isRedirectPage 是移动前的旧值，识别不了它，见 is_leftover）、�
 标题（Fandom 外部视频，见 is_external_video）、en 分类未单命中或属
 Disambiguations 的（规则 3，宁漏勿错）。
 
+移动时才发现页面受保护、标题被禁用、目标被占或源页已删，记录失败并继续
+本批其余页，批末非零退出。站点、认证及未知故障立即向外传播。
+
 子页后缀移动（/Image Gallery|Synopsis|Relationships → /图库|梗概|关系）的父页
 解析：父标题在 zh 已是指向中文名的重定向时，落到最终目标名下（目标冲突照常跳过）。
 page.move 默认 movesubpages=True，父页移动时其子页随之联动到半归一标题
@@ -37,10 +40,14 @@ import regex as re
 import pywikibot as pwb
 import pywikibot.config
 from pywikibot.exceptions import (
+    ArticleExistsConflictError,
     CircularRedirectError,
     InterwikiRedirectPageError,
     InvalidTitleError,
     IsNotRedirectPageError,
+    LockedPageError,
+    NoPageError,
+    TitleblacklistError,
 )
 
 # translation_* / p2st 定义在 user-fixes.py，由 pwb/pywikibot/fixes.py 末尾
@@ -54,6 +61,7 @@ from pywikibot.fixes import (
 )
 from pywikibot.page import BasePage
 from pywikibot.pagegenerators import GeneratorFactory
+from src.wiki_cli import script_args, zh_site
 from src.wiki_read import fetch_categories
 from src.wiki_text import en_title
 
@@ -291,7 +299,8 @@ class MoveBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
-        self.moved_sources: list[str] = []  # 本轮已移动的源标题（含模拟）
+        self.moved_sources: list[str] = []  # 本轮已移动（含模拟）的源标题
+        self.planned_targets: set[str] = set()  # 本轮已计划占用的规范目标标题
         self.pending: list[tuple[BasePage, str]] = []  # 待分类判定的 (页, en 标题)
 
     def _queue_prefix_candidate(self, page: BasePage, old: str) -> None:
@@ -323,10 +332,14 @@ class MoveBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
             if target.site != self.site or target.namespace() != page.namespace():
                 pwb.warning(f"SKIP（跨站或跨命名空间）: {old} -> {new}")
                 return
-            if target.exists() and not (
-                target.isRedirectPage()
-                and target.getRedirectTarget() == page
-                and len(list(target.revisions(total=2))) == 1
+            target_key = target.title()
+            if target_key in self.planned_targets or (
+                target.exists()
+                and not (
+                    target.isRedirectPage()
+                    and target.getRedirectTarget() == page
+                    and len(list(target.revisions(total=2))) == 1
+                )
             ):
                 pwb.warning(f"SKIP（目标已存在，需人工合并）: {old} -> {new}")
                 return
@@ -341,8 +354,19 @@ class MoveBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
         if pwb.config.simulate:
             pwb.info(f"[SIMULATE] {old} -> {new}")
         else:
-            page.move(new, reason=f"{reason}: {old} -> {new}", noredirect=False)
+            try:
+                page.move(new, summary=f"{reason}: {old} -> {new}", noredirect=False)
+            except (
+                ArticleExistsConflictError,
+                LockedPageError,
+                NoPageError,
+                TitleblacklistError,
+            ) as exc:
+                self.counter["failed"] += 1
+                pwb.error(f"移动失败: {old} -> {new}: {exc}")
+                return
         self.moved_sources.append(old)
+        self.planned_targets.add(target_key)
 
     def teardown(self) -> None:
         """前缀归位：批量取候选页 en 链接目标的分类（API 重定向跟随，en 站
@@ -362,10 +386,16 @@ class MoveBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
             self._do_move(page, f"{prefix}:{old}", "en 分类前缀归位")
 
 
-if __name__ == "__main__":
+def main() -> None:
     factory = GeneratorFactory()
-    factory.handle_args(pwb.handle_args())
-    bot = MoveBot(generator=factory.getCombinedGenerator(preload=True))
+    script_args(factory)
+    bot = MoveBot(site=zh_site(), generator=factory.getCombinedGenerator(preload=True))
     bot.run()
     if not bot.generator_completed:
         raise SystemExit(130)
+    if failed := bot.counter["failed"]:
+        raise SystemExit(f"{failed} 项移动失败")
+
+
+if __name__ == "__main__":
+    main()

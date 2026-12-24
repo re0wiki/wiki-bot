@@ -14,6 +14,7 @@ lt = load_module("llm_queue", "src/tools/llm_translate.py")
 WEEK = 7 * 86400
 REAL_EVALUATE = lt.evaluate_candidate
 REAL_GET_PAGE = lt.get_page
+REAL_NOUN_CLUES = lt.noun_clues
 
 
 @pytest.fixture
@@ -246,7 +247,7 @@ def test_noun_clues_failure_isolated_without_half_written_meta(
 
     def clues(body, conv, mapping):
         if "prose A " in body:
-            raise RuntimeError("search endpoint broken for A")
+            raise lt.CandidatePageError("search endpoint broken for A")
         return ["B clue"]
 
     monkeypatch.setattr(lt, "noun_clues", clues)
@@ -729,3 +730,79 @@ def test_real_get_json_long_retry_after_makes_single_request(monkeypatch):
     with pytest.raises(RuntimeError, match="429"):
         lt.api(lt.ZH_API, titles="X")
     assert len(calls) == 1 and calls[0]["User-Agent"]
+
+
+def test_noun_clues_http200_mediawiki_error_propagates_not_quarantined(
+    tmp_path, monkeypatch
+):
+    """真实 get_json 收到 HTTP 200 但 payload 含 error 时抛 RuntimeError，须整轮传播。"""
+    _, work, _ = _real_candidate_env(
+        tmp_path,
+        monkeypatch,
+        {"甲": _healthy_zh("EnA")},
+        {"EnA": "Zephyrion Quill fought here.\n" + _healthy_en("A")},
+        [{"title": "甲", "cold": "2020-01-01T00:00:00"}],
+    )
+    monkeypatch.setattr(lt, "noun_clues", REAL_NOUN_CLUES)
+    monkeypatch.setattr(lt.wiki_http, "_resume_after", 0.0)
+    monkeypatch.setattr(lt.wiki_http, "_last_start", float("-inf"))
+
+    def fake_get(url, params=None, headers=None, timeout=None):
+        return SimpleNamespace(
+            status_code=200,
+            headers={},
+            raise_for_status=lambda: None,
+            json=lambda: {"error": {"code": "badparams", "info": "search broken"}},
+        )
+
+    monkeypatch.setattr(lt.S, "get", fake_get)
+    with pytest.raises(RuntimeError, match="MediaWiki API 错误"):
+        lt.cmd_prepare()
+    assert "甲" not in lt._load_quarantine()
+    assert not list(work.glob("*.meta.json"))
+
+
+def test_noun_clues_assertion_error_propagates_not_quarantined(tmp_path, monkeypatch):
+    _, work, _ = _real_candidate_env(
+        tmp_path,
+        monkeypatch,
+        {"甲": _healthy_zh("EnA")},
+        {"EnA": _healthy_en("A")},
+        [{"title": "甲", "cold": "2020-01-01T00:00:00"}],
+    )
+    monkeypatch.setattr(
+        lt,
+        "noun_clues",
+        lambda *a: (_ for _ in ()).throw(AssertionError("clue code invariant")),
+    )
+    with pytest.raises(AssertionError, match="clue code invariant"):
+        lt.cmd_prepare()
+    assert "甲" not in lt._load_quarantine()
+    assert not list(work.glob("*.meta.json"))
+
+
+def test_auto_skip_missing_en_keeps_forced_requeue_on_stamp_baseline_error(
+    tmp_path, monkeypatch
+):
+    zh_no_en = "{{Init}}\n旧稿正文，没有英文源链接。\n"
+    _real_candidate_env(
+        tmp_path,
+        monkeypatch,
+        {"无源": zh_no_en},
+        {},
+        [{"title": "无源", "cold": "2020-01-01"}],
+    )
+    lt.cmd_requeue("无源")
+    item = {"title": "无源", "cold": "2020-01-01"}
+
+    def bump_baseline(*a, **k):
+        raise lt.StampBaselineError("zh 基线已变化")
+
+    monkeypatch.setattr(lt, "stamp_page", bump_baseline)
+    assert lt.evaluate_candidate(item) is None
+    assert "无源" in lt._load_requeue(), "打标基线竞争失败时不得消费强制重备请求"
+
+    monkeypatch.setattr(lt, "stamp_page", lambda *a, **k: None)
+    item2 = {"title": "无源", "cold": "2020-01-01"}
+    assert lt.evaluate_candidate(item2) is None
+    assert "无源" not in lt._load_requeue(), "打标成功后才消费强制重备请求"

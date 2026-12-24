@@ -1,5 +1,6 @@
 """NekoQuote 共享状态：全链待完成标记、跨进程锁与原子 JSON 写入。"""
 
+import json
 import os
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -11,7 +12,14 @@ from src.atomic_json import write_json
 from . import DATA
 from .publication import recover
 
-__all__ = ["PENDING", "clear_pending", "mark_pending", "state_lock", "write_json"]
+__all__ = [
+    "PENDING",
+    "clear_pending",
+    "mark_pending",
+    "pending_ids",
+    "state_lock",
+    "write_json",
+]
 
 PENDING = DATA / "chain_pending.json"
 
@@ -23,6 +31,23 @@ def mark_pending(path: Path = PENDING, info: dict | None = None) -> None:
 
 def clear_pending(path: Path = PENDING) -> None:
     path.unlink(missing_ok=True)
+
+
+def pending_ids(path: Path = PENDING) -> set[str]:
+    """读取标记中确证携带的新推 ID；旧版空文件或 ``{}`` 无确证 ID，返回空集。"""
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return set()
+    if not raw.strip():
+        return set()
+    try:
+        info = json.loads(raw)
+    except json.JSONDecodeError:
+        return set()
+    if not isinstance(info, dict) or not isinstance(info.get("ids"), list):
+        return set()
+    return {x for x in info["ids"] if isinstance(x, str) and x.isdigit()}
 
 
 @contextmanager

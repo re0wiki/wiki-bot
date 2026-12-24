@@ -1,7 +1,9 @@
 """NekoQuote 月表部署的三方基线与失败恢复（离线，不触 wiki）。"""
 
+import json
 import runpy
 import sys
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,6 +14,8 @@ from pywikibot.exceptions import EditConflictError, PageCreatedConflictError
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 import src.nekoquote as pkg
+from src.nekoquote import bootstrap, build, verify_rt
+from src.tools.audit_translation_log import _build_replay
 
 MONTH = "Module:NekoQuote/2026-01"
 DOC = MONTH + "/doc"
@@ -127,7 +131,7 @@ def run_deploy(
 
     # 本夹具为单月部署场景，使用可区分的纯文本；真实 Lua 校验在全链测试覆盖。
     monkeypatch.setattr(bootstrap, "needed", lambda: False)
-    monkeypatch.setattr(verify_rt, "main", lambda: 0)
+    monkeypatch.setattr(verify_rt, "main", lambda *a, **k: 0)
     monkeypatch.setattr(sys, "argv", ["deploy"])
     monkeypatch.delitem(sys.modules, "src.nekoquote.deploy", raising=False)
     try:
@@ -283,16 +287,19 @@ def test_independent_readback_mismatch_fails_without_updating_baseline(
 
 
 def run_months_deploy(monkeypatch, data: Path, wiki: dict, behavior: dict):
-    from src.nekoquote import deploy
+    from src.nekoquote import bootstrap, deploy, verify_rt
 
     harness = FakeWiki(wiki, behavior)
     monkeypatch.setattr(deploy, "DATA", data)
+    monkeypatch.setattr(verify_rt, "DATA", data)
+    monkeypatch.setattr(bootstrap, "needed", lambda: False)
     monkeypatch.setattr(pwb, "Site", lambda *args: FakeSite())
     monkeypatch.setattr(pwb, "Page", lambda site, title: harness.page(title))
     return deploy.main(), wiki, harness.saved
 
 
 def test_partial_months_then_new_push_same_month_deploys_cleanly(monkeypatch, tmp_path):
+    monkeypatch.setattr(verify_rt, "main", lambda *a, **k: 0)
     m1, m2 = "Module:NekoQuote/2026-01", "Module:NekoQuote/2026-02"
     d1, d2 = m1 + "/doc", m2 + "/doc"
     data = tmp_path / "data"
@@ -351,6 +358,7 @@ def test_main_module_update_saves_and_reads_back(monkeypatch, tmp_path):
 def test_partial_deploy_does_not_overwrite_human_edit_on_pending_month(
     monkeypatch, tmp_path
 ):
+    monkeypatch.setattr(verify_rt, "main", lambda *a, **k: 0)
     m1, m2 = "Module:NekoQuote/2026-01", "Module:NekoQuote/2026-02"
     data = tmp_path / "data"
     (data / "lua").mkdir(parents=True)
@@ -379,3 +387,189 @@ def test_partial_deploy_does_not_overwrite_human_edit_on_pending_month(
     assert (data / "lua_live" / "2026-01.lua").read_text(
         encoding="utf-8"
     ) == "BASE1+T1\n"
+
+
+def test_deploy_auto_aligns_rule_t_without_overwrite_or_rebound(monkeypatch, tmp_path):
+    tid, tid2 = "2105311705297846272", "2105311705297846273"
+    title = "Module:NekoQuote/2026-10"
+    data = tmp_path / "data"
+    (data / "lua_base").mkdir(parents=True)
+    (data / "lua_base/2026-09.lua").write_text(
+        build.emit_table([{"fields": [("src", '"', "2026-09-01 基线")]}]),
+        encoding="utf-8",
+    )
+    (data / "tweets.json").write_text(
+        json.dumps({tid: {"text": "原文", "author": "nezumiironyanko"}}),
+        encoding="utf-8",
+    )
+    (data / "zh.json").write_text(
+        json.dumps({tid: {"zh": "贝阿托莉丝", "provider": "kimi", "model": "K3"}}),
+        encoding="utf-8",
+    )
+    build.main(data)
+    (data / "lua_live").mkdir()
+    for p in (data / "lua").glob("*.lua"):
+        (data / "lua_live" / p.name).write_bytes(p.read_bytes())
+    bootstrap.write_complete(data / "lua_base", data / "lua_base.complete")
+
+    wiki = {
+        "Module:NekoQuote": build.MAIN.rstrip("\n"),
+        title: (data / "lua/2026-10.lua").read_text(encoding="utf-8").rstrip("\n"),
+        title + "/doc": "{{NekoQuoteDoc}}",
+    }
+    # 线上 t 被常驻 fix:translation 归一，随后同月来新推。
+    wiki[title] = _build_replay(Counter())(wiki[title])
+    assert 't = "碧翠丝"' in wiki[title]
+    tw = json.loads((data / "tweets.json").read_text(encoding="utf-8"))
+    tw[tid2] = {"text": "新推原文", "author": "nezumiironyanko"}
+    (data / "tweets.json").write_text(json.dumps(tw), encoding="utf-8")
+    (data / "zh.json").write_text(
+        json.dumps(
+            {
+                tid: {"zh": "贝阿托莉丝", "provider": "kimi", "model": "K3"},
+                tid2: {"zh": "新推译文", "provider": "kimi", "model": "K3"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    build.main(data)
+    monkeypatch.setattr(pkg, "DATA", data)
+    monkeypatch.setattr(bootstrap, "DATA", data)
+    monkeypatch.setattr(bootstrap, "BASE", data / "lua_base")
+    monkeypatch.setattr(bootstrap, "COMPLETE", data / "lua_base.complete")
+    monkeypatch.setattr(verify_rt, "DATA", data)
+    assert verify_rt.main() == 0
+
+    code, wiki, _ = run_months_deploy(monkeypatch, data, wiki, {})
+    assert code == 0
+    assert 't = "碧翠丝"' in wiki[title]
+    assert "新推译文" in wiki[title]
+    zh = json.loads((data / "zh.json").read_text(encoding="utf-8"))
+    assert zh[tid] == {
+        "zh": "碧翠丝",
+        "provider": "kimi",
+        "model": "K3",
+    }
+    # 再次构建不还原成旧译名，也不再有待部署差异。
+    build.main(data)
+    assert (data / "lua/2026-10.lua").read_text(encoding="utf-8") == (
+        data / "lua_live/2026-10.lua"
+    ).read_text(encoding="utf-8")
+    assert bootstrap.needed() is False
+
+
+def test_deploy_rule_align_rejects_human_edit_mixed_with_normalization(
+    monkeypatch, tmp_path
+):
+    tid = "2105311705297846272"
+    title = "Module:NekoQuote/2026-10"
+    data = tmp_path / "data"
+    (data / "lua_base").mkdir(parents=True)
+    (data / "lua_base/2026-09.lua").write_text(
+        build.emit_table([{"fields": [("src", '"', "2026-09-01 基线")]}]),
+        encoding="utf-8",
+    )
+    (data / "tweets.json").write_text(
+        json.dumps({tid: {"text": "原文", "author": "nezumiironyanko"}}),
+        encoding="utf-8",
+    )
+    (data / "zh.json").write_text(
+        json.dumps({tid: {"zh": "贝阿托莉丝", "provider": "kimi", "model": "K3"}}),
+        encoding="utf-8",
+    )
+    build.main(data)
+    (data / "lua_live").mkdir()
+    for p in (data / "lua").glob("*.lua"):
+        (data / "lua_live" / p.name).write_bytes(p.read_bytes())
+
+    live_raw = (data / "lua/2026-10.lua").read_text(encoding="utf-8")
+    mixed = _build_replay(Counter())(live_raw).replace("原文", "人工偷改原文")
+    # 同月新推使本地 lua 与 lua_live 产生差异，进入三方比对分支。
+    tw = {tid: {"text": "原文", "author": "nezumiironyanko"}}
+    tw["2105311705297846273"] = {
+        "text": "新推",
+        "author": "nezumiironyanko",
+    }
+    (data / "tweets.json").write_text(json.dumps(tw), encoding="utf-8")
+    build.main(data)
+    wiki = {
+        "Module:NekoQuote": build.MAIN.rstrip("\n"),
+        title: mixed.rstrip("\n"),
+        title + "/doc": "{{NekoQuoteDoc}}",
+    }
+    old_zh = (data / "zh.json").read_bytes()
+    code, wiki_after, saved = run_months_deploy(monkeypatch, data, wiki, {})
+    assert code == 1
+    assert wiki_after[title] == mixed.rstrip("\n")
+    assert title not in saved
+    assert (data / "zh.json").read_bytes() == old_zh
+    assert (data / "lua_live/2026-10.lua").read_text(encoding="utf-8") == live_raw
+
+
+def test_deploy_rule_align_base_entry_and_doc_failure_recovery(monkeypatch, tmp_path):
+    tid2 = "2105311705297846273"
+    title = "Module:NekoQuote/2026-10"
+    doc = title + "/doc"
+    data = tmp_path / "data"
+    (data / "lua_base").mkdir(parents=True)
+    base_text = build.emit_table(
+        [
+            {
+                "fields": [
+                    ("src", '"', "2026-10-01 [基线]"),
+                    ("jt", '"', "ベアトリス"),
+                    ("t", '"', "贝阿托莉丝"),
+                ]
+            }
+        ]
+    )
+    (data / "lua_base/2026-10.lua").write_text(base_text, encoding="utf-8")
+    (data / "tweets.json").write_text("{}", encoding="utf-8")
+    (data / "zh.json").write_text("{}", encoding="utf-8")
+    build.main(data)
+    (data / "lua_live").mkdir()
+    for p in (data / "lua").glob("*.lua"):
+        (data / "lua_live" / p.name).write_bytes(p.read_bytes())
+    bootstrap.write_complete(data / "lua_base", data / "lua_base.complete")
+
+    online0 = build.emit_table(
+        [
+            {
+                "fields": [
+                    ("src", '"', "2026-10-01 [基线]"),
+                    ("jt", '"', "ベアトリス"),
+                    ("t", '"', "贝阿托莉丝"),
+                ]
+            }
+        ]
+    ).rstrip("\n")
+    wiki = {
+        "Module:NekoQuote": build.MAIN.rstrip("\n"),
+        title: _build_replay(Counter())(online0).rstrip("\n"),
+        doc: "说明",
+    }
+    (data / "tweets.json").write_text(
+        json.dumps({tid2: {"text": "新推原文", "author": "nezumiironyanko"}}),
+        encoding="utf-8",
+    )
+    build.main(data)
+    monkeypatch.setattr(pkg, "DATA", data)
+    monkeypatch.setattr(bootstrap, "DATA", data)
+    monkeypatch.setattr(bootstrap, "BASE", data / "lua_base")
+    monkeypatch.setattr(bootstrap, "COMPLETE", data / "lua_base.complete")
+
+    # 月表已随对齐重建并保存成功，但 /doc 注入失败一次：重试仍须收敛。
+    behavior = {"fail_titles_once": {doc: RuntimeError("doc outage")}}
+    with pytest.raises(RuntimeError, match="doc outage"):
+        run_months_deploy(monkeypatch, data, wiki, behavior)
+    assert "贝阿托莉丝" not in wiki[title] and "碧翠丝" in wiki[title]
+
+    assert (data / "lua_live/2026-10.lua").read_text(encoding="utf-8") == base_text
+    code, wiki_after, _ = run_months_deploy(monkeypatch, data, wiki, behavior)
+    assert code == 0
+    assert "碧翠丝" in wiki_after[title]
+    assert (data / "lua_live/2026-10.lua").read_bytes() == (
+        data / "lua/2026-10.lua"
+    ).read_bytes()
+    assert "碧翠丝" in (data / "lua_base/2026-10.lua").read_text(encoding="utf-8")
+    assert bootstrap.needed() is False

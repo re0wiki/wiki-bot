@@ -330,3 +330,83 @@ def test_fetch_quotes_only_empty_text_above_boundary_returns_none_newest():
     )
 
     assert fxtwitter.fetch_quotes(session, stop_id="100") == ({}, None)
+
+
+def test_fetch_quotes_check_ids_recovers_below_stop_id_only():
+    session = FakeSession(
+        [
+            page(
+                [
+                    status(400, "新", created=400),
+                    status(200, "补文", created=200),
+                    status(150, "非复查旧推", created=150),
+                    status(300, "水位", created=300),
+                ],
+                bottom="must-not-fetch",
+            )
+        ]
+    )
+
+    quotes, newest = fxtwitter.fetch_quotes(session, stop_id="300", check_ids=["200"])
+
+    assert quotes == {"400": "新", "200": "补文"}
+    assert newest == "400"
+    assert len(session.calls) == 1
+
+
+def test_fetch_quotes_check_ids_seen_empty_does_not_fetch_extra_pages():
+    empties = set()
+    session = FakeSession(
+        [
+            page(
+                [
+                    status(400, "新", created=400),
+                    status(350, "", created=350),
+                    status(300, "水位", created=300),
+                ],
+                bottom="must-not-fetch",
+            )
+        ]
+    )
+
+    quotes, newest = fxtwitter.fetch_quotes(
+        session, stop_id="300", check_ids=["350"], empty_ids=empties
+    )
+
+    assert quotes == {"400": "新"}
+    assert newest == "400"
+    assert empties == {"350"}
+    assert len(session.calls) == 1
+
+
+def test_fetch_quotes_missing_check_ids_accepts_natural_end_after_boundary():
+    session = FakeSession(
+        [
+            page(
+                [status(400, "新", created=400), status(300, "水位")],
+                bottom="older",
+            ),
+            null_cursor_page([status(250, "旧", created=250)]),
+        ]
+    )
+
+    quotes, newest = fxtwitter.fetch_quotes(session, stop_id="300", check_ids=["200"])
+
+    assert quotes == {"400": "新"}
+    assert newest == "400"
+    assert len(session.calls) == 2
+
+
+def test_fetch_quotes_missing_check_ids_stops_within_bounded_extra_pages():
+    responses = [
+        page([status(400, "新", created=400), status(300, "水位")], bottom="p0")
+    ]
+    for i in range(1, 20):
+        responses.append(page([status(290 - i, "旧", created=290 - i)], bottom=f"p{i}"))
+    session = FakeSession(responses)
+
+    quotes, newest = fxtwitter.fetch_quotes(session, stop_id="300", check_ids=["200"])
+
+    assert quotes == {"400": "新"}
+    assert newest == "400"
+    assert 2 <= len(session.calls) <= 10

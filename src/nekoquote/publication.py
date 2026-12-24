@@ -12,6 +12,7 @@ _TARGETS = frozenset(
         "lua_base.complete",
         "lua",
         "lua_live",
+        "deploy_receipts.json",
         "main.lua",
         "zh.json",
         "tweets.json",

@@ -13,7 +13,12 @@ version: 1.0.0
 ## 定制行为清单
 
 - 全库 `import re` → `import regex as re`（setup.py 除外）+ requirements.txt 加 regex：译名合并 alternation（1000+ 分支）靠 regex 的 trie 优化（stdlib re 逐位置顺序试探，167KB 页 8.9s → 0.03s）。regex 默认 VERSION0 与 re 行为对齐。
-- `replace.py`：`generate_summary` 支持 callable 替换的 `take_summary_pairs()` 协议——回读本页实际命中的（原文，目标）对并清空；合并 alternation 的编辑摘要打印真实转换（如 `-艾米莉亚 +爱蜜莉雅`）而非整条 pattern。
+- `replace.py`：`generate_summary` 用 callable 的 `take_summary_pairs()` 回读本页实际命中的（原文，目标）对并清空，摘要打印真实转换而非整条 pattern。逐页开始前丢弃因交互拒绝或无净改动遗留的命中，同页多轮替换之间不清空。跳页要识别各 fix 按自身正则选项编译的标题例外，任一规则可处理仍须进入正文处理。
+- `bot.py`：`handle_args(init_site=False)` 只解析全局参数，不隐式构造默认 Site；自定义脚本通过 `src/wiki_cli.py` 先校验目标和脚本参数。`_save_page` 即使允许跳过单页拒编，也要向外传播被 `OtherPageSaveError` 包装的站点异常，不能把服务端失败计作成功。见 `tests/test_wiki_cli.py`、`tests/test_fork_maintenance.py`。
+- `scripts/redirect.py`：`do` 沿多跳链遇到正文页的 `IsNotRedirectPageError` 是正常终点，需拉直原重定向并保留锚点及附文。`br -delete -always` 沿移动日志及现有跳转修复到同站同命名空间的有效终点；忽略章节判环。仅纯缺页移动链确认无可用目标、最后复核目标和源修订未变时自动删除；不因环、跨界、现存跳转失效或修复失败而删除。编辑同步确认、绑定基线并禁止重建。见 `tests/test_fork_redirect.py`。
+- `data/api/_requests.py`：`upload` 的传输异常、超时或非 JSON 回包不在请求层直接重发；非 JSON 403 保留明确拒绝信号，由调用方核对目标文件和服务端版本后处理。有效 API 错误（如 badtoken）的既有处理和普通查询重试不变。见 `tests/test_fork_maintenance.py`、`tests/test_image_upload.py`。
+- `scripts/interwiki.py`：`-async` 的串行写线程与取数并行；退出前逐笔核对保存结果。预建断点目录，逐行保存未处理和未确认的源标题，`-restore:all` 支持带数字的家族名。异常与中断保留断点（包括恢复时尚未读完的部分）并向外传播，只有正式成功才清理已恢复文件，模拟不改断点。见 `tests/test_fork_maintenance.py`。
+- `site/_apisite.py`：`movepage` 以页面的规范标题判同名、提交目标（不能按 `Namespace` 真值拼接，主空间对象也为真）。`missingtitle`、`titleblacklist-forbidden` 分别映射到源页 `NoPageError` 和目标页 `TitleblacklistError`，使 `re0_move` 区分单页失败和站点故障。见 `tests/test_move.py`。
 - `textlib.py`：`replaceExcept` 的快速路径（marker 为空且不 allowoverlap）合并排序异常区间，编辑后随 delta 平移，避免逐候选全文重扫。快慢路径都要拒绝与任一非空保护区部分重叠的匹配，即使起点在保护区外；跳过时不调用替换函数、不占 count。行为锚点测试在主仓 `tests/test_fork_replaceexcept.py`。
 - `textlib.py` + `fixes.py`：新增 `keep` 标签 = `<!--as-is-->...<!--/as-is-->` 注释对，textlib 加 regex，HTML/syntax/isbn/specialpages fixes 的 exceptions 里加 `keep` —— wiki 上可以用这对注释保护内容不被启用了 `keep` 的规则修改。注释零渲染、可行内使用，行内内容整词包裹即可（如 `<!--as-is-->精灵<!--/as-is-->`）。标记不配平时该区域失去保护（静默失效，扫描时可查配平）。
 - `fixes.py`：HTML fix 把 `<br>` 归一到不闭合形式（MediaWiki 渲染等价，不闭合是本 wiki 惯例）。

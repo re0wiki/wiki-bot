@@ -1,5 +1,6 @@
 """src/tools/series_nav_audit.py 的纯函数测试（不触碰 wiki）。"""
 
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -135,13 +136,55 @@ def test_iter_no_en_link_skipped():
 
 # region link_sets / self_entry_missing
 def test_link_sets_live_excludes_comments():
-    """活链接集剥除注释（占位暂存条目不算列出）；全量集含注释。"""
+    """活链接集只含可转置活链接；全量集含活链接与严格整行占位，不含普通说明注释。"""
     src = (
         "{{Tab\n|[[小说:1卷|1]]\n<!--|[[小说:2卷|2]]-->\n<!-- 说明 [[小说:3卷]] -->\n}}"
     )
     all_links, live = sna.link_sets(src)
-    assert all_links == {"小说:1卷", "小说:2卷", "小说:3卷"}
+    assert all_links == {"小说:1卷", "小说:2卷"}
     assert live == {"小说:1卷"}
+
+
+def test_link_sets_noinclude_and_strict_placeholder_semantics():
+    src = (
+        "{{Tab\n"
+        "|[[小说:1卷|1]]\n"
+        "<!--|[[小说:2卷|2]]-->\n"
+        "<!--暂未搬运--><!--|[[小说:4卷|4]]-->\n"
+        "<!-- 说明 [[小说:3卷]] -->\n"
+        "<noinclude>[[小说:90卷]]</noinclude>\n"
+        "<noinclude><!--|[[小说:91卷|91]]--></noinclude>\n"
+        "<noinclude/>\n"
+        "}}\n"
+    )
+    all_links, live = sna.link_sets(src)
+    assert live == {"小说:1卷"}
+    assert all_links == {"小说:1卷", "小说:2卷", "小说:4卷"}
+
+
+def test_link_sets_includeonly_and_onlyinclude_scope():
+    # 无 onlyinclude 时 includeonly 内链接/占位都会转置到引用页
+    src_inc = (
+        "<includeonly>{{Tab\n|[[小说:1卷|1]]\n<!--|[[小说:2卷|2]]-->\n}}</includeonly>\n"
+        "<noinclude>[[小说:90卷]]</noinclude>"
+    )
+    assert sna.link_sets(src_inc) == (
+        {"小说:1卷", "小说:2卷"},
+        {"小说:1卷"},
+    )
+    # 有 onlyinclude 时只有 onlyinclude 体内会转置；注释里的假 onlyinclude 不构成限制
+    src_only = (
+        "<onlyinclude><includeonly>{{Tab\n|[[小说:1卷|1]]\n"
+        "<!--|[[小说:2卷|2]]-->\n}}</includeonly></onlyinclude>\n"
+        "{{Tab\n|[[小说:95卷|95]]\n<!--|[[小说:96卷|96]]-->\n}}\n"
+        "<noinclude><!-- <onlyinclude> -->[[小说:90卷]]</noinclude>\n"
+    )
+    assert sna.link_sets(src_only) == (
+        {"小说:1卷", "小说:2卷"},
+        {"小说:1卷"},
+    )
+    fake_tag = "<!-- <onlyinclude> -->{{Tab\n|[[小说:1卷|1]]\n}}\n<onlyinclude/>"
+    assert sna.link_sets(fake_tag) == ({"小说:1卷"}, {"小说:1卷"})
 
 
 def test_self_entry_missing():
@@ -163,11 +206,18 @@ class FakeSite:
         self.redirs = dict(redirs or {})
         self.page_titles = list(page_titles) if page_titles is not None else list(store)
         self.broken_content = set(broken_content)
+        self.allpages_calls = []
 
     def allpages(self, namespace=0, **kwargs):
         assert namespace == 0
         assert kwargs.get("filterredir") is False
-        return [SimpleNamespace(title=lambda t=t: t) for t in self.page_titles]
+        self.allpages_calls.append(kwargs.get("prefix", ""))
+        prefix = kwargs.get("prefix") or ""
+        return [
+            SimpleNamespace(title=lambda t=t: t)
+            for t in self.page_titles
+            if t.startswith(prefix)
+        ]
 
     def simple_request(self, **kwargs):
         assert kwargs["action"] == "query"
@@ -415,3 +465,302 @@ def test_check_splits_cross_work_and_duplicate_part_mismatch():
     sg2 = {"Y": {"前篇": "Y前篇", "（前篇）": "Y（前篇）"}}
     mismatches2, _ = sna.check_splits(site, pages2, sg2)
     assert len(mismatches2) == 1
+
+
+def test_tab_call_template_and_chinese_namespace_forms():
+    texts = {
+        "小说:A": "{{Init}}\n{{Tab/LN}}\n正文",
+        "小说:B": "{{Init}}\n{{Template:Tab/LN}}\n正文",
+        "小说:C": "{{Init}}\n{{模板:Tab/LN}}\n{{ template : Tab/Anime S1 |x=1}}\n",
+        "小说:D": "<!-- {{Tab/Fake}} -->\n{{模板:Tab/Real}}\n<nowiki>{{Template:Tab/No}}</nowiki>",
+    }
+    site = FakeSite(texts)
+    pages, _, _ = sna.scan_zh(site)
+    assert pages["小说:A"]["tabs"] == {"LN"}
+    assert pages["小说:B"]["tabs"] == {"LN"}
+    assert pages["小说:C"]["tabs"] == {"LN", "Anime S1"}
+    assert pages["小说:D"]["tabs"] == {"Real"}
+    for form in ("LN", "Tab/LN", "Template:Tab/LN", "模板:Tab/LN"):
+        assert sna.tab_template_title(form) == "Template:Tab/LN"
+
+
+def test_check_splits_parts_above_4_and_redirect_gaps():
+    # Part 3、4 已合并重定向（序号有空洞），en 现存独立 Part 页为 1、2、6
+    store = {
+        "Work Part 1": "p1",
+        "Work Part 2": "p2",
+        "Work Part 6": "p6",
+    }
+    redirs = {"Work Part 3": "Work Part 2", "Work Part 4": "Work Part 6"}
+    site = FakeSite(store, redirs=redirs, page_titles=[*store, *redirs])
+    pages = {
+        "W前篇": {"en": "Work Part 1", "tabs": set()},
+        "W中篇": {"en": "Work Part 2", "tabs": set()},
+        "W后篇": {"en": "Work Part 6", "tabs": set()},
+    }
+    sg = {"W": {"前篇": "W前篇", "中篇": "W中篇", "后篇": "W后篇"}}
+    mismatches, n_groups = sna.check_splits(site, pages, sg)
+    assert n_groups == 1 and mismatches == []
+    # 走前缀枚举而非全空间扫描，也不硬编码只查 Part 1..4
+    assert site.allpages_calls and all(
+        p.startswith("Work Part") for p in site.allpages_calls
+    )
+
+
+def test_check_splits_counts_five_parts_not_capped_at_four():
+    store = {f"Five Part {i}": "x" for i in range(1, 6)}
+    site = FakeSite(store)
+    pages = {
+        "F前篇": {"en": "Five Part 1", "tabs": set()},
+        "F后篇": {"en": "Five Part 5", "tabs": set()},
+    }
+    sg = {"F": {"前篇": "F前篇", "后篇": "F后篇"}}
+    mismatches, _ = sna.check_splits(site, pages, sg)
+    assert mismatches and any("en 拆 5 篇" in p for _, ps in mismatches for p in ps)
+
+
+def test_classify_coverage_placeholder_vs_noinclude_and_note():
+    pages = {
+        "小说:44卷": {"en": "Vol 44", "tabs": {"LN"}},
+        "小说:45卷": {"en": "Vol 45", "tabs": {"LN"}},
+    }
+    checks = [
+        {
+            "zh_page": "小说:44卷",
+            "direction": "next",
+            "en_target": "Vol 45",
+            "zh_target": "小说:45卷",
+            "en_redlink": False,
+        }
+    ]
+    # 合法整行占位计入覆盖，但不算活链接（自身条目仍需补齐/激活）
+    ph = "{{Tab\n|[[小说:44卷|44]]\n<!--|[[小说:45卷|45]]-->\n}}"
+    all_l, live_l = sna.link_sets(ph)
+    covered, _, _, uncovered = sna.classify_checks(pages, checks, {"LN": all_l})
+    assert len(covered) == 1 and not uncovered and live_l == {"小说:44卷"}
+    assert sna.self_entry_missing(pages, {"LN": live_l}) == ["小说:45卷"]
+
+    for hidden in (
+        "{{Tab\n|[[小说:44卷|44]]\n}}\n<noinclude>[[小说:45卷]]</noinclude>",
+        "{{Tab\n|[[小说:44卷|44]]\n<noinclude><!--|[[小说:45卷|45]]--></noinclude>\n}}",
+        "{{Tab\n|[[小说:44卷|44]]\n}}\n<!-- 说明 [[小说:45卷]] -->",
+    ):
+        all_l, live_l = sna.link_sets(hidden)
+        _, _, _, uncovered = sna.classify_checks(pages, checks, {"LN": all_l})
+        assert (
+            len(uncovered) == 1 and uncovered[0][1] == "目标不在 Tab 链接集（含两跳）"
+        )
+        assert sna.self_entry_missing(pages, {"LN": live_l}) == ["小说:45卷"]
+
+
+class _TsFakePage:
+    def __init__(self, wiki, title):
+        self._wiki = wiki
+        self._title = title
+        self.text = wiki["texts"].get(title, "")
+        self.latest_revision = SimpleNamespace(revid=41)
+
+    def exists(self):
+        return self._title in self._wiki["texts"]
+
+    def save(self, summary="", bot=True, **kwargs):
+        if self.exists():
+            assert kwargs == {"baserevid": 41, "nocreate": True}
+        else:
+            assert kwargs == {"createonly": True}
+        self._wiki["saves"].append((self._title, self.text))
+        self._wiki["texts"][self._title] = self.text
+
+
+def _setup_ts_fake(monkeypatch, zh_texts, en_texts, redirs=None):
+    ts = load_module("re0_tab_sync", "src/scripts/re0_tab_sync.py")
+    main_titles = [
+        t
+        for t in zh_texts
+        if not t.startswith(("Template:", "User:", "Category:", "File:"))
+    ]
+    zh_site = FakeSite(zh_texts, redirs=redirs, page_titles=main_titles)
+    # zh_site.store 是拷贝，写入直接落到 store 才能让后续查询读到最新文本
+    wiki = {"texts": zh_site.store, "saves": []}
+    en_site = FakeSite(en_texts, page_titles=list(en_texts))
+    fake_pwb = SimpleNamespace(
+        Page=lambda s, title: _TsFakePage(wiki, title),
+        Site=lambda lang=None, *a, **k: en_site if lang == "en" else zh_site,
+        info=lambda *a, **k: None,
+        warning=lambda *a, **k: None,
+    )
+    monkeypatch.setattr(ts, "script_args", lambda: False)
+    monkeypatch.setattr(ts, "zh_site", lambda: zh_site)
+    monkeypatch.setattr(ts, "pwb", fake_pwb)
+    monkeypatch.setattr(ts, "config", SimpleNamespace(simulate=False))
+    return ts, wiki
+
+
+@pytest.mark.parametrize(
+    "tab_src,hidden_piece",
+    [
+        (
+            "{{Tab\n|[[小说:44卷|44]]\n}}\n<noinclude>[[小说:45卷]]</noinclude>",
+            "<noinclude>[[小说:45卷]]</noinclude>",
+        ),
+        (
+            "{{Tab\n|[[小说:44卷|44]]\n<noinclude>[[小说:45卷]]</noinclude>\n}}",
+            "<noinclude>[[小说:45卷]]</noinclude>",
+        ),
+        (
+            "{{Tab\n|[[小说:44卷|44]]\n}}\n<noinclude><!--|[[小说:45卷|45]]--></noinclude>",
+            "<noinclude><!--|[[小说:45卷|45]]--></noinclude>",
+        ),
+        (
+            "{{Tab\n|[[小说:44卷|44]]\n}}\n<!-- 说明 [[小说:45卷]] -->",
+            "<!-- 说明 [[小说:45卷]] -->",
+        ),
+    ],
+)
+def test_e2e_invisible_only_target_becomes_live_and_second_run_zero_saves(
+    monkeypatch, tab_src, hidden_piece
+):
+    zh_texts = {
+        "小说:44卷": "{{Init}}\n{{Tab/LN}}\n[[en:Vol 44]]\n正文",
+        "小说:45卷": "{{Init}}\n{{Tab/LN}}\n[[en:Vol 45]]\n正文",
+        "Template:Tab/LN": tab_src,
+    }
+    en_texts = {
+        "Vol 44": "{{Infobox book\n|next = [[Vol 45]]\n}}",
+        "Vol 45": "{{Infobox book\n|previous = [[Vol 44]]\n}}",
+    }
+    ts, wiki = _setup_ts_fake(monkeypatch, zh_texts, en_texts)
+    ts.main()
+
+    saved = wiki["texts"]["Template:Tab/LN"]
+    # 跨模块一致：审计 link_sets 与 tab_sync 写入结果都认为 45 已是可转置活链接
+    assert "小说:45卷" in sna.link_sets(saved)[1]
+    assert "小说:45卷" in ts.link_sets(saved)[1]
+    assert hidden_piece in saved  # 隐藏区/说明注释本身未被激活或篡改
+    outside_noinclude = re.sub(
+        r"<noinclude>.*?</noinclude>", "", saved, flags=re.DOTALL
+    )
+    assert "|[[小说:45卷|45]]" in outside_noinclude
+    assert not sna.self_entry_missing(
+        {"小说:44卷": {"tabs": {"LN"}}, "小说:45卷": {"tabs": {"LN"}}},
+        {"LN": sna.link_sets(saved)[1]},
+    )
+    report = wiki["texts"][ts.REPORT_PAGE]
+    assert "== 未覆盖与未写入遗留 ==\n（无）" in report
+
+    wiki["saves"].clear()
+    ts.main()
+    assert wiki["saves"] == []
+
+
+def test_e2e_note_comment_inside_block_reported_not_silently_covered(monkeypatch):
+    tab_src = "{{Tab\n|[[小说:44卷|44]]\n<!-- 说明 [[小说:45卷]] -->\n}}"
+    zh_texts = {
+        "小说:44卷": "{{Init}}\n{{Tab/LN}}\n[[en:Vol 44]]\n正文",
+        "小说:45卷": "{{Init}}\n{{Tab/LN}}\n[[en:Vol 45]]\n正文",
+        "Template:Tab/LN": tab_src,
+    }
+    en_texts = {
+        "Vol 44": "{{Infobox book\n|next = [[Vol 45]]\n}}",
+        "Vol 45": "{{Infobox book\n|previous = [[Vol 44]]\n}}",
+    }
+    ts, wiki = _setup_ts_fake(monkeypatch, zh_texts, en_texts)
+    ts.main()
+    # 块内含说明注释：机械插入保守拒绝，但不得冒充已覆盖/已修好
+    assert wiki["texts"]["Template:Tab/LN"] == tab_src
+    report = wiki["texts"][ts.REPORT_PAGE]
+    assert (
+        "小说:45卷" in report and "（无）" not in report.split("== 拆分对应失配 ==")[0]
+    )
+    assert sna.self_entry_missing(
+        {"小说:45卷": {"tabs": {"LN"}}}, {"LN": sna.link_sets(tab_src)[1]}
+    ) == ["小说:45卷"]
+
+    # 报告已稳定、模板零写入：第二次运行完全不写（含报告页）
+    wiki["saves"].clear()
+    ts.main()
+    assert wiki["saves"] == []
+
+
+def test_e2e_onlyinclude_activation_and_noinclude_placeholder_kept(monkeypatch):
+    tab_src = (
+        "<onlyinclude>{{Tab\n|[[小说:44卷|44]]\n<!--|[[小说:45卷|45]]-->\n}}</onlyinclude>\n"
+        "<noinclude><!--|[[小说:46卷|46]]-->[[Category:分页模板]]</noinclude>\n"
+        "{{Tab\n<!--|[[小说:47卷|47]]-->\n}}"
+    )
+    zh_texts = {
+        "小说:44卷": "{{Init}}\n{{Tab/LN}}\n正文",
+        "小说:45卷": "正文",
+        "小说:46卷": "正文",
+        "小说:47卷": "正文",
+        "Template:Tab/LN": tab_src,
+    }
+    ts, wiki = _setup_ts_fake(monkeypatch, zh_texts, {})
+    ts.main()
+    saved = wiki["texts"]["Template:Tab/LN"]
+    only_part = saved.split("</onlyinclude>")[0]
+    assert "|[[小说:45卷|45]]" in only_part and "<!--|[[小说:45卷" not in only_part
+    assert "<noinclude><!--|[[小说:46卷|46]]-->" in saved
+    assert "<!--|[[小说:47卷|47]]-->" in saved
+    report = wiki["texts"][ts.REPORT_PAGE]
+    assert "待激活占位目标" not in report
+    assert "== 未覆盖与未写入遗留 ==\n（无）" in report
+
+    wiki["saves"].clear()
+    ts.main()
+    assert wiki["saves"] == []
+
+
+def test_e2e_anchor_only_in_noinclude_never_inserts_into_noinclude(monkeypatch):
+    tab_src = (
+        "{{Tab\n|[[小说:43卷|43]]\n<noinclude>\n|[[小说:44卷|44]]\n</noinclude>\n}}\n"
+    )
+    zh_texts = {
+        "小说:43卷": "正文",
+        "小说:44卷": "{{Init}}\n{{Tab/LN}}\n[[en:Vol 44]]\n正文",
+        "小说:45卷": "{{Init}}\n{{Tab/LN}}\n[[en:Vol 45]]\n正文",
+        "Template:Tab/LN": tab_src,
+    }
+    en_texts = {
+        "Vol 44": "{{Infobox book\n|next = [[Vol 45]]\n}}",
+        "Vol 45": "{{Infobox book\n|previous = [[Vol 44]]\n}}",
+    }
+    ts, wiki = _setup_ts_fake(monkeypatch, zh_texts, en_texts)
+    ts.main()
+    # 锚 44 仅在 noinclude 内：模板不被写入，报告明确列出遗留
+    assert wiki["texts"]["Template:Tab/LN"] == tab_src
+    assert "小说:44卷" in wiki["texts"][ts.REPORT_PAGE]
+    assert "小说:45卷" in wiki["texts"][ts.REPORT_PAGE]
+
+    wiki["saves"].clear()
+    ts.main()
+    assert wiki["saves"] == []
+
+
+def test_cross_module_placeholder_and_live_semantics_agree():
+    ts = load_module("re0_tab_sync", "src/scripts/re0_tab_sync.py")
+    src = (
+        "<!-- 说明 [[小说:90卷]] 与假 <onlyinclude> -->\r\n"
+        "{{Tab\r\n"
+        "|[[小说:1卷|1]]\r\n"
+        "<!--暂未搬运--><!--|[[小说:2卷|2]]-->\r\n"
+        "<noinclude><!--|[[小说:3卷|3]]-->[[小说:4卷]]</noinclude>\r\n"
+        "}}\r\n"
+        "<includeonly><!--|[[小说:5卷|5]]--></includeonly>\r\n"
+    )
+    assert sna.link_sets(src) == ts.link_sets(src)
+    all_l, live = sna.link_sets(src)
+    assert live == {"小说:1卷"}
+    assert all_l == {"小说:1卷", "小说:2卷", "小说:5卷"}
+    sna_ph = [m.group(0) for m in sna.placeholder_matches(src)]
+    ts_ph = [m.group(0) for m in ts._placeholder_matches(src)]
+    assert sna_ph == ts_ph
+    assert len(sna_ph) == 2  # 小说:2卷 与小说:5卷（小说:3卷 在 noinclude 内不算）
+    out, activated = ts.activate_placeholders(
+        src, {"小说:2卷": "小说:2卷", "小说:3卷": "小说:3卷", "小说:5卷": "小说:5卷"}
+    )
+    assert activated == ["小说:2卷", "小说:5卷"]
+    bare_lf_free = "\n" not in out.replace("\r\n", "")
+    assert out.count("\r\n") == src.count("\r\n") and bare_lf_free
+    assert "<!--|[[小说:3卷|3]]-->" in out  # noinclude 内占位保持原样
+    assert "小说:1卷" in sna.link_sets(out)[1] and "小说:2卷" in sna.link_sets(out)[1]

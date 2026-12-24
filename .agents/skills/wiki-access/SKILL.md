@@ -46,6 +46,7 @@ p.save(summary="编辑摘要", bot=False, minor=False)  # 手动编辑
 - **pywikibot ≥9.4 起 `save()` 默认 `bot=True, minor=True`**（None 选项已移除）——手动编辑不显式传 `bot=False, minor=False` 就会被标成 bot 小编辑，且 bot/minor 标记事后无法摘除（只能等滚出 recentchanges）。
 - 验证 bot flag 要查 `list=recentchanges`（rcprop=flags）；`usercontribs` 的 ucprop=flags **不返回 bot 键**（即使编辑带 bot flag），会漏报。
 - 用 `bot=` 代替已弃用的 `botflag=`。批量保存按需处理 `pywikibot.exceptions.PageSaveRelatedError`（含 `EditConflictError`）；失败项必须可追踪，先核实当前修订再决定是否重试。
+- `main.py` 正式子任务与独立 LLM 发布、修正、打标共用 `src/wiki_write.py` 的写锁，覆盖同一检出，不覆盖其他检出或绕过调度器的脚本。LLM 新修订回读还核对父修订；不符时核查被覆盖的中间版本，不能当成已回滚。
 - **baserevid 冲突验证必须用不同账号的修订**：MediaWiki 会抑制同一账号的自我编辑冲突（2026-10-26 沙盒实证：同账号持旧 baserevid 仍可保存；改用最近编辑者为另一账号的 Sandbox 后，旧 baserevid + basetimestamp 正确返回 `EditConflictError`）。构造反例时先核对 `latest_revision.user`，不能用 bot 自己连续两次编辑充当并发用户。
 
 ## 生成器（pagegenerators）
@@ -117,7 +118,9 @@ site.expand_text("{{NUMBEROFPAGES}}", title="任意页名")
 
 Fandom 外部视频是 `mime=video/youtube` 的无扩展名伪文件页，文件实体只有缩略图，播放走 YouTube embed，不能当普通图片上传。`src/scripts/re0_image.py` 的 `fetch_video_ids`、`fresh_csrf`、`import_videos` 是现有实现。它使用 Special:NewFiles「添加视频」调用的内部端点 `wikia.php`（`Fandom\Video\IngestionController` 的 `uploadVideo`），不是公开 API。不要把直接调用导入函数当成模拟操作。
 
-`fetch_video_ids(site, titles)` 返回 `(ids, errors)`；`import_videos` 按 `videoId` 去重并返回失败数。en 个别元数据缺失不阻止其他项，zh 清单有缺口时暂停新投递。POST 前先记入 `.cache/re0_image_pending_videos.json`；独立回读确认同 ID 后核销，明确失败才允许另次投递。超时、进程中断或结果不明时，先核对 zh 文件清单与 `imageinfo`，未确认前不删记录、不重投。图片传递绑定的 `(FilePage, 独占路径)`，不用净化后的文件名重新定位原图。
+同名视频也查 ID。同 ID 跳过，异 ID 或非视频占名记为冲突；不覆盖、不因标题冲突强投 `-2`。
+
+`fetch_video_ids(site, titles)` 返回 `(ids, errors)`；`import_videos` 按 `videoId` 去重并返回失败数。en 个别元数据缺失不阻止其他项，zh 清单有缺口时暂停新投递。POST 前先记入 `.cache/re0_image_pending_videos.json`；独立回读确认同 ID 后核销，明确失败才允许另次投递。超时、进程中断或结果不明时，先核对 zh 文件清单与 `imageinfo`，未确认前不删记录、不重投。图片和视频正式投递前均核对目标站和实际登录身份。图片传递绑定的 `(FilePage, 独占路径)`，不用净化后的文件名重新定位原图。
 
 实测要点（2026-09-11）：
 
@@ -143,8 +146,11 @@ Fandom 外部视频是 `mime=video/youtube` 的无扩展名伪文件页，文件
   时 images 可能返回旧版。实现见 `re0_image.download_original()`。
 - 保留 SHA-1 校验。CDN 可能剥掉 JPG 的 18 字节 JFIF APP0；按合法 JFIF 候选
   恢复后必须仍与 API 原始 SHA-1 完全一致才接受，未知候选继续失败，不放宽校验。
-- PNG 原图上传失败时，经 Pillow 无损重编码后重试（Cloudflare 可能对压缩字节
-  误报）。只处理 IHDR 位深为 8 的静态 PNG，重新解码核对 RGBA 像素及
+- 上传用显式 `File:` 加裸名构造目标，保留文件名内的冒号。核实实际站点、文件空间及规范名，
+  上传前用最新 `imageinfo` 对照 zh 清单版本；原图和兜底图分别独立回读核对各自的 SHA-1。
+  响应丢失但原图已落库时直接核销；结果不明、限流或目标已变时不盲目重发。
+- 原图明确被拒（含非 JSON 403）且回读确认线上仍未变时，才用 Pillow 无损重编码兜底。
+  只处理 IHDR 位深为 8 的静态 PNG，重新解码核对 RGBA 像素及
   sRGB/gAMA/DPI；其他位深与 APNG 响亮失败。输出使用同目录独占临时文件，
   原文件及同名候选均不被覆盖，但 zh 重编码文件的压缩字节与 SHA-1 可与 en
   不同。见 `re0_image.upload_one()`。
@@ -179,11 +185,13 @@ Fandom 外部视频是 `mime=video/youtube` 的无扩展名伪文件页，文件
 
 ## 译名批次对账
 
+模拟移动也按规范目标标题预报同批碰撞。正文中产出模板的译名不能进入内链目标或模板名，显示文字、参数值与纯文本译名仍可归一。月表 `jt`/`jq` 的单双引号和长括号字符串（含行内字段）须保持原文，`t`/`q` 归一后按 **nekoquote-incremental** 核对重放。
+
 `move` 跳过冲突不会阻止 `fix:translation` 改链。新标准名复用另一角色的旧名时，按日文原名核对本页、子页和短名重定向的最终指向，确认正文不会串人。对照 `MediaWiki:Conversiontable/zh-hant` 的键和值，检查新增重键和仍指向旧角色的转换；带上下文限制的别名不一定能更新裸键。
 
 检查 `/猫语` 的 `{{Q}}` 时，按 `Module:NekoQuote` 的任一参数子串匹配规则对比前后命中的条目，不能只比数量。完整译名更新后，其他参数可能仍是旧名片段，甚至命中别的角色。月表改动后按 **nekoquote-incremental** 回写。
 
-1. 在仓库根目录用 `terminal` 跑 `uv run python main.py move fix:translation -s`，将完整 stdout、stderr 合并保存为独占的 UTF-8 日志（先建日志目录，Bash 可用 `set -C` 禁止覆盖，再重定向 `> logs/dry.log 2>&1`；各阶段使用不同的新文件）。确认进程成功，独立检查移动清单、碰撞与跳过项。模拟移动不改变后续替换读到的标题。
+1. 在仓库根目录用 `terminal` 跑 `uv run python main.py move fix:translation -s`，将完整 stdout、stderr 合并保存为独占的 UTF-8 日志（先建日志目录，Bash 可用 `set -C` 禁止覆盖，再重定向 `> logs/dry.log 2>&1`；各阶段使用不同的新文件）。确认进程成功，独立检查移动清单、碰撞与跳过项。模拟移动不改变后续替换读到的标题。正式移动时才发现的页面保护、标题黑名单、源页消失或目标被占会逐项报错，其余独立移动仍可完成；批末非零退出，不会自动进入下一任务。
 2. 用 `uv run python src/tools/audit_translation_log.py logs/dry.log` 核对正文。只接受与本次意图一致的替换；逐项看 `by_target` 和实际 diff，复核 `kana_pages` 中的日文引文及纯汉字原文，需保护时按 AGENTS.md 处理后重新干跑。`partial_hunks` 列出段头范围大于可见行对的片段，回查上下文，不把日志当成完整页面。
 3. 正式执行须单独获准。执行后重跑同一模拟命令，用 `uv run python src/tools/audit_translation_log.py logs/dry.log --applied logs/apply.log --verify logs/after.log`。仅对干跑正文日志中出现过且已核实的移动源标题追加 `--move '旧标题' '新标题'`。对照相同版本的规则、逐页增删内容、保存回执和复跑范围；失败时先核实已写入的页面，不盲目重跑正式任务。
 4. 脚本只审每份日志中唯一的 `fix:translation` 任务，按当前规则回放可见行。`changed_pages` 是页面数，`line_pairs` 是差异行对，`replacements` 是逐次实际改写（同一行可多次，分阶段规则分别计）；不要从摘要去重后的词对数推算次数。干跑可含模拟保存回执，但模拟标记、保存页和写计数必须对账；正式日志不接受模拟标记。中断即使有成功尾行仍判失败。不等长差异按页核销；跨行保护无法可靠回放时列入 `manual_review`，命令非零退出且不输出通过报告，须复核完整上下文。标题移动另查复跑零剩余，并回读新标题、重定向和需保护的引文。

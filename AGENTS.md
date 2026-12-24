@@ -20,7 +20,7 @@ Re:Zero Fandom Wiki（<https://rezero.fandom.com/zh>）的维护机器人，基�
 
 - 自有代码统一放 `src/`，不增加顶层目录。多模块功能放 `src/<feature>/`，常驻工具放 `src/tools/`，只保留仍需复跑的专项检查在 `src/oneoff/`，已完成迁移由 Git 留档。工具导入和 `--help` 不访问站点、不读写运行状态；测试写入必须显式选择。`src/scripts/` 只放 pwb 按名查找的 `re0_*` 入口，`user_script_paths` 不递归。
 - `scratch/` 放临时探索脚本和一次性产物；`logs/` 只放可再生成的输出；`.cache/` 放跨运行状态、队列和昂贵缓存。状态路径是接口，迁移须保证断点连续。代码不放后两者，文档不依赖本地临时产物。
-- `uv run python main.py -h` 列任务；用稳定任务名指定执行范围和顺序。**不指定任务会无限循环**，每轮间隔见 `main.py` 的 `CYCLE_SLEEP`。子进程非零退出即停，用法错误还要看输出。任务与顺序查 `src/jobs/jobs.py`，模拟和正式参数查 `src/jobs/run_job.py`（保留 `sys.executable` 与 UTF-8 管道），命名空间生成器见 `src/jobs/starts.py` 和 `user-fixes.py`，两处同步维护。末尾随机 touch 用于刷新缓存。
+- `uv run python main.py -h` 列任务；用稳定任务名指定执行范围和顺序。**不指定任务会无限循环**，每轮间隔见 `main.py` 的 `CYCLE_SLEEP`。子进程非零退出即停，用法错误还要看输出。任务与顺序查 `src/jobs/jobs.py`，模拟和正式参数查 `src/jobs/run_job.py`（保留 `sys.executable` 与 UTF-8 管道），任务和 `user-fixes.py` 共用 `src/jobs/starts.py` 的命名空间生成器。末尾随机 touch 用于刷新缓存。
 - 先查 `docs/pywikibot-scripts.md` 选现成脚本。干跑明确指定已核验的任务。`-s` 下 `nekoquote` 整项跳过；其他任务的裸请求和独立子进程也须单独核实模拟边界。
 - `src/tools/recent_changes_watchdog.py` 由 cron 经 `runpy` 调用，按 `pyproject.toml` 的 `py311` 目标保持兼容。`.cache/rc_watchdog.json` 中取数水位、逐组审查与投递分开记录，恢复和确认命令见脚本注入的 `docs/recent-changes.md`。无待办时保留末行唤醒门 `{"wakeAgent": false}`。
 - 巡查排除 IchiSanNi、bot 标记及 User 空间；只报机翻覆盖、语法破坏和恶意内容，不查译名。NiSanIchi 的问题仅在巡查回复说明，不发 Discord。排期和投递目标以任务配置为准。
@@ -29,7 +29,7 @@ Re:Zero Fandom Wiki（<https://rezero.fandom.com/zh>）的维护机器人，基�
 
 - 前缀、页首、子页、跨语言链接、分类和导航见 `docs/wiki-structure.md`。伪命名空间清单以 `user-fixes.py` 的 `PSEUDO_PREFIXES` 为准。图库摘掉源码中的 en 链接即退出同步；受管分类改映射，不手改成员行。
 - 模板和 Lua 约定见 `docs/templates.md`、`docs/modules.md`。删模板前加载 **template-usage-audit**；系列 Tab 维护用 **series-nav-sync**。实际显示的红链用 `src/tools/redlinks_audit.py`（仅 ns 0/4/10/14 的非重定向页），源码检索限制见 `docs/wiki-search.md`。
-- 语录用 **nekoquote-incremental**。数据根统一用 `src/nekoquote/__init__.py` 的 `DATA`。wiki 月表改动后运行 `uv run python -m src.nekoquote.pull_wiki`，确认完整重放成功再继续同步。
+- 语录用 **nekoquote-incremental**。数据根统一用 `src/nekoquote/__init__.py` 的 `DATA`。人工改动 wiki 月表后运行 `uv run python -m src.nekoquote.pull_wiki`，确认完整重放成功再继续同步。
 - `src/tools/llm_translate.py` 的 `prepare` 从 `docs/llm-translation.md` 唯一的「agent 规则」小节注入指令。正常 tick 按注入内容执行，隔离项核对后用 `requeue` 归档重备，不手删工作文件；恢复边界见设计文档。管线内的自主登记权限不外推至普通核查。
 
 ## 读写 wiki
