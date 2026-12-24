@@ -403,3 +403,31 @@ def test_replace_rules_loading_not_shadowed_by_pwb_py(audit, monkeypatch, tmp_pa
     pages = audit.parse_log(job(page("甲", "大灾", "大灾难")), applied=False)
     report = audit.summarize(pages)
     assert report["replacements"] == 1
+
+
+def test_structural_and_lua_guards_reconcile_real_bot_diff(
+    audit, monkeypatch, tmp_path
+):
+    from unittest.mock import Mock
+
+    from test_fork_maintenance import replace_bot
+
+    bot = replace_bot(monkeypatch, "translation", always=True)
+    old_lines = [
+        "[[凛果]] 与 凛果",
+        "{{精灵|x}} 和 精灵",
+        'jt = [=[妖精与库鲁刚]=], t = "贝阿托莉丝"',
+        "[[贝阿托莉丝|贝阿托莉丝]]",
+    ]
+    bot.treat(Mock(title=Mock(return_value="甲"), text="\n".join(old_lines)))
+    new_text = bot.userPut.call_args.args[2]
+    new_lines = new_text.split("\n")
+    # 逐行构造等长可见 diff（上方 4 行均发生变化）
+    assert len(new_lines) == len(old_lines)
+    assert all(a != b for a, b in zip(old_lines, new_lines))
+    diff = "Working on '甲'\n@@ -1,4 +1,4 @@\n" + "".join(
+        f"- {a}\n+ {b}\n" for a, b in zip(old_lines, new_lines)
+    )
+    path = tmp_path / "dry.log"
+    path.write_text(job(diff, 1), encoding="utf-8")
+    audit.main([str(path)])

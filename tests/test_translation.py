@@ -9,6 +9,7 @@ from collections import Counter
 from itertools import pairwise
 from random import Random
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import regex as re
@@ -512,7 +513,12 @@ def test_inline_name_ja_protects_value_only(text, want):
         ),
         (
             r"jt = '贝阿托莉丝\\', jq = '库鲁刚'",
-            r"jt = '贝阿托莉丝\\', jq = '库尔干'",
+            r"jt = '贝阿托莉丝\\', jq = '库鲁刚'",
+        ),
+        (
+            # 转义反斜杠不吞掉真实收尾引号，行内相邻中文字段照常归一
+            r"jt = '贝阿托莉丝\\', t = '库鲁刚'",
+            r"jt = '贝阿托莉丝\\', t = '库尔干'",
         ),
         (
             r"jt = '贝阿托莉丝\\'," + "\n" + r'jq = "库鲁刚", -- 贝阿托莉丝',
@@ -542,3 +548,182 @@ def test_lua_jq_jt_single_double_quotes_and_escapes(text, want):
 def test_plain_alias_mixed_script_matches_p2st_contract(mixed, want):
     assert apply_translation(mixed) == want
     assert apply_translation(want) == want
+
+
+def _real_bot_translate(monkeypatch, text, title="普通页"):
+    from test_fork_maintenance import replace_bot
+
+    bot = replace_bot(monkeypatch, "translation", always=True)
+    bot.treat(Mock(title=Mock(return_value=title), text=text))
+    if bot.userPut.called:
+        return (
+            bot.userPut.call_args.args[2],
+            bot.userPut.call_args.kwargs["summary"],
+        )
+    return text, ""
+
+
+@pytest.mark.parametrize(
+    ("term", "tpl"),
+    [
+        ("凛果", "{{Ringa}}"),
+        ("精灵", "{{Seirei or Elf}}"),
+        ("妖精", "{{Yousei or Elf}}"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("wrap", "want_fn"),
+    [
+        (lambda t: "正文" + t, lambda t, tpl: "正文" + tpl),
+        (lambda t: f"[[{t}]]", lambda t, tpl: f"[[{t}]]"),
+        (lambda t: f"[[{t}|显示]]", lambda t, tpl: f"[[{t}|显示]]"),
+        (lambda t: f"[[{t}|{t}]]", lambda t, tpl: f"[[{t}|{tpl}]]"),
+        (lambda t: f"[[{t}#章节]]", lambda t, tpl: f"[[{t}#章节]]"),
+        (lambda t: "{{" + t + "}}", lambda t, tpl: "{{" + t + "}}"),
+        (lambda t: "{{" + t + "|x}}", lambda t, tpl: "{{" + t + "|x}}"),
+        (lambda t: "{{  " + t + "  |x}}", lambda t, tpl: "{{  " + t + "  |x}}"),
+        (
+            lambda t: "{{Template:" + t + "|x}}",
+            lambda t, tpl: "{{Template:" + t + "|x}}",
+        ),
+        (lambda t: "{{模板:" + t + "}}", lambda t, tpl: "{{模板:" + t + "}}"),
+        (lambda t: "{{subst:" + t + "|x}}", lambda t, tpl: "{{subst:" + t + "|x}}"),
+        (lambda t: "{{Foo|" + t + "}}", lambda t, tpl: "{{Foo|" + tpl + "}}"),
+    ],
+)
+def test_template_targets_skip_link_target_and_template_name(
+    monkeypatch, term, tpl, wrap, want_fn
+):
+    from src.tools.audit_translation_log import _build_replay
+
+    src = wrap(term)
+    want = want_fn(term, tpl)
+    replay = _build_replay(Counter())
+    got, _ = _real_bot_translate(monkeypatch, src)
+    assert got == want
+    assert replay(src) == got
+    assert replay(got) == got
+
+
+def test_template_targets_preserve_plain_link_rewrites_and_body(monkeypatch):
+    src = (
+        "[[凛果]] [[库鲁刚]] [[贝阿托莉丝|凛果]] {{凛果}} {{库鲁刚|x}} "
+        "{{精灵|贝阿托莉丝}} {{Foo|精灵}} 正文凛果和精灵、妖精。"
+    )
+    want = (
+        "[[凛果]] [[库尔干]] [[碧翠丝|{{Ringa}}]] {{凛果}} {{库尔干|x}} "
+        "{{精灵|碧翠丝}} {{Foo|{{Seirei or Elf}}}} 正文{{Ringa}}和{{Seirei or Elf}}、{{Yousei or Elf}}。"
+    )
+    counts: Counter[str] = Counter()
+    from src.tools.audit_translation_log import _build_replay as build_replay
+
+    replay = build_replay(counts)
+    got, summary = _real_bot_translate(monkeypatch, src)
+    assert got == want
+    assert replay(src) == got
+    assert replay(got) == got
+    # 计数只统计真正发生的替换，不含被跳过的链接目标/模板名
+    assert counts["{{Ringa}}"] == 2
+    assert counts["{{Seirei or Elf}}"] == 2
+    assert counts["{{Yousei or Elf}}"] == 1
+    assert "-凛果 +{{Ringa}}" in summary
+
+    # 仅链接目标命中时不产生编辑、不泄漏摘要词对到下一页
+    only_target = "[[凛果]] {{精灵}} [[妖精]]"
+    got2, summary2 = _real_bot_translate(monkeypatch, only_target)
+    assert got2 == only_target and summary2 == ""
+    assert replay(only_target) == only_target
+
+
+def test_template_targets_unclosed_structures_do_not_swallow_body(monkeypatch):
+    from src.tools.audit_translation_log import _build_replay
+
+    replay = _build_replay(Counter())
+    for src in (
+        "[[未闭合链接\n正文精灵和妖精",
+        "{{未闭合模板\n正文精灵和妖精",
+        "<!-- 假链接 [[ --> 正文精灵和妖精",
+    ):
+        got, _ = _real_bot_translate(monkeypatch, src)
+        assert got == replay(src)
+        assert got != src
+        assert got.startswith(
+            ("[[未闭合链接\n", "{{未闭合模板\n", "<!-- 假链接 [[ --> ")
+        )
+        assert "正文{{Seirei or Elf}}和{{Yousei or Elf}}" in got
+
+
+@pytest.mark.parametrize("level", [0, 1, 2, 3])
+@pytest.mark.parametrize("layout", ["multiline", "inline"])
+def test_lua_jq_jt_long_bracket_protected_tq_normalized(monkeypatch, level, layout):
+    from src.nekoquote import build, pull_wiki
+    from src.nekoquote.lua_table import field_value
+    from src.tools.audit_translation_log import _build_replay
+
+    q = "[" + "=" * level + "["
+    # 内嵌低等级闭合符：对当前等级只是普通文本，不得提前截断保护范围
+    decoy = "]" if level == 0 else ("]]" if level == 1 else "]=]")
+    ja = f"妖精与库鲁刚{decoy}妖精"
+    fields = [
+        ("jt", q, ja),
+        ("jq", q, ja),
+        ("t", '"', "贝阿托莉丝"),
+        ("src", '"', "2026-10-01"),
+    ]
+    if layout == "multiline":
+        text = build.emit_table([{"fields": fields}])
+    else:
+        parts = [
+            f"{n} = {qq}{r}{']' + qq[1:-1] + ']' if qq.startswith('[') else qq}"
+            for n, qq, r in fields
+        ]
+        text = "local p = {}\np.list = { {" + ", ".join(parts) + "} }\nreturn p\n"
+        assert build.parse_table(text)
+
+    replay = _build_replay(Counter())
+    got, _ = _real_bot_translate(monkeypatch, text, title="Module:NekoQuote/2026-10")
+    assert got == replay(text)
+    assert build.parse_table(got)
+    out_fields = build.parse_table(got)[0][0]
+    assert field_value(out_fields, "jt") == ja
+    assert field_value(out_fields, "jq") == ja
+    jt_quote = next(qq for n, qq, _ in out_fields if n == "jt")
+    assert jt_quote == q
+    assert field_value(out_fields, "t") == "碧翠丝"
+    assert replay(got) == got
+    assert pull_wiki.rule_only_tq_replay(text, got)
+
+
+@pytest.mark.parametrize(
+    ("text", "want"),
+    [
+        (
+            'jt = [[妖精]], jq = [==[库鲁刚]==], t = "贝阿托莉丝", q = "库鲁刚"',
+            'jt = [[妖精]], jq = [==[库鲁刚]==], t = "碧翠丝", q = "库尔干"',
+        ),
+        (
+            'jt = [=[含 ]] 与 妖精]=], t = "贝阿托莉丝"',
+            'jt = [=[含 ]] 与 妖精]=], t = "碧翠丝"',
+        ),
+        (
+            'jt = "库鲁刚", myjt = "库鲁刚", jqx = "库鲁刚", obj.jt = "库鲁刚"',
+            'jt = "库鲁刚", myjt = "库尔干", jqx = "库尔干", obj.jt = "库尔干"',
+        ),
+        (
+            'jt = "未闭合, t = "贝阿托莉丝"',
+            'jt = "未闭合, t = "碧翠丝"',
+        ),
+        (
+            'jt = [=[\n跨行 妖精 与 库鲁刚\n]=],\njt2 = "库鲁刚"',
+            'jt = [=[\n跨行 妖精 与 库鲁刚\n]=],\njt2 = "库尔干"',
+        ),
+    ],
+)
+def test_lua_jq_jt_inline_and_boundaries(monkeypatch, text, want):
+    from src.tools.audit_translation_log import _build_replay
+
+    replay = _build_replay(Counter())
+    got, _ = _real_bot_translate(monkeypatch, text)
+    assert got == want
+    assert replay(text) == got
+    assert replay(got) == got

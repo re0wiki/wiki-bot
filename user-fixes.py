@@ -16,6 +16,7 @@ import translations
 from src.jobs.starts import MEDIAWIKI_JS
 from src.jobs.starts import starts_base as generator_base
 from src.jobs.starts import starts_more as generator_more
+from src.translation_protection import LUA_JA_FIELD_EXCEPTION, in_structural_target
 
 # 伪命名空间登记前缀（唯一权威清单）：主空间文章页靠标题前缀分类，
 # Module:Init 按这些简体前缀自动分类（繁体前缀不入分类）。
@@ -729,10 +730,18 @@ class _AltSub:
 
     def __init__(self, targets):
         self._targets = targets
+        self._template_groups = frozenset(
+            group for group, target in targets.items() if "{{" in target
+        )
         self._pairs = set()
 
     def __call__(self, m):
         target = self._targets[m.lastgroup]
+        # 模板型目标不改写普通内链目标或模板名；跳过的命中不计入摘要词对。
+        if m.lastgroup in self._template_groups and in_structural_target(
+            m.string, m.start(), m.end()
+        ):
+            return m.group()
         # 仅繁简差异的写法不改写：MediaWiki 简繁转换已能把繁体写法显示为标准名、
         # 把繁体链接解析到简体页，源码层归一毫无收益，只会误伤与繁体同形的日文
         # （聖域/神龍/加護/王選 等整类）。恒等命中也走此分支（只消耗文本保长匹配）。
@@ -743,6 +752,26 @@ class _AltSub:
 
     def take_summary_pairs(self):
         """replace.py 摘要协议：回读本页实际命中对并清空（编辑摘要 -原文 +目标）。"""
+        pairs, self._pairs = self._pairs, set()
+        return pairs
+
+
+class _TemplateTargetSub:
+    """manual 中产出模板的替换：链接目标/模板名位置跳过，其余位置照常替换。"""
+
+    def __init__(self, target):
+        self._target = target
+        self._pairs = set()
+
+    def __call__(self, m):
+        if in_structural_target(m.string, m.start(), m.end()):
+            return m.group()
+        value = m.expand(self._target)
+        if value != m.group():
+            self._pairs.add((m.group(), value))
+        return value
+
+    def take_summary_pairs(self):
         pairs, self._pairs = self._pairs, set()
         return pairs
 
@@ -769,9 +798,9 @@ user_fixes["translation"] = base | {
     "exceptions": base["exceptions"]
     | {
         "inside": [
-            # NekoQuote 月表的日文原文字段（Lua 单/双引号字符串，含反斜杠转义）不归一；
-            # replace.py 自行编译，这里只给字符串；保护区止于本字符串真实收尾引号。
-            r"""(?m)^[ \t]*(?:jq|jt)[ \t]*=[ \t]*(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*')""",
+            # NekoQuote 月表的日文原文字段（jt/jq 的短字符串及任意等号长括号字符串）
+            # 不归一；保护区止于本字符串真实闭合定界符，中文 t/q 照常转换。
+            LUA_JA_FIELD_EXCEPTION,
             # 信息框日文原名字段只保护值本身（含内联形态）：值内链接/模板整体消耗，
             # 顶层 | 或 }} 或换行即值末，不吞同行后续参数。
             (
@@ -815,7 +844,11 @@ user_fixes["translation"] = base | {
             ),
         ],
     },
-    "replacements": [(_alt_pattern, _alt_sub)] + list(translation_manual),
+    "replacements": [(_alt_pattern, _alt_sub)]
+    + [
+        (old, _TemplateTargetSub(new) if "{{" in new else new)
+        for old, new in translation_manual
+    ],
 }
 # endregion
 
