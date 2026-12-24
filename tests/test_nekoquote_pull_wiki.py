@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from filelock import FileLock
 
 import pywikibot as pwb
 
@@ -665,7 +666,7 @@ def test_rule_alignment_never_publishes_partial_or_stale_state(
 ):
     zh = {TID: {"zh": "贝阿托莉丝", "provider": "kimi", "model": "K3"}}
     tw = {TID: _raw_rec("原文")}
-    data, _, wiki = make_world(monkeypatch, tmp_path, tw, zh)
+    data, harness, wiki = make_world(monkeypatch, tmp_path, tw, zh)
     wiki[OCT_TITLE] = _build_replay(Counter())(wiki[OCT_TITLE])
     tw[TID2] = _raw_rec("新推")
     nq_state.write_json(data / "tweets.json", tw)
@@ -673,10 +674,14 @@ def test_rule_alignment_never_publishes_partial_or_stale_state(
         zh[TID]["zh"] = "待核实的另一译文"
         nq_state.write_json(data / "zh.json", zh)
     build.main(data)
-    online = wiki[OCT_TITLE]
+    online = wiki.copy()
+    lock_path = data / "state.lock"
 
     def snapshot():
-        return {p: p.read_bytes() for p in data.rglob("*") if p.is_file()}
+        # Unix 释放锁后仍保留锁文件；它不属于发布数据。
+        return {
+            p: p.read_bytes() for p in data.rglob("*") if p.is_file() and p != lock_path
+        }
 
     before = snapshot()
     if cause == "build_error":
@@ -689,5 +694,7 @@ def test_rule_alignment_never_publishes_partial_or_stale_state(
             deploy.main()
     else:
         assert deploy.main() == 1
-    assert before == snapshot()
-    assert wiki[OCT_TITLE] == online
+    with FileLock(lock_path, timeout=0, is_singleton=False):
+        assert before == snapshot()
+    assert not harness.saved
+    assert wiki == online
