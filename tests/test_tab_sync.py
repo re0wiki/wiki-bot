@@ -979,3 +979,73 @@ def test_live_redirect_alias_blocks_activation_in_its_own_tab(monkeypatch):
     assert (edits, resolved, pending) == (1, {"新名"}, [])
     assert wiki["texts"]["Template:Tab/A"] == duplicate
     assert "\n|[[新名|1]]\n" in wiki["texts"]["Template:Tab/B"]
+
+
+def test_insert_entry_target_only_in_noinclude_or_note_not_duplicate():
+    # 目标只在 <noinclude> 或普通说明注释里：不是占位、不算已插入，可在活跃块正常补条目
+    for extra in (
+        "\n<noinclude>[[小说:45卷]]</noinclude>",
+        "\n<!--说明 [[小说:45卷]]-->",
+    ):
+        src = "{{Tab\n|[[小说:44卷|44]]\n}}" + extra
+        out = ts.insert_entry(src, "小说:44卷", "小说:45卷", "next")
+        assert out is not None
+        assert "|[[小说:44卷|44]]\n|[[小说:45卷|45]]\n}}" in out
+        assert extra in out
+
+
+def test_insert_entry_noinclude_anchor_and_onlyinclude_scope():
+    # 锚只在 <noinclude> 内：不作为插入锚点，不向 noinclude 内写条目
+    src_no = (
+        "{{Tab\n|[[小说:43卷|43]]\n<noinclude>\n|[[小说:44卷|44]]\n</noinclude>\n}}"
+    )
+    assert ts.insert_entry(src_no, "小说:44卷", "小说:45卷", "next") is None
+
+    # 有 <onlyinclude> 时：outside 的 {{Tab}} 块和锚不算转置，插入落在 onlyinclude 体内
+    src_only = (
+        "<onlyinclude>{{Tab\n|[[小说:44卷|44]]\n}}</onlyinclude>\n"
+        "{{Tab\n|[[小说:44卷|44]]\n}}"
+    )
+    out = ts.insert_entry(src_only, "小说:44卷", "小说:45卷", "next")
+    assert out is not None
+    inside, outside = out.split("</onlyinclude>")
+    assert "|[[小说:45卷|45]]" in inside
+    assert "|[[小说:45卷|45]]" not in outside
+
+    # <includeonly> 内的锚会转置，可正常作为插入锚
+    src_inc = "<includeonly>{{Tab\n|[[小说:44卷|44]]\n}}</includeonly>"
+    out_inc = ts.insert_entry(src_inc, "小说:44卷", "小说:45卷", "next")
+    assert out_inc is not None and "|[[小说:45卷|45]]" in out_inc
+
+
+def test_activate_placeholders_respect_noinclude_and_onlyinclude():
+    src = (
+        "<onlyinclude>{{Tab\n|[[小说:1卷|1]]\n<!--|[[小说:2卷|2]]-->\n}}</onlyinclude>\n"
+        "<noinclude><!--|[[小说:8卷|8]]--></noinclude>\n"
+        "<!--|[[小说:9卷|9]]-->\n"
+    )
+    live = {f"小说:{n}卷": f"小说:{n}卷" for n in (2, 8, 9)}
+    out, activated = ts.activate_placeholders(src, live)
+    assert activated == ["小说:2卷"]
+    assert "|[[小说:2卷|2]]" in out.split("</onlyinclude>")[0]
+    assert "<noinclude><!--|[[小说:8卷|8]]--></noinclude>" in out
+    assert "\n<!--|[[小说:9卷|9]]-->\n" in out
+
+    # includeonly 内的占位会转置，允许激活
+    inc_src = "<includeonly>{{Tab\n<!--|[[小说:2卷|2]]-->\n}}</includeonly>"
+    out_inc, act_inc = ts.activate_placeholders(inc_src, live)
+    assert act_inc == ["小说:2卷"] and "|[[小说:2卷|2]]" in out_inc
+
+
+def test_activatable_targets_skip_noinclude_and_onlyinclude_outside(monkeypatch):
+    src = (
+        "<onlyinclude>{{Tab\n<!--|[[小说:2卷|2]]-->\n}}</onlyinclude>\n"
+        "<noinclude><!--|[[小说:8卷|8]]--></noinclude>\n"
+        "<!--|[[小说:9卷|9]]-->\n"
+    )
+    texts = {f"小说:{n}卷": "正文" for n in (2, 8, 9)} | {"Template:Tab/Ex": src}
+    _, site = _install_fake_wiki(monkeypatch, texts)
+    pages = {f"小说:{n}卷": {"en": "", "tabs": set()} for n in (2, 8, 9)}
+    assert ts.activatable_targets({"Template:Tab/Ex": src}, pages, site) == {
+        "小说:2卷": "小说:2卷"
+    }

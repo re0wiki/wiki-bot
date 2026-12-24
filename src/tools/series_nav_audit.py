@@ -51,6 +51,21 @@ RE_NON_COMMENT_DISABLED = re.compile(
     r"(?:/\s*>|>.*?(?:</(?P=tag)\s*>|\Z))",
     re.IGNORECASE | re.DOTALL,
 )
+_RE_NOINCLUDE = re.compile(
+    r"<noinclude\b[^>]*?(?:/\s*>|>.*?(?:</noinclude\s*>|\Z))",
+    re.IGNORECASE | re.DOTALL,
+)
+_RE_ONLYINCLUDE = re.compile(
+    r"<onlyinclude\b(?![^>]*?/\s*>)[^>]*?>(?P<body>.*?)</onlyinclude\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_RE_INCLUDETAG = re.compile(r"</?includeonly\b[^>]*?>", re.IGNORECASE)
+# 严格整行占位：整行全为注释、恰好一个注释包裹单条目，可带 <!--暂未搬运--> 类前注
+RE_PLACEHOLDER = re.compile(
+    r"^[ \t]*(?:<!--[^\[>]*?-->[ \t]*)*"
+    r"<!--(?P<entry>\|\[\[(?P<link>[^\]|]+)(?:\|(?P<disp>[^\]]*))?\]\])-->"
+    r"[ \t]*$"
+)
 
 # en 站信息框模板名（另认 Infobox* 前缀与 Re:Zero … Manga；navbox/navigation 一律排除）
 _EN_INFOBOX_NAMES = {
@@ -146,6 +161,47 @@ def template_name(s: str, span: tuple[int, int, int, int]) -> str:
 def mask_non_comment_disabled(text: str) -> str:
     """掩蔽 nowiki/pre/source 等禁用区但保留 HTML 注释（坐标、换行不变）。"""
     return RE_NON_COMMENT_DISABLED.sub(lambda m: re.sub(r"[^\r\n]", " ", m[0]), text)
+
+
+def _blank_spans(s: str, spans) -> str:
+    chars = list(s)
+    for a, b in spans:
+        for i in range(a, b):
+            if chars[i] not in "\r\n":
+                chars[i] = " "
+    return "".join(chars)
+
+
+def mask_non_transcluded(text: str, *, keep_comments: bool = False) -> str:
+    """掩蔽转置到引用页时不可见的区域（长度、坐标、换行不变）。
+
+    不可见：nowiki/pre 等禁用区、<noinclude> 块（keep_comments=False 时含 HTML 注释）；
+    有配对 <onlyinclude>…</onlyinclude> 时，其体外内容同样不转置、一并掩蔽。
+    <includeonly> 体内内容会转置而保留（仅掩标签本身）。标签边界在剥除注释与
+    禁用区的视图上定位，注释/nowiki 里的假标签不干扰判定。
+    """
+    base = mask_non_comment_disabled(text) if keep_comments else active_text(text)
+    structural = active_text(text)
+    noinc = [(m.start(), m.end()) for m in _RE_NOINCLUDE.finditer(structural)]
+    structural = _blank_spans(structural, noinc)
+    only = [
+        (m.start("body"), m.end("body")) for m in _RE_ONLYINCLUDE.finditer(structural)
+    ]
+    inc_tags = [(m.start(), m.end()) for m in _RE_INCLUDETAG.finditer(structural)]
+    out = _blank_spans(base, noinc + inc_tags)
+    if only:
+        keep = bytearray(len(out))
+        for a, b in only:
+            keep[a:b] = b"\x01" * (b - a)
+        out = "".join(
+            ch if (keep[i] or ch in "\r\n") else " " for i, ch in enumerate(out)
+        )
+    return out
+
+
+def transcluded_text(text: str) -> str:
+    """转置到引用页后可见的活跃文本视图（注释、noinclude、禁用区等已掩蔽）。"""
+    return mask_non_transcluded(text, keep_comments=False)
 
 
 def _query_by_request(site, titles, **params) -> dict:
@@ -429,22 +485,42 @@ def collect_checks(en_site, pages, en2zh):
 RE_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 
 
+def placeholder_matches(source: str) -> list[re.Match]:
+    """可转置范围内的严格整行占位匹配（不含 noinclude、禁用区或 onlyinclude 体外）。"""
+    masked = mask_non_transcluded(source, keep_comments=True)
+    out = []
+    for mline in masked.splitlines():
+        m = RE_PLACEHOLDER.match(mline)
+        if m:
+            out.append(m)
+    return out
+
+
+def _links_in(s: str) -> set[str]:
+    return {
+        norm(x)
+        for x in RE_LINK.findall(s)
+        if x.strip() and not norm(x).lower().startswith(("template:", "模板:"))
+    }
+
+
 def link_sets(src: str) -> tuple[set[str], set[str]]:
-    """模板源码的 (全量链接集, 活链接集)。
+    """模板源码的 (覆盖/占位链接集, 可转置活链接集)。
 
-    全量含注释暂存条目但不含 nowiki/pre 等禁用区文本（存在性语义：覆盖判定用
-    ——占位条目视同目标已在册，激活占位是 tab-sync 的职责）；活链接集再剥除
-    注释（可见性语义：检测「已挂 Tab 但自身未被列出」用）。
+    可转置活链接集只含转置到引用页时可见的链接：剥除 HTML 注释、<noinclude> 块、
+    nowiki/pre 等禁用区；有 <onlyinclude> 时只取体内，<includeonly> 体内算转置。
+    第一集 = 活链接 ∪ 可转置范围内严格整行占位的链接（覆盖判定把合法占位视同
+    目标已在册、插入防重也不重复加活条目）；普通说明注释里的链接不冒充占位，
+    两集均不计入，<noinclude> 里的链接/占位同样不计入。
     """
-
-    def links(s):
-        return {
-            norm(x)
-            for x in RE_LINK.findall(s)
-            if x.strip() and not norm(x).lower().startswith(("template:", "模板:"))
-        }
-
-    return links(mask_non_comment_disabled(src)), links(active_text(src))
+    live = _links_in(mask_non_transcluded(src))
+    placeholders = {
+        norm(m["link"])
+        for m in placeholder_matches(src)
+        if m["link"].strip()
+        and not norm(m["link"]).lower().startswith(("template:", "模板:"))
+    }
+    return live | placeholders, live
 
 
 def load_tab_links(zh_site, pages):

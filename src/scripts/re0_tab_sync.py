@@ -9,9 +9,10 @@
   目标与锚同词干同词尾（拆分篇词尾归一后比较，目标本身不得是拆分篇）、序号
   方向与链一致、锚行全模板唯一、所在块无注释、块内有同词干数字显示条目佐证
   显示文本可推导。候选模板 = 本页所挂 Tab ∪ 两跳父页的 Tab，唯一命中才执行。
-- 激活占位：Tab 模板里整行注释包裹的占位条目（「暂未搬运」暂存写法），其目标
-  经重定向归一后已是现存内容页 → 去注释并改指终态标题（显示文本保留）。
-- 自身条目兜底：已挂 Tab 但不在其活链接集（剥除注释）→ 以自身检查的链上邻居
+- 激活占位：Tab 模板可转置范围内整行注释包裹的占位条目（「暂未搬运」暂存写法），
+  其目标经重定向归一后已是现存内容页 → 去注释并改指终态标题（显示文本保留）。
+  <noinclude> 等不转置区内的链接与占位不算可见条目，也不在其中插入或激活。
+- 自身条目兜底：已挂 Tab 但不在其可转置活链接集 → 以自身检查的链上邻居
   为锚、方向取反走补条目；锚定位机械不了进报告。覆盖挂载/既挂页条目无人补
   的情形（邻居检查被全量链接集的注释占位判为已覆盖、en 链缺环等）。
 
@@ -40,6 +41,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.tools.series_nav_audit import (
+    RE_PLACEHOLDER,
     RE_TAB_CALL,
     batch_query,
     brace_spans,
@@ -48,13 +50,15 @@ from src.tools.series_nav_audit import (
     collect_checks,
     link_sets,
     load_tab_links,
-    mask_non_comment_disabled,
+    mask_non_transcluded,
     norm,
+    placeholder_matches,
     redirect_map,
     scan_zh,
     self_entry_missing,
     tab_template_title,
     template_name,
+    transcluded_text,
 )
 from src.wiki_cli import script_args, zh_site
 from src.wiki_text import active_text
@@ -80,13 +84,6 @@ RE_NUM_ENTRY = re.compile(
 )
 RE_TAB_OPEN = re.compile(r"^\s*\{\{\s*Tab\b")
 RE_TAB_CLOSE = re.compile(r"^\s*\}\}")
-# 占位注释条目：整行全为注释、恰好一个注释包裹单条目
-# （|[[X|D]] 或 |[[X]]，可带 <!--暂未搬运--> 类前注）
-RE_PLACEHOLDER = re.compile(
-    r"^[ \t]*(?:<!--[^\[>]*?-->[ \t]*)*"
-    r"<!--(?P<entry>\|\[\[(?P<link>[^\]|]+)(?:\|(?P<disp>[^\]]*))?\]\])-->"
-    r"[ \t]*$"
-)
 # 自身条目兜底的方向取反：P.previous=Q ⇒ 从锚 Q 看 P 是 next
 INVERT_DIRECTION = {"previous": "next", "next": "previous"}
 
@@ -173,10 +170,10 @@ def _locate_direct_anchor(source: str, anchor: str):
     """唯一直接锚：返回 (bs, i_s, i_e, be, seg_start, seg_end, m)，否则 None。
 
     块边界按 {{ }} 栈配对（不受内层模板 }} 干扰），锚必须直接位于某个
-    无注释的 {{Tab ...}} 块内（不在 {{Other}} 等内层模板里、不跨已闭合块），
-    且在模板活跃条目行中全模板唯一。
+    无注释、可转置的 {{Tab ...}} 块内（不在 {{Other}} 内层模板或 <noinclude> 等
+    不可见区里、不跨已闭合块），且在可转置活跃条目行中全模板唯一。
     """
-    masked = active_text(source)
+    masked = transcluded_text(source)
     a_norm = norm(anchor)
     all_count = 0
     for line in masked.splitlines():
@@ -271,7 +268,7 @@ def insert_entry(source: str, anchor: str, target: str, direction: str) -> str |
     if located is None:
         return None
     _, i_s, i_e, _ = located[:4]
-    if not _has_num_proof(active_text(source)[i_s:i_e], astem, ttail):
+    if not _has_num_proof(transcluded_text(source)[i_s:i_e], astem, ttail):
         return None
     return _insert_entry_at(source, located, target, tnum, direction)
 
@@ -416,14 +413,8 @@ def do_append(
 
 
 def _placeholder_matches(source: str) -> list[re.Match]:
-    """有效整行占位注释匹配（nowiki/pre 等禁用区内的示例文本不算）。"""
-    masked = mask_non_comment_disabled(source)
-    out = []
-    for line in masked.splitlines():
-        m = RE_PLACEHOLDER.match(line)
-        if m:
-            out.append(m)
-    return out
+    """有效整行占位注释匹配（noinclude、nowiki/pre 及 onlyinclude 体外不算）。"""
+    return placeholder_matches(source)
 
 
 def _plan_activation(
@@ -434,7 +425,7 @@ def _plan_activation(
     目标终态已在活链接集（或已被同模板前序占位激活）的冗余占位保持注释不动，
     既不重复产出活条目，也不计入待激活。
     """
-    masked = mask_non_comment_disabled(source)
+    masked = mask_non_transcluded(source, keep_comments=True)
     live_norms = link_sets(source)[1]
     aliases = redirects if redirects is not None else live_targets
     present = {aliases.get(link, link) for link in live_norms}
@@ -449,17 +440,15 @@ def _plan_activation(
             link_n = norm(m["link"])
             final = live_targets.get(link_n)
             if final is not None and final not in present:
+                c_start, c_end = m.start("entry") - 4, m.end("entry") + 3
                 entry = (
                     f"|[[{final}|{m['disp']}]]"
                     if m["disp"] is not None
                     else f"|[[{final}]]"
                 )
-                nl = (
-                    cr + "\n"
-                    if line.endswith(cr + "\n")
-                    else ("\n" if line.endswith("\n") else "")
-                )
-                out_lines.append(entry + nl)
+                # 只替换占位注释段（并去掉前注 <!--暂未搬运-->），保留同行的 includeonly 标签
+                prefix = re.sub(r"<!--.*?-->", "", line[:c_start], flags=re.DOTALL)
+                out_lines.append(prefix + entry + line[c_end:])
                 present.add(final)
                 act_links.append(link_n)
                 act_finals.append(final)
@@ -534,7 +523,7 @@ def _activate_round(
     live_targets = activatable_targets(tab_src, pages, zh)
     edits, resolved, pending_leftovers = 0, set(), []
     for full in sorted(tab_src):
-        if "<!--" not in mask_non_comment_disabled(tab_src[full]):
+        if not placeholder_matches(tab_src[full]):
             continue
         activated, still = _activate_one(zh, full, live_targets, write)
         if activated:
