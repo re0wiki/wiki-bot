@@ -7,6 +7,8 @@ from unittest.mock import Mock
 import pytest
 from repo_loader import load_module
 
+from pywikibot.exceptions import APIError, Error, ServerError
+from pywikibot.site import APISite, BaseSite
 from src.wiki_read import resolve_title
 
 mv = load_module("re0_move", "src/scripts/re0_move.py")
@@ -164,6 +166,102 @@ def test_only_single_revision_redirect_can_be_replaced(monkeypatch, revisions):
 def test_subpage_suffix():
     assert mv.resolve_move("Arbalest/Image Gallery") == ("Arbalest/图库", None)
     assert mv.resolve_move("Hector/Relationships") == ("Hector/关系", None)
+
+
+class MoveSite(BaseSite):
+    """使用 fork 的实际移动错误映射，截在提交请求处。"""
+
+    movepage = APISite.movepage
+    _mv_errors = APISite._mv_errors
+
+    def __init__(self, failure):
+        super().__init__("zh", "re0")
+        self.tokens = {"csrf": "unused"}
+        self.submissions = Mock(side_effect=[failure, {"move": {}}])
+        self.calls = []
+
+    def has_right(self, right):
+        return right == "move"
+
+    def user(self):
+        return "IchiSanNi"
+
+    def interwiki(self, prefix):
+        raise KeyError(prefix)
+
+    def namespace(self, ns):
+        return self.namespaces[ns].canonical_name
+
+    def loadpageinfo(self, page):
+        page._pageid = int(page.title() in {"A", "B"})
+
+    def simple_request(self, **kwargs):
+        assert kwargs["action"] == "move"
+        self.calls.append(kwargs)
+
+        class Request(dict):
+            submit = self.submissions
+
+        return Request()
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "protectedpage",
+        "protectedtitle",
+        "articleexists",
+        "missingtitle",
+        "titleblacklist-forbidden",
+    ],
+)
+def test_page_move_error_finishes_batch_but_reports_failure(monkeypatch, code):
+    site = MoveSite(APIError(code, "refused"))
+    monkeypatch.setattr(mv.pwb.config, "simulate", False)
+    monkeypatch.setattr(mv, "script_args", lambda factory: True)
+    monkeypatch.setattr(mv, "zh_site", lambda: site)
+    monkeypatch.setattr(mv, "GeneratorFactory", Mock())
+    monkeypatch.setattr(mv.pwb, "Site", lambda *a: site)
+    monkeypatch.setattr(mv, "fetch_categories", lambda *a: {"B": ["Characters"]})
+    errors = Mock()
+    monkeypatch.setattr(mv.pwb, "error", errors)
+
+    def batch(bot):
+        bot._do_move(mv.pwb.Page(site, "A"), "目标", "测试")
+        bot.generator_completed = True
+        bot.pending = [(mv.pwb.Page(site, "B"), "B")]
+        bot.teardown()
+        assert bot.moved_sources == ["B"]
+
+    monkeypatch.setattr(mv.MoveBot, "run", batch)
+    with pytest.raises(SystemExit) as exit_info:
+        mv.main()
+    assert exit_info.value.code
+    assert [c["to"] for c in site.calls] == ["目标", "角色:B"]
+    assert [c["reason"] for c in site.calls] == [
+        "测试: A -> 目标",
+        "en 分类前缀归位: B -> 角色:B",
+    ]
+    assert "A" in str(errors.call_args_list) and "目标" in str(errors.call_args_list)
+
+
+def test_move_server_failure_aborts_immediately(monkeypatch):
+    site = MoveSite(ServerError("outage"))
+    monkeypatch.setattr(mv.pwb.config, "simulate", False)
+    bot = mv.MoveBot(site=site, generator=[])
+    with pytest.raises(ServerError):
+        bot._do_move(mv.pwb.Page(site, "A"), "目标", "测试")
+    assert not bot.moved_sources
+
+
+def test_move_uses_normalized_title_for_identity_and_request():
+    site = MoveSite({"move": {}})
+    page = mv.pwb.Page(site, "A")
+    with pytest.raises(Error, match="own title"):
+        page.move("a", summary="测试")
+    assert not site.calls
+    page.move("Template:Test_name", summary="测试")
+    assert site.calls[0]["to"] == "Template:Test name"
 
 
 def test_pattern_move_bypasses_prefix_guard():

@@ -1,8 +1,11 @@
+"""按页内 en 链接同步图库，使用 pwb 页面生成器指定范围。"""
+
 import sys
 from pathlib import Path
 from typing import NamedTuple
 
 import regex as re
+import wikitextparser as wtp
 
 import pywikibot as pwb
 from pywikibot import config
@@ -11,29 +14,10 @@ from pywikibot.exceptions import EditConflictError
 from pywikibot.pagegenerators import GeneratorFactory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.wiki_cli import script_args, zh_site
 from src.wiki_read import page_text, query_pages
 from src.wiki_text import active_text, en_title
 
-# 改编自 pywikibot textlib.NESTED_TEMPLATE_REGEX：去掉命名捕获组（findall 要
-# 取整体匹配串做模板备份/还原）与 unhandled_depth 分支。不换成 textlib 原版
-# （findall 会返回分组元组）或 mwparserfromhell（历史决策，见其下注释的
-# 原始理由；现已有 tests/test_gallery.py 离线回归）。
-NESTED_TEMPLATE_REGEX = re.compile(
-    r"""
-{{\s*(?:msg:\s*)?
-  (?:[^{\|#0-9][^{\|#]*?)\s*
-  (?:\|(?:[^{]*?
-          (?:(?:{{{[^{}]+?}}}
-            |{{[^{}]+?}}
-            |{[^{}]*?}
-          ) [^{]*?
-        )*?
-    )?
-  )?
-}}
-""",
-    re.VERBOSE | re.DOTALL,
-)
 GALLERY_REGEX = re.compile(r"<gallery[^>]*>.*?</gallery>", re.DOTALL)
 # 只匹配字面 <tabber> 块（内层嵌套走 {{#tag:tabber}} 解析函数，不会误截）。
 TABBER_REGEX = re.compile(r"<tabber>.*?</tabber>", re.DOTALL)
@@ -60,8 +44,9 @@ def _blank_spans(text: str, spans: list[tuple[int, int]]) -> str:
     out = []
     cur = 0
     for s, e in sorted(spans):
-        if s < cur:
+        if e <= cur:
             continue
+        s = max(s, cur)
         out.append(text[cur:s])
         out.append("".join("\n" if c == "\n" else " " for c in text[s:e]))
         cur = e
@@ -70,9 +55,19 @@ def _blank_spans(text: str, spans: list[tuple[int, int]]) -> str:
 
 
 def _outer_spans(text: str, block_re) -> list[tuple[int, int]]:
-    """不在模板、注释、nowiki 等内部（或跨越其边界）的块区间。"""
+    """不在模板、解析函数、参数、注释、nowiki 等内部（或跨越其边界）的块区间。
+
+    用 wikitextparser 做完整花括号配对，覆盖任意深度嵌套模板与
+    {{#if:...}}、{{#tag:tabber|...}} 等解析函数；内部块掩成空格后，
+    外部画廊内嵌的模板（如 {{Ruby}}）不影响 <gallery> 标签配对，
+    替换时仍按原源码区间切片。
+    """
     active = active_text(text)
-    tpl_spans = [m.span() for m in NESTED_TEMPLATE_REGEX.finditer(active)]
+    parsed = wtp.parse(active)
+    tpl_spans = [
+        obj.span
+        for obj in (*parsed.templates, *parsed.parser_functions, *parsed.parameters)
+    ]
     no_tpl = _blank_spans(active, tpl_spans)
     return [m.span() for m in block_re.finditer(no_tpl)]
 
@@ -192,13 +187,12 @@ class GalleryBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
 
 def main() -> None:
     factory = GeneratorFactory()
-    args = factory.handle_args(pwb.handle_args())
-
-    options = {}
-    for arg in args:
-        options[arg.removeprefix("-")] = True
-
-    GalleryBot(generator=factory.getCombinedGenerator(preload=True), **options).run()
+    always = script_args(factory)
+    GalleryBot(
+        site=zh_site(),
+        generator=factory.getCombinedGenerator(preload=True),
+        always=always,
+    ).run()
 
 
 if __name__ == "__main__":

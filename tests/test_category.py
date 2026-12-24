@@ -555,6 +555,52 @@ def test_sync_excluded_overrides_mapping_and_purges():
     assert unmapped == []
 
 
+@pytest.mark.parametrize("raw", ["Foo_Bar", "foo Bar", "Foo  Bar"])
+def test_sync_category_equivalent_spellings_are_noop_not_deleted(raw):
+    """源码写法与 registered 规范名仅差下划线/首字母大小写/连续空格时不误删。"""
+    mapping = {"Foo Bar": "Foo Bar"}
+    managed = {"Foo Bar"}
+    text = f"正文\n[[Category:{raw}]]\n"
+    new, added, removed, _, _ = rc.compute_sync(
+        text, {"Foo Bar"}, ["Foo Bar"], mapping, managed, set(), set()
+    )
+    assert new is None and added == set() and removed == set()
+
+
+@pytest.mark.parametrize("raw", ["Foo_Bar", "foo Bar", "Foo  Bar"])
+def test_sync_category_spelling_variants_converge_in_one_pass(raw):
+    """en 名残留行的非规范拼写首轮一次替换为目标分类，第二轮幂等，不先删后补。"""
+    mapping = {"Foo Bar": "中文分类"}
+    managed = {"Foo Bar", "中文分类"}
+    text = f"正文\n[[Category:{raw}]]\n"
+    # 首轮：registered 为源码行带入的规范名 Foo Bar（不得误判为模板带入而漏补中文目标）。
+    new, *_ = rc.compute_sync(
+        text, {"Foo Bar"}, ["Foo Bar"], mapping, managed, set(), set()
+    )
+    assert new == "正文\n[[Category:中文分类]]\n"
+    second, added, removed, _, _ = rc.compute_sync(
+        new, {"中文分类"}, ["Foo Bar"], mapping, managed, set(), set()
+    )
+    assert second is None and added == set() and removed == set()
+
+
+def test_sync_category_duplicate_spelling_variants_dedup():
+    """同一规范分类的不同拼写重复行仍按受管重复行去重并收敛。"""
+    mapping = {"Foo Bar": "Foo Bar"}
+    managed = {"Foo Bar"}
+    text = "正文\n[[Category:Foo_Bar]]\n[[Category:Foo  Bar]]\n"
+    new, *_ = rc.compute_sync(
+        text, {"Foo Bar"}, ["Foo Bar"], mapping, managed, set(), set()
+    )
+    assert new == "正文\n[[Category:Foo Bar]]\n"
+    assert (
+        rc.compute_sync(new, {"Foo Bar"}, ["Foo Bar"], mapping, managed, set(), set())[
+            0
+        ]
+        is None
+    )
+
+
 # endregion
 # region find_autoempty
 def test_find_autoempty():

@@ -59,6 +59,23 @@ def test_strip_category_standalone_lines_cleanly_removed():
     assert out == "正文\r\n尾段"
 
 
+def test_strip_category_keeps_inline_comment_nowiki_and_multiline_comment():
+    src = (
+        "[[Category:Foo]]<!-- 同行注释 -->\r\n"
+        "[[Category:Bar]] <!-- 多行注释起点\n仍在注释里 [[Category:Keep]] -->尾\r\n"
+        "<nowiki>[[Category:Raw]]</nowiki> [[Category:Baz]]\r\n"
+        "[[Category:Solo]]\r\n"
+        "尾行\r\n"
+    )
+    out = tb.strip_en_categories(src)
+    assert (
+        "<!-- 同行注释 -->\r\n"
+        " <!-- 多行注释起点\n仍在注释里 [[Category:Keep]] -->尾\r\n"
+        "<nowiki>[[Category:Raw]]</nowiki> \r\n"
+        "尾行\r\n"
+    ) == out
+
+
 def _page_dict(title, text, missing=False):
     if missing:
         return {"title": title, "missing": True}
@@ -150,8 +167,13 @@ def run_transfer(
     en_list=("Covered", "Copy"),
     en_redirects=None,
     en_texts=None,
+    en_namespaces=None,
     zh_covered=None,
+    ns_style="int",
+    infos=None,
 ):
+    from pywikibot.site import Namespace
+
     en = FakeSite("en", en_list=en_list)
     zh = FakeSite("zh")
     calls = []
@@ -180,24 +202,50 @@ def run_transfer(
                 final = (en_redirects or {}).get(t, t)
                 content = (en_texts or {}).get(final, "正文")
                 out[t] = _page_dict(final, content)
+                out[t]["ns"] = (en_namespaces or {}).get(final, 0)
         return out
 
     class FakePage(FakeTitlePage):
+        def __init__(self, title, site=zh):
+            super().__init__(title)
+            self.site = (
+                FakeSite("other")
+                if title.partition(":")[0].lower() in ("en", "wikipedia")
+                else site
+            )
+            prefix = title.partition(":")[0]
+            self._ns = {
+                "Template": 10,
+                "模板": 10,
+                "User": 2,
+                "用户": 2,
+                "Category": 14,
+                "分类": 14,
+            }.get(prefix, 0)
+
+        def namespace(self):
+            if ns_style == "int":
+                return self._ns
+            return Namespace(self._ns)
+
         def save(self, **kwargs):
             calls.append((self._title, self.text, kwargs))
             if self._title == conflict:
                 raise pwb.exceptions.PageCreatedConflictError(0)
 
-    monkeypatch.setattr(pwb, "handle_args", lambda *args: None)
-    monkeypatch.setattr(pwb.config, "simulate", False)
+    monkeypatch.setattr(tb, "script_args", lambda: False)
+    monkeypatch.setattr(tb, "zh_site", lambda: zh)
     monkeypatch.setattr(
         pwb, "Site", lambda lang="zh", family=None: en if lang == "en" else zh
     )
-    monkeypatch.setattr(pwb, "Page", lambda site, title: FakePage(title))
+    monkeypatch.setattr(pwb, "Page", lambda site, title: FakePage(title, site))
     monkeypatch.setattr(pwb.config, "simulate", simulate)
     monkeypatch.setattr(tb, "read_namespace", fake_read_namespace)
     monkeypatch.setattr(tb, "query_pages", fake_query_pages)
-    monkeypatch.setattr(pwb, "info", lambda *args: None)
+    if infos is None:
+        monkeypatch.setattr(pwb, "info", lambda *args: None)
+    else:
+        monkeypatch.setattr(pwb, "info", lambda *a: infos.append(" ".join(map(str, a))))
     monkeypatch.setattr(
         pwb, "warning", lambda *args: warnings.append(" ".join(map(str, args)))
     )
@@ -256,3 +304,86 @@ def test_transferbot_conflict_en_skips_both_copy_and_redirect(monkeypatch):
     assert "Disputed" not in titles  # 不建猜测目标的重定向，也不重复搬内容
     assert "Copy" in titles  # 其它无争议页照常处理
     assert any("角色:甲" in w and "角色:乙" in w for w in warnings)
+
+
+def test_transferbot_redirect_to_template_or_user_is_not_created(monkeypatch):
+    """en ns0 原始枚举后 follow redirect 到模板/用户空间终态，禁止在 zh 建页。"""
+    calls, _, warnings = run_transfer(
+        monkeypatch,
+        en_list=["AliasTpl", "AliasUser", "Copy"],
+        en_redirects={
+            "AliasTpl": "Template:Fixture",
+            "AliasUser": "User:Someone",
+        },
+        en_texts={"Template:Fixture": "{{fixture}}", "User:Someone": "用户页"},
+    )
+    titles = [t for t, _, _ in calls]
+    assert titles == ["Copy"]
+    assert warnings
+
+
+@pytest.mark.parametrize(
+    "bad_title",
+    ["Template:Bad", "模板:Bad", "User:Bad", "用户:Bad", "Category:Bad", "en:Inter"],
+)
+def test_transferbot_both_creation_paths_guard_site_and_namespace(
+    monkeypatch, bad_title
+):
+    """重定向创建与正文搬运两条路径都检查 zh 解析后的 site 与 namespace。"""
+    # 1. 正文搬运路径：未经认领，直接搬内容。
+    calls, _, _ = run_transfer(
+        monkeypatch, en_list=[bad_title, "角色:合法前缀"], zh_covered={}
+    )
+    assert [t for t, _, _ in calls] == ["角色:合法前缀"]
+
+    # 2. 建重定向路径：zh 正文以 [[en:bad_title]] 认领缺失标题。
+    calls, _, _ = run_transfer(
+        monkeypatch,
+        en_list=[bad_title, "术语:合法重定向"],
+        zh_covered={
+            "目标甲": f"[[en:{bad_title}]]",
+            "目标乙": "[[en:术语:合法重定向]]",
+        },
+    )
+    assert [t for t, _, _ in calls] == ["术语:合法重定向"]
+    assert calls[0][1].startswith("#REDIRECT")
+
+
+def test_transferbot_simulate_keeps_valid_pseudo_prefix_and_skips_unmanaged(
+    monkeypatch,
+):
+    """dry-run 不保存，伪前缀正常报告将搬运，越界目标仍不进入搬运计划。"""
+    infos = []
+    monkeypatch.setattr(tb.pwb, "info", lambda *a: infos.append(" ".join(map(str, a))))
+    calls, _, _ = run_transfer(
+        monkeypatch,
+        simulate=True,
+        en_list=["角色:新角色", "Template:Skip"],
+        zh_covered={},
+        infos=infos,
+    )
+    assert calls == []
+    assert any("将搬运 角色:新角色" in line for line in infos)
+    assert not any("Template:Skip" in line and "将搬运" in line for line in infos)
+
+
+@pytest.mark.parametrize("ns_style", ["int", "namespace_obj"])
+def test_transferbot_namespace_return_types_supported(monkeypatch, ns_style):
+    """同时核对 Namespace 和整数命名空间。"""
+    calls, _, _ = run_transfer(
+        monkeypatch,
+        en_list=["Template:Skip", "Copy"],
+        zh_covered={},
+        ns_style=ns_style,
+    )
+    assert [t for t, _, _ in calls] == ["Copy"]
+
+
+def test_foreign_namespace_is_not_zh_main_even_if_prefix_is_local_unknown(monkeypatch):
+    calls, _, _ = run_transfer(
+        monkeypatch,
+        en_list=["Alias", "Copy"],
+        en_redirects={"Alias": "EnProject:Index"},
+        en_namespaces={"EnProject:Index": 4},
+    )
+    assert [title for title, _, _ in calls] == ["Copy"]

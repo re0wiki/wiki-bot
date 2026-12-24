@@ -332,6 +332,24 @@ def test_translation_rules_order_independent():
         assert build(entries) == expected
 
 
+def test_literal_parentheses_survive_alternation(monkeypatch):
+    import runpy
+
+    from repo_loader import REPO_ROOT
+
+    entries = [
+        translations.Entry(std="甲", aliases=("丙(丁)",)),
+        translations.Entry(std="乙(二)", aliases=("(?<!字)[伍五](号)",)),
+        translations.Entry(std="后项", aliases=("末项",)),
+    ]
+    monkeypatch.setattr(translations, "ENTRIES", entries)
+    rules = runpy.run_path(str(REPO_ROOT / "user-fixes.py"), init_globals={"fixes": {}})
+    text = "丙(丁) 丙:丁) 乙(二) 字五号 伍号 末项"
+    for old, replacement in rules["fixes"]["translation"]["replacements"]:
+        text = re.sub(old, replacement, text)
+    assert text == "甲 丙:丁) 乙(二) 字五号 乙(二) 后项"
+
+
 def test_entries_no_duplicate_names():
     dup = [k for k, v in Counter(e.std for e in ENTRIES).items() if v > 1]
     assert not dup, f"ENTRIES 存在重名条目: {dup}"

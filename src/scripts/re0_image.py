@@ -47,6 +47,7 @@ from pywikibot.tools import compute_file_hash
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from src.atomic_json import write_json
+from src.wiki_cli import check_zh_site, script_args
 
 YOUTUBE_MIME = "video/youtube"
 PENDING_VIDEOS = (
@@ -445,9 +446,7 @@ def import_videos(
     if not queue:
         return len(failed_keys)
 
-    site.login()
-    if site.user() != "IchiSanNi":
-        raise RuntimeError("未登录预期的 zh 机器人账号")
+    check_zh_site(site)
     uri = (
         site.scriptpath()
         + "/wikia.php?"
@@ -619,43 +618,65 @@ def _recompress_png(filename: str) -> str | None:
                 target_path.unlink(missing_ok=True)
 
 
-def _upload_file(image: pwb.FilePage, filename: str) -> bool:
+def _upload_file(image: pwb.FilePage, filename: str, *, site) -> bool:
     text = f"[[en:{image.title()}]]"
-    target = pwb.FilePage(pwb.Site("zh", "re0"), image.title(with_ns=False))
+    target = pwb.FilePage(site, image.title(with_ns=False))
     return target.upload(
         filename,
-        comment=text,
+        summary=text,
         text=text,
         report_success=False,
         ignore_warnings=True,
     )
 
 
-def upload_one(image: pwb.FilePage, filename: str) -> bool:
+def upload_one(image: pwb.FilePage, filename: str, *, site=None) -> bool:
     """从绑定的 filename 上传 image；原图失败时以逐像素一致的 8 位静态 PNG 重编码文件重试。
 
     兜底保留像素与 sRGB/gAMA/DPI，但 zh 文件压缩字节和 SHA-1 可与 en 不同。
+    最终失败时以 error 日志记录图片标题及原图与兜底各自的具体原因。
     """
+    if site is None:
+        site = pwb.Site("zh", "re0")
+        check_zh_site(site)
+    title = image.title()
     try:
-        if _upload_file(image, filename):
+        if _upload_file(image, filename, site=site):
             return True
+        original_reason = "original upload returned False"
     except Exception as e:  # noqa: BLE001 - 继续尝试下述无损重编码兜底
-        pwb.logging.error(e)
+        original_reason = f"original upload raised {type(e).__name__}: {e}"
     try:
         recompressed = _recompress_png(filename)
     except Exception as e:  # noqa: BLE001 - 整批完成后统一非零报告
-        pwb.logging.error(e)
+        pwb.logging.error(
+            "FAILED to upload %s: %s; recompression raised %s: %s",
+            title,
+            original_reason,
+            type(e).__name__,
+            e,
+        )
         return False
     if recompressed is None:
+        pwb.logging.error(
+            "FAILED to upload %s: %s; recompression unavailable",
+            title,
+            original_reason,
+        )
         return False
-    pwb.logging.info("Retrying upload of %s with recompressed PNG", image.title())
+    pwb.logging.info("Retrying upload of %s with recompressed PNG", title)
     try:
-        return _upload_file(image, recompressed)
+        if _upload_file(image, recompressed, site=site):
+            return True
+        fallback_reason = "recompressed upload returned False"
     except Exception as e:  # noqa: BLE001 - 整批完成后统一非零报告
-        pwb.logging.error(e)
-        return False
+        fallback_reason = f"recompressed upload raised {type(e).__name__}: {e}"
     finally:
         Path(recompressed).unlink(missing_ok=True)
+    pwb.logging.error(
+        "FAILED to upload %s: %s; %s", title, original_reason, fallback_reason
+    )
+    return False
 
 
 def download_all(
@@ -677,20 +698,33 @@ def download_all(
     return downloaded
 
 
-def upload_all(items: list[tuple[pwb.FilePage, str]]) -> int:
-    """按绑定的 (FilePage, 本地路径) 逐项上传并返回失败数；失败项不阻断后续项。"""
-    pwb.Site("zh", "re0").login()
+def upload_all(items: list[tuple[pwb.FilePage, str]], *, site=None) -> int:
+    """按绑定的 (FilePage, 本地路径) 逐项上传并返回失败数；失败项不阻断后续项。
+
+    上传前统一登录并核验预期账号，批内所有上传复用该已验证站点。
+    """
+    if site is None:
+        site = pwb.Site("zh", "re0")
+    check_zh_site(site)
     failed = 0
     for image, filename in tqdm(items, "Uploading images"):
-        if not upload_one(image, filename):
+        try:
+            ok = upload_one(image, filename, site=site)
+        except Exception as e:  # noqa: BLE001 - 单项未预期异常不阻断其余图片
+            pwb.logging.error(
+                "FAILED to upload %s: unexpected error %s: %s",
+                image.title(),
+                type(e).__name__,
+                e,
+            )
+            ok = False
+        if not ok:
             failed += 1
     return failed
 
 
 def main() -> None:
-    # 必须消费 -simulate/-always 等全局参数：config.simulate 只在 handle_args
-    # 里设置，不调用则 main.py -s 干跑对本脚本无效，会真实上传。
-    pwb.handle_args()
+    script_args()
     en = pwb.Site("en", "re0")
     zh = pwb.Site("zh", "re0")
     en_images = list_images(en)
@@ -722,7 +756,7 @@ def main() -> None:
         with TemporaryDirectory() as tmp_dir:
             downloaded = download_all(diff, tmp_dir)
             failed += len(diff) - len(downloaded)
-            failed += upload_all(downloaded)
+            failed += upload_all(downloaded, site=zh)
     state_path = PENDING_VIDEOS
     if video_titles or state_path.exists():
         en_videos, en_md_errors = (

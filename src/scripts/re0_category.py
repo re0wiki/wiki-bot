@@ -53,6 +53,7 @@ from pywikibot import config
 from pywikibot.exceptions import EditConflictError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.wiki_cli import script_args, zh_site
 from src.wiki_read import fetch_categories, page_text, query_pages, read_namespace
 from src.wiki_text import active_text, en_title, en_titles, normalize
 
@@ -262,20 +263,21 @@ def unmapped_categories(en_cats, mapping, excluded, conflicted):
 
 
 def source_category_state(text, managed, excluded):
-    """收集源码分类、待清空分类及受管行出现次数。"""
-    source_lines = [m.group(1).strip() for m in _standalone(text, CAT_LINE_RE)]
+    """收集源码分类、待清空分类及受管行出现次数（统一按规范名比较）。"""
+    source_lines = [
+        normalize(m.group(1).strip()) for m in _standalone(text, CAT_LINE_RE)
+    ]
     source_names = set(source_lines)
-    current = {n for n in source_names if normalize(n) in managed}
-    purged = {n for n in source_names if normalize(n) in excluded}
-    managed_counts = Counter(
-        normalize(raw) for raw in source_lines if normalize(raw) in managed
-    )
+    current = source_names & managed
+    purged = source_names & excluded
+    managed_counts = Counter(n for n in source_lines if n in managed)
     return source_names, current, purged, managed_counts
 
 
 def desired_categories(source_names, registered, en_cats, mapping, excluded, init_cats):
     """计算应写源码的分类与 Init 带入缺失报告。"""
-    non_source = set(registered) - source_names
+    registered_norm = {normalize(r) for r in registered}
+    non_source = registered_norm - source_names
     desired = {
         mapping[c]
         for c in en_cats
@@ -287,7 +289,7 @@ def desired_categories(source_names, registered, en_cats, mapping, excluded, ini
         if c in mapping
         and c not in excluded
         and mapping[c] in init_cats
-        and mapping[c] not in registered
+        and mapping[c] not in registered_norm
     ]
     return desired, init_missing
 
@@ -525,8 +527,8 @@ def sync_category_pages(
 
 
 if __name__ == "__main__":
-    pwb.handle_args()  # -always 等忽略：不询问；-s 走 config.simulate 分支
-    zh = pwb.Site()
+    script_args()
+    zh = zh_site()
     en = pwb.Site("en", "re0")
 
     # 1. 映射发现（zh 分类命名空间全量源码）+ 报告页的人工不同步清单

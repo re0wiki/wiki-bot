@@ -369,11 +369,17 @@ def test_recompress_png_rejects_animated_png(tmp_path):
 
 def test_upload_all_counts_failures(monkeypatch, tmp_path):
     class FakeSite:
+        code = "zh"
+        family = SimpleNamespace(name="re0")
+
         def login(self):
             return None
 
+        def user(self):
+            return "IchiSanNi"
+
     monkeypatch.setattr(img.pwb, "Site", lambda *args: FakeSite())
-    monkeypatch.setattr(img, "upload_one", lambda image, filename: image != "bad")
+    monkeypatch.setattr(img, "upload_one", lambda image, filename, **kw: image != "bad")
     items = [(name, str(tmp_path / name)) for name in ("good", "bad")]
     assert img.upload_all(items) == 1
 
@@ -401,7 +407,7 @@ def test_upload_one_recompresses_only_after_original_failure(
             calls.append((filename, Path(filename).read_bytes(), kwargs))
             return results[len(calls) - 1]
 
-    monkeypatch.setattr(img.pwb, "Site", lambda *args: object())
+    monkeypatch.setattr(img.pwb, "Site", lambda *args: FakeWikiSite("zh"))
     monkeypatch.setattr(img.pwb, "FilePage", FakeUploader)
     image = FakeDownloadImage("image.png", True)
     assert img.upload_one(image, str(source)) is True
@@ -411,7 +417,7 @@ def test_upload_one_recompresses_only_after_original_failure(
     assert source.read_bytes() == original_bytes
     for _, _, kwargs in calls:
         assert kwargs == {
-            "comment": "[[en:File:image.png]]",
+            "summary": "[[en:File:image.png]]",
             "text": "[[en:File:image.png]]",
             "report_success": False,
             "ignore_warnings": True,
@@ -443,23 +449,25 @@ def test_upload_one_honors_false_result(monkeypatch, tmp_path):
         def upload(self, filename, **kwargs):
             return False
 
-    monkeypatch.setattr(img.pwb, "Site", lambda *args: object())
+    monkeypatch.setattr(img.pwb, "Site", lambda *args: FakeWikiSite("zh"))
     monkeypatch.setattr(img.pwb, "FilePage", FakeUploader)
     image = FakeDownloadImage("bad.png", True)
     assert img.upload_one(image, str(tmp_path / "bad.png")) is False
 
 
 def test_main_uploads_only_downloaded_and_raises_on_failure(monkeypatch, tmp_path):
-    monkeypatch.setattr(img.pwb, "handle_args", lambda *args: None)
+    monkeypatch.setattr(img, "script_args", lambda: False)
     monkeypatch.setattr(img.pwb.config, "simulate", False)
-    monkeypatch.setattr(img.pwb, "Site", lambda *args: object())
+    monkeypatch.setattr(img.pwb, "Site", lambda *args: FakeWikiSite("zh"))
     # 两次 list_images 分别对应 en/zh。
     responses = iter([{"bad.png": PNG}, {}])
     monkeypatch.setattr(img, "list_images", lambda site: next(responses))
     monkeypatch.setattr(img.pwb, "FilePage", lambda site, title: title)
     monkeypatch.setattr(img, "download_all", lambda images, tmp_dir: [])
     uploaded = []
-    monkeypatch.setattr(img, "upload_all", lambda items: uploaded.append(items) or 0)
+    monkeypatch.setattr(
+        img, "upload_all", lambda items, **kw: uploaded.append(items) or 0
+    )
     monkeypatch.setattr(img, "PENDING_VIDEOS", tmp_path / "pending.json", raising=False)
     with pytest.raises(RuntimeError, match="同步失败"):
         img.main()
@@ -506,7 +514,8 @@ class FakeWikiSite:
     """内存中的 wiki 替身：list=allimages 与 imageinfo 共享同一份站点状态。"""
 
     def __init__(self, lang: str, images=None):
-        self.lang = lang
+        self.lang = self.code = lang
+        self.family = SimpleNamespace(name="re0")
         self.images = dict(images or {})  # name -> {"ts","mime"} 或原始 allimages dict
         self.video_ids = {}  # bare title -> videoId / page dict override
         self.csrf_tokens = ["csrf-1"]
@@ -646,7 +655,7 @@ def log_texts(entries):
 
 
 def setup_main_env(monkeypatch, tmp_path, en_site, zh_site):
-    monkeypatch.setattr(img.pwb, "handle_args", lambda *args: None)
+    monkeypatch.setattr(img, "script_args", lambda: False)
     monkeypatch.setattr(img.pwb.config, "simulate", False)
     sites = {("en", "re0"): en_site, ("zh", "re0"): zh_site}
     monkeypatch.setattr(
@@ -851,7 +860,7 @@ def test_upload_one_fallback_uploads_recompressed_final_bytes(monkeypatch, tmp_p
             calls.append((self.title, Path(filename).read_bytes()))
             return len(calls) > 1
 
-    monkeypatch.setattr(img.pwb, "Site", lambda *args: object())
+    monkeypatch.setattr(img.pwb, "Site", lambda *args: FakeWikiSite("zh"))
     monkeypatch.setattr(img.pwb, "FilePage", Uploader)
     image = FakeDownloadImage("Map?A.png", True)
     assert img.upload_one(image, str(source)) is True
@@ -1343,3 +1352,237 @@ def test_readback_verified_log_records_actual_created_title(
     assert img.import_videos(site, {"en label": "vid-real"}) == 0
     infos = "\n".join(log_texts(capture_logs["info"]))
     assert "Real YT Name -2" in infos and "vid-real" in infos
+
+
+# region 上传失败逐项原因与登录账号校验
+def test_upload_one_logs_title_and_original_false_when_recompress_unavailable(
+    monkeypatch, tmp_path, capture_logs
+):
+    source = tmp_path / "photo.jpg"
+    Image.new("RGB", (1, 1)).save(source, format="JPEG")
+    monkeypatch.setattr(img, "_upload_file", lambda *a, **kw: False)
+
+    image = FakeDownloadImage("photo.jpg", True)
+    assert img.upload_one(image, str(source), site=FakeWikiSite("zh")) is False
+    errors = "\n".join(log_texts(capture_logs["error"]))
+    assert "photo.jpg" in errors
+    assert "False" in errors
+    assert "recompression unavailable" in errors
+
+
+def test_upload_one_logs_original_and_recompress_exceptions(
+    monkeypatch, tmp_path, capture_logs
+):
+    source = tmp_path / "broken.png"
+    source.write_bytes(b"not a png")
+
+    def raise_upload(*a, **kw):
+        raise RuntimeError("orig upload boom")
+
+    def raise_recompress(*a, **kw):
+        raise ValueError("png decode boom")
+
+    monkeypatch.setattr(img, "_upload_file", raise_upload)
+    monkeypatch.setattr(img, "_recompress_png", raise_recompress)
+
+    image = FakeDownloadImage("broken.png", True)
+    assert img.upload_one(image, str(source), site=FakeWikiSite("zh")) is False
+    errors = "\n".join(log_texts(capture_logs["error"]))
+    assert "broken.png" in errors
+    assert "orig upload boom" in errors
+    assert "png decode boom" in errors
+
+
+@pytest.mark.parametrize("fallback_exc", [None, "raises"])
+def test_upload_one_logs_fallback_failure_reason_and_cleans_temp(
+    monkeypatch, tmp_path, capture_logs, fallback_exc
+):
+    source = tmp_path / "retry.png"
+    make_png(source)
+    attempts = []
+
+    def fake_upload(image, filename, *, site=None):
+        attempts.append(filename)
+        if len(attempts) == 1:
+            return False
+        if fallback_exc == "raises":
+            raise RuntimeError("fallback boom")
+        return False
+
+    monkeypatch.setattr(img, "_upload_file", fake_upload)
+    image = FakeDownloadImage("retry.png", True)
+    assert img.upload_one(image, str(source), site=FakeWikiSite("zh")) is False
+    assert len(attempts) == 2
+    assert not Path(attempts[1]).exists()  # 重编码临时文件已清理
+    errors = "\n".join(log_texts(capture_logs["error"]))
+    assert "retry.png" in errors
+    if fallback_exc == "raises":
+        assert "fallback boom" in errors
+    else:
+        assert "recompressed upload returned False" in errors
+
+
+def test_upload_all_reuses_verified_site_and_logs_unexpected_errors(
+    monkeypatch, tmp_path, capture_logs
+):
+    class FakeSite:
+        code = "zh"
+        family = SimpleNamespace(name="re0")
+
+        def __init__(self):
+            self.logged_in = False
+
+        def login(self):
+            self.logged_in = True
+
+        def user(self):
+            assert self.logged_in
+            return "IchiSanNi"
+
+    site = FakeSite()
+    site_calls = []
+
+    def fake_site(*args):
+        site_calls.append(args)
+        return site
+
+    monkeypatch.setattr(img.pwb, "Site", fake_site)
+    seen_sites = []
+    seen_files = []
+    uploaded_titles = []
+
+    class Uploader:
+        def __init__(self, target_site, title):
+            seen_sites.append(target_site)
+            self.title = title
+
+        def upload(self, filename, **kwargs):
+            uploaded_titles.append(self.title)
+            seen_files.append(filename)
+            return self.title != "bad.png"
+
+    monkeypatch.setattr(img.pwb, "FilePage", Uploader)
+    real_upload_one = img.upload_one
+
+    def guarded_upload_one(image, filename, *, site=None):
+        if image.name == "crash.png":
+            raise RuntimeError("unexpected upload crash")
+        return real_upload_one(image, filename, site=site)
+
+    monkeypatch.setattr(img, "upload_one", guarded_upload_one)
+    p1, p2, p3, p4 = [
+        str(tmp_path / n) for n in ("bad.png", "crash.png", "ok.png", "x.png")
+    ]
+    for p in (p1, p2, p3, p4):
+        Path(p).write_bytes(b"data")
+    items = [
+        (FakeDownloadImage("bad.png", True), p1),
+        (FakeDownloadImage("crash.png", True), p2),
+        (FakeDownloadImage("ok.png", True), p3),
+        (FakeDownloadImage("x.png", True), p4),
+    ]
+    assert img.upload_all(items) == 2
+    assert site.logged_in is True
+    assert len(site_calls) == 1  # 复用 upload_all 已验证的同一站点对象
+    assert uploaded_titles == ["bad.png", "ok.png", "x.png"]
+    assert seen_sites and all(s is site for s in seen_sites)
+    errors = "\n".join(log_texts(capture_logs["error"]))
+    assert "crash.png" in errors and "unexpected upload crash" in errors
+
+
+def test_upload_all_wrong_account_never_uploads(monkeypatch, tmp_path):
+    class WrongSite:
+        code = "zh"
+        family = SimpleNamespace(name="re0")
+
+        def __init__(self):
+            self.logged_in = False
+
+        def login(self):
+            self.logged_in = True
+
+        def user(self):
+            return "ImposterBot"
+
+    site = WrongSite()
+    monkeypatch.setattr(img.pwb, "Site", lambda *args: site)
+
+    def forbidden(*a, **kw):
+        raise AssertionError("错误账号不得触发任何上传")
+
+    monkeypatch.setattr(img.pwb, "FilePage", forbidden)
+    monkeypatch.setattr(img, "upload_one", forbidden)
+    source = tmp_path / "a.png"
+    source.write_bytes(b"x")
+    with pytest.raises(RuntimeError, match="账号"):
+        img.upload_all([(FakeDownloadImage("a.png", True), str(source))])
+    assert site.logged_in is True
+
+
+def test_import_videos_wrong_account_never_fetches_token_or_posts(
+    monkeypatch, tmp_path
+):
+    site = FakeWikiSite("zh")
+    monkeypatch.setattr(site, "user", lambda: "ImposterBot")
+    state_file = tmp_path / "pending.json"
+
+    def forbidden(*a, **kw):
+        raise AssertionError("错误账号不得取 token 或裸 POST")
+
+    monkeypatch.setattr(img.http, "request", forbidden)
+    with pytest.raises(RuntimeError, match="账号"):
+        img.import_videos(site, {"en pv": "vid-wrong-acct"}, state_path=state_file)
+    assert site.logged_in is True
+    assert site.token_calls == 0
+    if state_file.exists():
+        assert "vid-wrong-acct" not in json.loads(
+            state_file.read_text(encoding="utf-8")
+        )
+
+
+def test_main_wrong_zh_account_blocks_image_upload_and_video_post(
+    monkeypatch, tmp_path
+):
+    en_site = FakeWikiSite("en")
+    zh_site = FakeWikiSite("zh")
+    en_site.add_image("A.png", PNG["mime"])
+    en_site.add_youtube_video("PV", "vid-blocked")
+    setup_main_env(monkeypatch, tmp_path, en_site, zh_site)
+    monkeypatch.setattr(zh_site, "user", lambda: "ImposterBot")
+    uploads = []
+
+    def forbidden(*a, **kw):
+        raise AssertionError("错误账号下不得上传或裸 POST")
+
+    monkeypatch.setattr(img.http, "request", forbidden)
+    monkeypatch.setattr(
+        img.pwb,
+        "FilePage",
+        lambda site, title: (
+            FakeZhFilePage(site, title, uploads, {})
+            if site is zh_site
+            else FakeEnFilePage(site, title)
+        ),
+    )
+    monkeypatch.setattr(
+        img,
+        "download_all",
+        lambda images, tmp_dir: [(images[0], "unused.png")],
+    )
+    with pytest.raises(RuntimeError, match="账号"):
+        img.main()
+    assert zh_site.logged_in is True
+    assert uploads == []
+
+
+# endregion
+
+
+def test_media_rejects_other_site_even_with_expected_account(tmp_path):
+    site = FakeWikiSite("en")
+    with pytest.raises(RuntimeError, match="目标"):
+        img.upload_all([], site=site)
+    assert not site.logged_in
+    with pytest.raises(RuntimeError, match="目标"):
+        img.import_videos(site, {"title": "id"}, state_path=tmp_path / "pending.json")
+    assert not site.logged_in and site.token_calls == 0

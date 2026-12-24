@@ -163,6 +163,44 @@ def test_commented_and_nowiki_galleries_not_counted():
     assert res.text.endswith("{{注释列表}}")
 
 
+def test_galleries_inside_parser_functions_not_counted_or_replaced():
+    """解析函数（#if、#tag:tabber）内的画廊受保护，两侧计数与替换都只针对外部画廊。"""
+    zh = (
+        "{{#if:yes|<gallery>KEEP</gallery>}}\n"
+        "{{#tag:tabber|A=<gallery>TABKEEP</gallery>}}\n"
+        "<gallery>old.png</gallery>\n"
+        "{{注释列表}}"
+    )
+    en = (
+        "{{#if:yes|<gallery>ENKEEP</gallery>}}\n"
+        "{{#tag:tabber|A=<gallery>ENTAB</gallery>}}\n"
+        "<gallery>new.png</gallery>"
+    )
+    res = g.merge_galleries(zh, en)
+    assert res.text is not None and not res.is_tabber
+    assert "{{#if:yes|<gallery>KEEP</gallery>}}" in res.text
+    assert "{{#tag:tabber|A=<gallery>TABKEEP</gallery>}}" in res.text
+    assert "ENKEEP" not in res.text and "ENTAB" not in res.text
+    assert "<gallery>new.png</gallery>" in res.text
+    assert "old.png" not in res.text
+    assert res.text.endswith("{{注释列表}}")
+
+
+def test_galleries_in_deeply_nested_templates_protected():
+    """多层嵌套模板及其参数里的画廊不被替换，外部正常画廊仍同步。"""
+    inner = "{{Note|{{B|{{C|abc}}}}|<gallery>KEEP</gallery>}}"
+    pf_inner = f"{{{{#if:yes|{inner}}}}}"
+    zh = f"{inner}\n{pf_inner}\n<gallery>old.png</gallery>\n<gallery>{{{{Ruby|示例|text}}}}</gallery>"
+    en = "<gallery>new1.png</gallery>\n<gallery>new2.png</gallery>"
+    res = g.merge_galleries(zh, en)
+    assert res.text is not None and not res.is_tabber
+    assert inner in res.text
+    assert pf_inner in res.text
+    assert "<gallery>new1.png</gallery>" in res.text
+    assert "<gallery>new2.png</gallery>" in res.text
+    assert "old.png" not in res.text
+
+
 # endregion
 
 

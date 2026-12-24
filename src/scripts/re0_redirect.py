@@ -24,6 +24,7 @@ from pywikibot.exceptions import PageCreatedConflictError
 from pywikibot.pagegenerators import GeneratorFactory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.wiki_cli import script_args, zh_site
 from src.wiki_text import normalize
 
 REGEX = re.compile(r".+?:(.+)")
@@ -72,8 +73,8 @@ def save_new_redirect(site, stem: str, target: str) -> bool:
 
 def main() -> None:
     factory = GeneratorFactory()
-    factory.handle_args(pwb.handle_args())  # -always 无需处理：不询问，-s 走下方分支
-    site = pwb.Site()
+    script_args(factory)
+    site = zh_site()
     gen = factory.getCombinedGenerator()  # 只要标题，不预载内容
     assert gen is not None  # -start: 系列参数必定给出生成器
     stem_to_prefixed = collect_stems(page.title() for page in gen)

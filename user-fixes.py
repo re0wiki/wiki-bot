@@ -13,6 +13,9 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import translations
+from src.jobs.starts import MEDIAWIKI_JS
+from src.jobs.starts import starts_base as generator_base
+from src.jobs.starts import starts_more as generator_more
 
 # 伪命名空间登记前缀（唯一权威清单）：主空间文章页靠标题前缀分类，
 # Module:Init 按这些简体前缀自动分类（繁体前缀不入分类）。
@@ -28,21 +31,12 @@ PSEUDO_PREFIXES = [
     "设定集、画集",
 ]
 
-# generator_base/generator_more 是 jobs/starts.py 中 ns_base/ns_more 的副本：
-# 本文件由 pwb/pywikibot/fixes.py exec（无法 import 仓库包），两处事实源需手工同步。
-generator_base = [
-    "-start::!",
-    "-start:project:!",
-    "-start:template:!",
-    "-start:category:!",
-]
-generator_more = generator_base + ["-start:module:!", "-start:mediawiki:!"]
-
 base: dict[str, bool | dict] = {
     "regex": True,
     "nocase": True,
     "exceptions": {
         "inside-tags": ["keep", "interwiki"],
+        "title": [MEDIAWIKI_JS],
     },
 }
 
@@ -211,9 +205,8 @@ user_fixes["anti-ve"] = {
     "regex": True,
     "nocase": True,
     "exceptions": {
-        # wikitable（含嵌套）与 HTML <table> 由 _outside_nested_tables 保护（同时覆盖
-        # 只传 inside-tags 的离线复刻器）；不用 textlib 的 table 正则，避免注释里的
-        # 假 {| 跨到真实 |} 形成异常区间并罩住表外文本。
+        # wikitable（含嵌套）与 HTML <table> 由 _outside_nested_tables 保护。
+        # 不用 textlib 的 table 正则，避免注释里的假 {| 跨到真实 |} 罩住表外文本。
         "inside-tags": ["keep", "interwiki", "template"],
     },
     "generator": generator_base,
@@ -477,7 +470,7 @@ user_fixes["para"] = base | {
 }
 
 # 所有 para 替换都按匹配点判断表格深度；textlib 的 table 例外不支持嵌套表格
-user_fixes["para"]["replacements"] = [  # ty: ignore[invalid-assignment]
+user_fixes["para"]["replacements"] = [
     (pattern, partial(_outside_nested_tables, replacement=repl))
     for pattern, repl in user_fixes["para"]["replacements"]  # ty: ignore[not-iterable]
 ]
@@ -647,11 +640,6 @@ def p2st(pattern: str):
     return "".join(out)
 
 
-def _noncap(pattern):
-    """内层捕获组转非捕获：合成 alternation 后用 lastindex 定位是哪条规则命中。"""
-    return re.sub(r"\((?!\?)", "(?:", pattern)
-
-
 def expand_class_pattern(pattern):
     """pattern 的全组合展开：剥离零宽 lookaround 后，纯「字面+字符类」核心返回成员集。
 
@@ -731,8 +719,9 @@ def _build_translation_rules(entries):
 translation_name_rules, _alt_items, translation_pairs = _build_translation_rules(
     translations.ENTRIES
 )
-_alt_targets = [n for _, _, n in _alt_items]
-_alt_pattern = "|".join(f"({_noncap(p)})" for _, p, _ in _alt_items)
+# 以外层组名分发，不改写转义括号、字符类或别名自带的捕获组。
+_alt_targets = {f"term{i}": n for i, (_, _, n) in enumerate(_alt_items)}
+_alt_pattern = "|".join(f"(?P<term{i}>{p})" for i, (_, p, _) in enumerate(_alt_items))
 
 
 class _AltSub:
@@ -743,7 +732,7 @@ class _AltSub:
         self._pairs = set()
 
     def __call__(self, m):
-        target = self._targets[m.lastindex - 1]
+        target = self._targets[m.lastgroup]
         # 仅繁简差异的写法不改写：MediaWiki 简繁转换已能把繁体写法显示为标准名、
         # 把繁体链接解析到简体页，源码层归一毫无收益，只会误伤与繁体同形的日文
         # （聖域/神龍/加護/王選 等整类）。恒等命中也走此分支（只消耗文本保长匹配）。
