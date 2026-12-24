@@ -161,14 +161,16 @@ def verify(root: Path) -> migrations.Plan | None:
     actual = {
         f.stem: f.read_text(encoding="utf-8") for f in (root / "lua").glob("*.lua")
     }
-    if any(not receipts.MONTH_RE.fullmatch(m) for m in actual):
-        raise ValueError("月表名无效")
+    bad_actual = sorted(m for m in actual if not build.is_enumerable_month(m))
+    if bad_actual:
+        raise ValueError(f"月表月份超出主模块可枚举范围：{bad_actual}")
     different = sorted(
         m for m in actual.keys() | expected.keys() if actual.get(m) != expected.get(m)
     )
     if different:
         raise ValueError(f"月表与当前源数据逐月重建结果不符：{different}")
 
+    # 实际月份已全数通过枚举范围检查，可按完整可见集合核对重数和待发 ID。
     dst_rows = [fields for text in actual.values() for fields, _ in parse_table(text)]
     dst_counter = Counter(tuple(row) for row in dst_rows)
     missing = src_counter - dst_counter
@@ -187,6 +189,13 @@ def verify(root: Path) -> migrations.Plan | None:
     if lost := (snapshots.keys() | receipts.pending_docs(root)) - actual.keys():
         raise ValueError(f"已发布或待确认的月份缺失：{sorted(lost)}")
     plan, before = migrations.prepare(root, buckets, actual, snapshots)
+    if plan is not None:
+        plan_months = (
+            set(plan.before) | set(plan.copies) | set(plan.final) | set(plan.base)
+        )
+        bad_plan = sorted(m for m in plan_months if not build.is_enumerable_month(m))
+        if bad_plan:
+            raise ValueError(f"迁移计划目标月超出可枚举范围：{bad_plan}")
     live_rows = [fields for text in before.values() for fields, _ in parse_table(text)]
     losses = live_losses(
         live_rows,

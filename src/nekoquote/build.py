@@ -11,12 +11,13 @@ import shutil
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
-from . import DATA
+from . import DATA, receipts
 from .lua_table import esc, field_value, parse_table, unescape
 from .state import stage_lock
 
 JST = timezone(timedelta(hours=9))
 EPOCH = 1288834974657
+MIN_MONTH = "2010-01"
 
 
 STATUS_RE = re.compile(r"(?:twitter|x)\.com/nezumiironyanko/status/(\d+)")
@@ -30,8 +31,10 @@ def snowflake_jst(tid):
     return (epoch_utc + timedelta(milliseconds=ms)).astimezone(JST)
 
 
-def is_valid_tweet_month(month: str, now: datetime | None = None) -> bool:
-    """只拒绝早于收录起点或晚于当前月的异常 ID，允许自然跨年。"""
+def is_enumerable_month(month: str, now: datetime | None = None) -> bool:
+    """主模块 data_names 与 bootstrap 共同枚举的合法月份（MIN_MONTH 至当前 JST 月）。"""
+    if not isinstance(month, str) or not receipts.MONTH_RE.fullmatch(month):
+        return False
     if now is None:
         now = datetime.now(JST)
     elif now.tzinfo is None:
@@ -39,7 +42,12 @@ def is_valid_tweet_month(month: str, now: datetime | None = None) -> bool:
     else:
         now = now.astimezone(JST)
     current = now.strftime("%Y-%m")
-    return "2010-01" <= month <= current
+    return MIN_MONTH <= month <= current
+
+
+def is_valid_tweet_month(month: str, now: datetime | None = None) -> bool:
+    """只拒绝早于收录起点或晚于当前月的异常 ID，允许自然跨年。"""
+    return is_enumerable_month(month, now=now)
 
 
 def fget(fields, name):
@@ -362,7 +370,7 @@ def merge_raw(
     return n
 
 
-def _base_month(fields, source_month, src):
+def _base_month(fields, source_month, src, now: datetime | None = None):
     month, key, note = derive_date(fields, source_month)
     if month is None and "第12集" in src:
         # 由里乌斯表实况抄录：同一推文不同措辞（实况表对应条目 2016-06-26，人工核定）
@@ -370,16 +378,26 @@ def _base_month(fields, source_month, src):
     if month is None:
         # lua_base 条目：文件名即正确月份（首建已验证放置），编者注等无日期条目直接继承
         month, note = source_month, "基线月继承"
+    elif not is_enumerable_month(month, now=now):
+        # 主模块与空目录 bootstrap 都枚举不到派生月；保留在原合法月并列出待核。
+        month, note = (
+            source_month,
+            f"派生月 {month} 超出可枚举范围，保留原月待核",
+        )
     return month, key, note
 
 
-def _load_base_buckets(data: Path | None = None):
+def _load_base_buckets(data: Path | None = None, now: datetime | None = None):
     buckets = {}
     existing_ids = set()
     total = 0
     root = DATA if data is None else Path(data)
     base_dir = root / "lua_base"
     for f in sorted(base_dir.glob("*.lua")):
+        if not is_enumerable_month(f.stem, now=now):
+            raise ValueError(
+                f"基线源月 {f.stem} 不在主模块与基线重建可枚举范围内（{f.name}）"
+            )
         text = f.read_text(encoding="utf-8")
         # parse_table 只在完整合法的 p.list 上返回列表；空表返回 []，
         # 损坏/截断月表直接抛 ValueError，绝不当作空月表。
@@ -390,7 +408,7 @@ def _load_base_buckets(data: Path | None = None):
             total += 1
             src = field_value(fields, "src")
             existing_ids.update(STATUS_RE.findall(src))
-            month, key, note = _base_month(fields, f.stem, src)
+            month, key, note = _base_month(fields, f.stem, src, now=now)
             buckets.setdefault(month, []).append(
                 {"fields": fields, "key": key, "from": f.stem, "note": note}
             )

@@ -2,7 +2,7 @@
 
 ## NekoQuote 月表与文档
 
-- `Module:NekoQuote/YYYY-MM` 存语录，已发布月表是重建基线的来源。`{{Q}}` 调用主模块，检索来源、中日文提问和回答；`table=YYYY-MM` 限定单月。`src/nekoquote/build.py` 的 `MAIN` 从 2010-01 枚举到当前 JST 月（与推文分桶一致），`pcall(require, …)` 跳过未建月表。加载出错也可能被跳过，空结果不能证明该月没有数据。
+- `Module:NekoQuote/YYYY-MM` 存语录，已发布月表是重建基线的来源。`{{Q}}` 调用主模块，检索来源、中日文提问和回答；`table=YYYY-MM` 限定单月（也只能筛选该枚举集合内的月份）。`src/nekoquote/build.py` 的 `MAIN` 与 `bootstrap` 从 2010-01 枚举到当前 JST 月（与 `is_enumerable_month` 判据一致），`pcall(require, …)` 跳过未建月表。若从条目推算出的月份越界，构建时保留在原合法月并列出待核。基线源月越界时拒绝构建；产物或迁移目标越界时拒绝部署。加载出错也可能被跳过，空结果不能证明该月没有数据。
 - 未来月份不预建空表，该月首条语录部署时创建月表和 `/doc`。主模块 `/doc` 用 `{{#invoke:NekoQuoteDoc|nav}}`，月表 `/doc` 用 `{{NekoQuoteDoc}}`。导航由 `Module:NekoQuoteDoc` 生成，当年只显示截至当前 UTC 月的月签，往年显示全年。部署、人工修订后的本地回写与验证见 **nekoquote-incremental**。
 - 查询输出须经 `frame:preprocess`，否则 `<ref>` 会显示成字面文本，模板也不展开。验证查询时既看命中条目，也看脚注、模板和空结果分类。
 
