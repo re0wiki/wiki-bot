@@ -3,8 +3,8 @@
 只处理主空间（ns0）非重定向页（分类成员中的文件/模板/分类页与重定向跳过；
 普通 ns0 由生成器分类范围与源码 en 链接准入，不要求固定 /图库 后缀）。
 从 en 导入的图库图注在比较前用真实 fix:translation 与 fix:misc 规则回放归一
-（不改变图库行结构），文件名、图库外源码与规则内保护（如 <!--as-is-->）均不改，
-避免与后续 replace/cosmetic 互改。
+（并按下游顺序回放 HTML、isbn、specialpages 与重定向链接解析，不改变图库行结构），
+文件名、图库外源码与规则内保护（如 <!--as-is-->）均不改，避免与后续整理任务互改。
 """
 
 import sys
@@ -22,6 +22,7 @@ from pywikibot.exceptions import EditConflictError
 from pywikibot.pagegenerators import GeneratorFactory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.scripts.re0_fixing_redirects import load_redirect_context, rewrite_links
 from src.tools.audit_translation_log import _build_replay
 from src.wiki_cli import script_args, zh_site
 from src.wiki_read import page_text, query_pages
@@ -131,16 +132,30 @@ def merge_galleries(zh_raw_text: str, en_raw_text: str) -> MergeResult:
 
 @lru_cache(maxsize=1)
 def _caption_rules():
-    return _build_replay(), _build_replay(name="misc")
+    # 顺序与 jobs.py 中作用于图注的规则顺序一致（fixing-redirects 单独前置）。
+    return (
+        _build_replay(name="HTML"),
+        _build_replay(),
+        _build_replay(name="isbn"),
+        _build_replay(name="specialpages"),
+        _build_replay(name="misc"),
+    )
 
 
-def normalize_gallery_captions(text: str) -> str:
-    """按整页上下文回放，只取回放后的图库块。as-is 可跨越图库边界。"""
+def normalize_gallery_captions(text: str, *, site=None, redirect_context=None) -> str:
+    """按整页上下文回放下游图注规则，只取回放后的图库块。as-is 可跨越图库边界。"""
     original = _outer_spans(text, GALLERY_REGEX)
     if not original:
         return text
-    translation, misc = _caption_rules()
-    normalized = misc(translation(text))
+    html, translation, isbn, specialpages, misc = _caption_rules()
+    normalized = text
+    if redirect_context is not None and redirect_context[0]:
+        if site is None:
+            raise ValueError("重定向图注归一需要 site")
+        rmap, skip_prefixes = redirect_context
+        normalized = rewrite_links(normalized, rmap, site, skip_prefixes)[0]
+    for rule in (html, translation, isbn, specialpages, misc):
+        normalized = rule(normalized)
     if normalized == text:
         return text
     after = _outer_spans(normalized, GALLERY_REGEX)
@@ -204,8 +219,15 @@ class GalleryBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
             return pwb.logging.error(
                 "Cosmetic failed for %s.", self.current_page.title()
             )
-        # 图注规范化放在 cosmetic 之后，与下游 translation/misc 顺序一致且幂等。
-        zh_text = normalize_gallery_captions(zh_text)
+        # 图注规范化放在 cosmetic 之后，与下游整理任务共用规则与重定向解析结果，
+        # 使同步图库的首轮输出即为后续任务不再改写的最终写法。
+        ctx = getattr(self, "_gallery_redirect_context", None)
+        if ctx is None and "[[" in zh_text and GALLERY_REGEX.search(zh_text):
+            ctx = load_redirect_context(self.current_page.site)
+            self._gallery_redirect_context = ctx
+        zh_text = normalize_gallery_captions(
+            zh_text, site=self.current_page.site, redirect_context=ctx
+        )
 
         # Check if text changed.
         if zh_text == zh_raw_text:

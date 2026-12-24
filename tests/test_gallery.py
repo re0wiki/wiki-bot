@@ -236,6 +236,12 @@ class _FakeZhPage:
 
 def _run_treat(monkeypatch, page, en_text, simulate=False, en_missing=False):
     monkeypatch.setattr(g.pwb.config, "simulate", simulate)
+    monkeypatch.setattr(
+        g,
+        "load_redirect_context",
+        lambda site: ({}, {"file", "category"}),
+        raising=False,
+    )
     monkeypatch.setattr(g.pwb, "Site", lambda *a, **k: SimpleNamespace(code="en"))
     monkeypatch.setattr(
         g.pwb,
@@ -329,6 +335,12 @@ def _run_with_real_translation(monkeypatch, page, en_text):
     """跑真实 merge + 图注译名归一，并用独立 fix:translation 回放模拟下游任务。"""
     replay = _build_replay(Counter())
     monkeypatch.setattr(g.pwb.config, "simulate", False)
+    monkeypatch.setattr(
+        g,
+        "load_redirect_context",
+        lambda site: ({}, {"file", "category"}),
+        raising=False,
+    )
     monkeypatch.setattr(g.pwb, "Site", lambda *a, **k: SimpleNamespace(code="en"))
     monkeypatch.setattr(
         g,
@@ -495,6 +507,12 @@ def _run_real_gallery(monkeypatch, page, en_text):
     from pywikibot.site import BaseSite
 
     monkeypatch.setattr(g.pwb.config, "simulate", False)
+    monkeypatch.setattr(
+        g,
+        "load_redirect_context",
+        lambda site: ({}, {"file", "category"}),
+        raising=False,
+    )
     en_site = BaseSite("en", "re0")
     monkeypatch.setattr(g.pwb, "Site", lambda *a, **k: en_site)
     monkeypatch.setattr(
@@ -738,6 +756,12 @@ def test_gallery_invalid_isbn_does_not_block_save_or_next_page(monkeypatch):
     monkeypatch.setattr(g.pwb.config, "simulate", False)
     from pywikibot.site import BaseSite
 
+    monkeypatch.setattr(
+        g,
+        "load_redirect_context",
+        lambda site: ({}, {"file", "category"}),
+        raising=False,
+    )
     monkeypatch.setattr(g.pwb, "Site", lambda *a, **k: BaseSite("en", "re0"))
     monkeypatch.setattr(
         g,
@@ -813,3 +837,27 @@ def test_caption_normalization_respects_protection_across_gallery_boundary():
     expected = text.replace("<!--/as-is-->贝阿托莉丝", "<!--/as-is-->碧翠丝")
     assert g.normalize_gallery_captions(text) == expected
     assert g.normalize_gallery_captions(expected) == expected
+
+
+def test_caption_normalization_resolves_links_only_inside_gallery(monkeypatch):
+    from test_fixing_redirects import SITE, SKIP
+
+    text = (
+        "正文[[Old]]\n<gallery>\n"
+        "Old.png|[[Old]]\n"
+        "[[File:Old.png|thumb|[[Old]]]]\n"
+        "<nowiki>[[Old]]</nowiki>\n"
+        "</gallery>\n"
+    )
+    out = g.normalize_gallery_captions(
+        text, site=SITE, redirect_context=({"Old": ("New", None)}, SKIP)
+    )
+    assert out.startswith("正文[[Old]]\n<gallery>\n")
+    assert "Old.png|[[New|Old]]" in out
+    # 嵌套在文件链接标签内的内链与上游 rewrite_links 一致不单独命中，两侧输出相同
+    assert "[[File:Old.png|thumb|[[Old]]]]" in out
+    assert "<nowiki>[[Old]]</nowiki>" in out
+    again = g.normalize_gallery_captions(
+        out, site=SITE, redirect_context=({"Old": ("New", None)}, SKIP)
+    )
+    assert again == out

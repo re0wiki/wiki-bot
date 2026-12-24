@@ -270,3 +270,76 @@ def test_misc_and_date_protect_filename_targets_not_captions_or_prose():
     assert "| cover = Monthly Comic Alive July 2026 Cover.png" in d_out
     assert "| image = 贝阿托莉丝.png" in d_out
     assert "散文 · 「引号」 发售于 2026-07 或叫贝阿托莉丝。" in d_out
+
+
+def _run_replace_fix(monkeypatch, fix_name, text):
+    from unittest.mock import Mock
+
+    from test_fork_maintenance import replace_bot
+
+    bot = replace_bot(monkeypatch, fix_name, always=True)
+    state = {"text": text}
+    calls = []
+
+    def fake_user_put(page, old, new, **kwargs):
+        calls.append((old, new))
+        state["text"] = new
+        return True
+
+    monkeypatch.setattr(bot, "userPut", fake_user_put)
+    bot.treat(Mock(title=Mock(return_value="角色:测试"), text=text))
+    return state["text"], len(calls)
+
+
+def test_isbn_fix_preserves_all_media_filenames_and_normalizes_prose(monkeypatch):
+    text = (
+        "<gallery>\n"
+        "ISBN Number 1234.png|图注\n"
+        "File:ISBN Number 1234.png\n"
+        "</gallery>\n"
+        "[[File:ISBN Number 1234.png|thumb|说明]]\n"
+        "{{Infobox book\n| image = ISBN Number 1234.png\n}}\n"
+        "正文引用 ISBN Number 1234 一次。\n"
+    )
+    out, n = _run_replace_fix(monkeypatch, "isbn", text)
+    assert n == 1
+    assert "ISBN Number 1234.png|图注" in out
+    assert "File:ISBN Number 1234.png" in out
+    assert "[[File:ISBN Number 1234.png|thumb|说明]]" in out
+    assert "| image = ISBN Number 1234.png" in out
+    assert "正文引用 ISBN 1234 一次。" in out
+    out2, n2 = _run_replace_fix(monkeypatch, "isbn", out)
+    assert out2 == out and n2 == 0
+
+
+def test_gallery_inline_tabber_label_preserves_file_and_body(monkeypatch):
+    text = (
+        "<tabber>Anime=<gallery>Anime=1.png|Anime=1</gallery>\n|-|Arc 2=图注</tabber>"
+    )
+    expected = (
+        "<tabber>动画=<gallery>Anime=1.png|Anime=1</gallery>\n|-|第2章=图注</tabber>"
+    )
+    assert _run_replace_fix(monkeypatch, "gallery", text)[0] == expected
+    assert _run_replace_fix(monkeypatch, "gallery", expected) == (expected, 0)
+
+
+def test_gallery_fix_translates_only_tabber_labels(monkeypatch):
+    text = (
+        "<tabber>\n"
+        "Anime=\n"
+        "<gallery>\n"
+        "Anime=1.png|Anime=1\n"
+        "</gallery>\n"
+        "|-| Season 2 =\n"
+        "普通.png|Manga=1\n"
+        "</tabber>\n"
+        "散文 Anime=1 与 Manga=2。\n"
+    )
+    out, n = _run_replace_fix(monkeypatch, "gallery", text)
+    assert n >= 1
+    assert "\n动画=\n" in out and "|-| 第二季 =" in out
+    assert "Anime=1.png|Anime=1" in out
+    assert "普通.png|Manga=1" in out
+    assert "散文 Anime=1 与 Manga=2。" in out
+    out2, n2 = _run_replace_fix(monkeypatch, "gallery", out)
+    assert out2 == out and n2 == 0

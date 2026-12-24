@@ -15,6 +15,7 @@ from src.wiki_text import active_text
 _GALLERY_TOKEN = re.compile(
     r"<gallery\b(?:\s[^>]*)?(?<!/)>|</gallery\s*>", re.IGNORECASE
 )
+_TABBER_TOKEN = re.compile(r"<tabber\b(?:\s[^>]*)?(?<!/)>|</tabber\s*>", re.IGNORECASE)
 _LINK_TOKEN = re.compile(r"\[\[|\]\]")
 _FILE_PREFIX = re.compile(
     r"[ \t]*:?[ \t]*(?:File|Image|文件|檔案)[ \t]*:[ \t]*", re.IGNORECASE
@@ -26,11 +27,11 @@ _BARE_FILENAME_PARAM = re.compile(
 )
 
 
-def _gallery_content_spans(masked: str) -> list[tuple[int, int]]:
-    """闭合 <gallery> 块的正文区间（不含开闭标签），按位置排序。"""
+def _tag_content_spans(masked: str, token_re: re.Pattern[str]) -> list[tuple[int, int]]:
+    """闭合标签块的正文区间（不含开闭标签），按位置排序。"""
     stack: list[int] = []
     spans: list[tuple[int, int]] = []
-    for m in _GALLERY_TOKEN.finditer(masked):
+    for m in token_re.finditer(masked):
         if m.group().startswith("</"):
             if stack:
                 cs = stack.pop()
@@ -39,6 +40,28 @@ def _gallery_content_spans(masked: str) -> list[tuple[int, int]]:
         else:
             stack.append(m.end())
     return sorted(spans)
+
+
+def _gallery_content_spans(masked: str) -> list[tuple[int, int]]:
+    """闭合 <gallery> 块的正文区间（不含开闭标签），按位置排序。"""
+    return _tag_content_spans(masked, _GALLERY_TOKEN)
+
+
+@lru_cache(maxsize=64)
+def _tabber_label_positions(text: str) -> frozenset[int]:
+    """分栏名只出现在 tabber 开头或分隔符后，排除图库中的同形源码。"""
+    masked = active_text(text)
+    galleries = _gallery_content_spans(masked)
+    return frozenset(
+        start + m.end()
+        for start, end in _tag_content_spans(masked, _TABBER_TOKEN)
+        for m in re.finditer(r"(?:\A|\|-\|)\s*", masked[start:end])
+        if not _inside_spans(start + m.end(), galleries)
+    )
+
+
+def is_tabber_label_pos(text: str, pos: int) -> bool:
+    return pos in _tabber_label_positions(text)
 
 
 def _inside_spans(pos: int, spans: list[tuple[int, int]]) -> bool:

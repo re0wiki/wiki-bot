@@ -16,7 +16,7 @@ import translations
 from src.jobs.starts import MEDIAWIKI_JS
 from src.jobs.starts import starts_base as generator_base
 from src.jobs.starts import starts_more as generator_more
-from src.media_protection import overlaps_filename
+from src.media_protection import is_tabber_label_pos, overlaps_filename
 from src.translation_protection import LUA_JA_FIELD_EXCEPTION, in_structural_target
 
 # 伪命名空间登记前缀（唯一权威清单）：主空间文章页靠标题前缀分类，
@@ -485,11 +485,21 @@ user_fixes["para"]["replacements"] = [
 ]
 # endregion
 
+
 # region gallery
+class _TabberLabelSub(_FilenameProtectedSub):
+    """只翻译活动 tabber 分栏名，不改文件名、图注或正文。"""
+
+    def __call__(self, m):
+        if not is_tabber_label_pos(m.string, m.start()):
+            return m.group(0)
+        return super().__call__(m)
+
+
 user_fixes["gallery"] = base | {
     "generator": "-catr:图库",
     "replacements": [
-        (o + r"\s*(?==)", n)
+        (rf"(?:{o})(?=[ \t]*=)", _TabberLabelSub(n))
         for o, n in [
             ("Anime", "动画"),
             ("Season 1", "第一季"),
@@ -873,5 +883,19 @@ user_fixes["translation"] = base | {
 # endregion
 
 fixes: dict
+# 内置 isbn / HTML / specialpages 不修改媒体文件名身份（图库首字段、文件链接目标、
+# image/cover 参数值）；图注与散文仍按原规则归一，与图库前置图注回放共用同一规则。
+_builtin_fixes = globals().get("fixes")
+if isinstance(_builtin_fixes, dict):
+    for _builtin_name in ("isbn", "HTML", "specialpages"):
+        _builtin_fix = _builtin_fixes.get(_builtin_name)
+        if isinstance(_builtin_fix, dict) and isinstance(
+            _builtin_fix.get("replacements"), list
+        ):
+            _protected_builtin = dict(_builtin_fix)
+            _protected_builtin["replacements"] = _protect_filenames(
+                _builtin_fix["replacements"]
+            )
+            user_fixes[_builtin_name] = _protected_builtin
 # noinspection PyUnboundLocalVariable
 fixes.update(user_fixes)  # ty: ignore[unresolved-reference]  # fixes 由 pwb/pywikibot/fixes.py exec 本文件时注入
