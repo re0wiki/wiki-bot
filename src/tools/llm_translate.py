@@ -1491,6 +1491,47 @@ def _wip_revision_page(meta):
     return pages[0]
 
 
+def _verify_wip_edit(slug, meta, rev, *, stamp):
+    """写入和记录 published 之间可能中断；有管线摘要的编辑都须核验。"""
+    try:
+        if stamp:
+            if meta.get("published"):
+                raise ValueError("已发布内容 WIP 线上最新却是纯打标编辑")
+            _verified_revision_text(meta, rev, stamp=True)
+        else:
+            verify_edit(slug, meta, rev)
+    except (SystemExit, ValueError) as exc:
+        if isinstance(exc, SystemExit) and exc.code in (None, 0):
+            raise
+        return "隔离", f"管线编辑核验未通过：{exc}"
+    return "收尾", "核验通过"
+
+
+def _wip_action(slug, meta, page):
+    """未发布的旧备料可丢弃；已发布的稿件若无法核对则保留现场。"""
+    published = bool(meta.get("published"))
+    if "missing" in page:
+        if published:
+            return "隔离", "发布后页面已删除"
+        return "丢弃", "页面已删除"
+    revs = page.get("revisions")
+    if not revs:
+        raise RuntimeError(f"wip 页面缺修订记录：{meta['title']}")
+    rev = revs[0]
+    if rev["revid"] == meta["zh_revid"] and not published:
+        return "丢弃", "agent 未编辑成，按最新状态重备"
+    if rev.get("user") != BOT:
+        if published:
+            return "隔离", f"发布后最新编辑来自其他账号（{rev.get('user')}）"
+        return "丢弃", "prepare 后有人类编辑，重备基线自动吸收"
+    summary = PIPELINE_SUMMARY.match(rev.get("comment", ""))
+    if not summary:
+        if published:
+            return "隔离", "发布后另有同账号非管线编辑"
+        return "丢弃", "非管线编辑，agent 未编辑成，重备"
+    return _verify_wip_edit(slug, meta, rev, stamp=bool(summary.group(2)))
+
+
 def _resolve_wip_page(slug, meta):
     title = meta["title"]
     q = _load_quarantine()
@@ -1500,62 +1541,12 @@ def _resolve_wip_page(slug, meta):
             f"恢复/重排请运行 requeue {slug}）"
         )
         return
-    p = _wip_revision_page(meta)
-    if "missing" in p:
-        if meta.get("published"):
-            _quarantine_add(title, "发布后页面已删除", "wip")
-            print(
-                f"wip 隔离: {title}（发布后页面已删除，保留现场；核对后 requeue {slug}）"
-            )
-            return
+    action, reason = _wip_action(slug, meta, _wip_revision_page(meta))
+    if action in ("收尾", "丢弃"):
         clean_work(slug)
         _quarantine_remove(title)
-        print(f"wip 丢弃: {title}（页面已删除）")
+        print(f"wip {action}: {title}（{reason}）")
         return
-    revs = p.get("revisions") or []
-    if not revs:
-        raise RuntimeError(f"wip 页面缺修订记录：{title}")
-    rev = revs[0]
-    summary = PIPELINE_SUMMARY.match(rev.get("comment", ""))
-    published = bool(meta.get("published"))
-    reason = None
-    if rev["revid"] == meta["zh_revid"] and not published:
-        clean_work(slug)
-        _quarantine_remove(title)
-        print(f"wip 丢弃: {title}（agent 未编辑成，按最新状态重备）")
-        return
-    elif rev.get("user") != BOT:
-        if not published:
-            clean_work(slug)
-            _quarantine_remove(title)
-            print(f"wip 丢弃: {title}（prepare 后有人类编辑，重备基线自动吸收）")
-            return
-        reason = f"发布后最新编辑来自其他账号（{rev.get('user')}）"
-    elif not summary:
-        if not published:
-            clean_work(slug)
-            _quarantine_remove(title)
-            print(f"wip 丢弃: {title}（非管线编辑，agent 未编辑成，重备）")
-            return
-        reason = "发布后另有同账号非管线编辑"
-    else:
-        try:
-            if summary.group(2):  # skip 只打标记，不要求正文已挂机翻分类
-                if published:
-                    raise SystemExit("已发布内容 WIP 线上最新却是纯打标编辑")
-                _verified_revision_text(meta, rev, stamp=True)
-            else:
-                verify_edit(slug, meta, rev)
-        except (SystemExit, ValueError) as exc:
-            if isinstance(exc, SystemExit) and exc.code in (None, 0):
-                raise
-            # 写入与记录 published 之间也可能退出，此时仍须保留现场并隔离。
-            reason = f"管线编辑核验未通过：{exc}"
-        else:
-            clean_work(slug)
-            _quarantine_remove(title)
-            print(f"wip 收尾: {title}（核验通过）")
-            return
     # 单页隔离、保留现场，不阻塞其他 WIP 与选页。
     _quarantine_add(title, reason, "wip")
     print(
@@ -1662,52 +1653,58 @@ def cmd_prepare():
         return
 
 
+def _requeue_candidates(quarantined):
+    """先查活动 WIP，再查隔离记录；仅前两者都未命中时才读取队列。"""
+    for path in sorted(WORK.glob("*.meta.json")):
+        meta = load_json(path, None) or {}
+        if title := meta.get("title"):
+            yield title
+    yield from quarantined
+    items, _ = load_queue()
+    for item in items or []:
+        yield item["title"]
+
+
+def _requeue_title(arg):
+    quarantined = _load_quarantine()
+    if arg in quarantined:
+        return arg
+    for title in _requeue_candidates(quarantined):
+        if arg == title or arg == slugify(title):
+            return title
+    sys.exit(f"找不到可重排的 WIP、隔离记录或队列项：{arg}（可传 slug 或准确页面标题）")
+
+
+def _archive_work(title):
+    slug = slugify(title)
+    if (
+        not slug
+        or load_json(WORK / f"{slug}.meta.json", {}).get("title", title) != title
+    ):
+        return 0  # slug 冲突时不能归档其他标题的工作文件
+    files = [f for f in sorted(WORK.glob(f"{slug}.*")) if f.is_file()]
+    if not files:
+        return 0
+    archive = WORK / ARCHIVE_DIR
+    archive.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
+    for idx, f in enumerate(files):
+        suffix = f.name[len(slug) + 1 :]
+        f.replace(archive / f"{slug}.{stamp}.{idx}.{suffix}")
+    return len(files)
+
+
 def cmd_requeue(arg):
     """本地恢复/重排（不写 wiki）：归档活动 WIP、清隔离，并登记下次 prepare 绕过旧标记。"""
     WORK.mkdir(parents=True, exist_ok=True)
-    q = _load_quarantine()
-    title = arg if arg in q else None
-    if title is None:
-        for p in sorted(WORK.glob("*.meta.json")):
-            m = load_json(p, None) or {}
-            t = m.get("title")
-            if t and (t == arg or slugify(t) == arg):
-                title = t
-                break
-    if title is None:
-        for t in q:
-            if slugify(t) == arg:
-                title = t
-                break
-    if title is None:
-        items, _ = load_queue()
-        for item in items or []:
-            t = item["title"]
-            if t == arg or slugify(t) == arg:
-                title = t
-                break
-    if title is None:
-        sys.exit(
-            f"找不到可重排的 WIP、隔离记录或队列项：{arg}（可传 slug 或准确页面标题）"
-        )
-    slug = slugify(title)
-    owner = load_json(WORK / f"{slug}.meta.json", {})
-    files = []
-    if slug and owner.get("title", title) == title:
-        files = [f for f in sorted(WORK.glob(f"{slug}.*")) if f.is_file()]
-    if files:
-        archive = WORK / ARCHIVE_DIR
-        archive.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%f")
-        for idx, f in enumerate(files):
-            suffix = f.name[len(slug) + 1 :]
-            f.replace(archive / f"{slug}.{stamp}.{idx}.{suffix}")
+    title = _requeue_title(arg)
+    archived = _archive_work(title)
     _quarantine_remove(title)
     force = _load_requeue()
     force[title] = now_iso()
     _save_requeue(force)
     print(
-        f"requeue: {title}（已归档 {len(files)} 个旧工作文件到 work/archive、解除隔离"
+        f"requeue: {title}（已归档 {archived} 个旧工作文件到 work/archive、解除隔离"
         "并登记一次性强制重备；下次 prepare/daily 绕过旧同步标记按最新 zh 基线重备）"
     )
 

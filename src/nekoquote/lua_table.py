@@ -14,8 +14,11 @@ Entry = tuple[list[Field], str]
 
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _LONG_OPEN_RE = re.compile(r"\[=*\[")
-_HEX = frozenset("0123456789abcdefABCDEF")
-_WS = " \t\r\n\f\v"
+_WS = " \t\x0d\n\f\v"
+# 最后一个分支按单字符消费未知转义。短的十六进制转义也要匹配，以便报出原文位置。
+_ESCAPE = re.compile(
+    r"\\(\x0d\n|z\s*|x[0-9a-fA-F]{0,2}|[0-9]{1,3}|.)", re.ASCII | re.DOTALL
+)
 _KEYWORDS = frozenset(
     {
         "and",
@@ -74,55 +77,27 @@ def esc(value: str) -> str:
     return value.translate(_ESC_MAP)
 
 
+def _decode_escape(match: re.Match[str]) -> str:
+    token = match[1]
+    if token in ("\x0d", "\n", "\x0d\n"):
+        return "\n"
+    if token.startswith("z"):
+        return ""
+    if token.startswith("x"):
+        if len(token) != 3:
+            raise ValueError(f"invalid hex escape at offset {match.start()}")
+        return chr(int(token[1:], 16))
+    if token[0] in "0123456789":
+        code = int(token)
+        if code > 255:
+            raise ValueError(f"decimal escape out of range at offset {match.start()}")
+        return chr(code)
+    return _UNESCAPE_MAP.get(token, match[0])
+
+
 def unescape(value: str) -> str:
     """解码不带引号的短字符串内文；未知 ``\\c`` 原样保留反斜杠以免丢字符。"""
-    out: list[str] = []
-    i = 0
-    n = len(value)
-    while i < n:
-        ch = value[i]
-        if ch != "\\":
-            out.append(ch)
-            i += 1
-            continue
-        if i + 1 >= n:
-            out.append("\\")
-            i += 1
-            continue
-        nxt = value[i + 1]
-        if nxt in _UNESCAPE_MAP:
-            out.append(_UNESCAPE_MAP[nxt])
-            i += 2
-        elif nxt == "\n":
-            out.append("\n")
-            i += 2
-        elif nxt == "\r":
-            out.append("\n")
-            i += 3 if i + 2 < n and value[i + 2] == "\n" else 2
-        elif nxt == "z":
-            i += 2
-            while i < n and value[i] in _WS:
-                i += 1
-        elif nxt == "x":
-            digits = value[i + 2 : i + 4]
-            if len(digits) != 2 or any(d not in _HEX for d in digits):
-                raise ValueError(f"invalid hex escape at offset {i}")
-            out.append(chr(int(digits, 16)))
-            i += 4
-        elif nxt.isascii() and nxt.isdigit():
-            end = i + 2
-            while end < n and end < i + 4 and value[end] in "0123456789":
-                end += 1
-            code = int(value[i + 1 : end])
-            if code > 255:
-                raise ValueError(f"decimal escape out of range at offset {i}")
-            out.append(chr(code))
-            i = end
-        else:
-            out.append("\\")
-            out.append(nxt)
-            i += 2
-    return "".join(out)
+    return _ESCAPE.sub(_decode_escape, value)
 
 
 def field_value(fields, name):

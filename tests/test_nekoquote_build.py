@@ -160,6 +160,9 @@ def test_parse_table_rejects_incomplete_or_unsupported(bad):
         (r"a\"b\\c", 'a"b\\c'),
         (r"\n\r\t\a\b\f\v", "\n\r\t\x07\x08\x0c\x0b"),
         (r"\x41\66", "AB"),
+        (r"\0007\255\x41F", "\x007ÿAF"),
+        ("尾部\\", "尾部\\"),
+        ("\\\r甲", "\n甲"),
         ("\\\n", "\n"),
         ("\\\r\n", "\n"),
         ("a\\z  \n\t b", "ab"),
@@ -169,6 +172,12 @@ def test_parse_table_rejects_incomplete_or_unsupported(bad):
 def test_unescape_lua_values(raw, value):
     assert lua_table.unescape(raw) == value
     assert build.unescape(raw) == value
+
+
+@pytest.mark.parametrize("escape", [r"\x", r"\x0", r"\x0G", r"\256"])
+def test_invalid_numeric_escape_reports_original_offset(escape):
+    with pytest.raises(ValueError, match="offset 3"):
+        lua_table.unescape(r"甲\n" + escape)
 
 
 def test_esc_uses_unambiguous_lua51_decimal_controls():

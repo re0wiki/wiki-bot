@@ -252,8 +252,8 @@ def readback_video(
     return None
 
 
-def _classify_post_response(response) -> tuple[str, object]:
-    """分类单次导入 POST 响应：token / success / definite_fail / unclear。"""
+def _video_response_data(response):
+    """非法状态码、非 JSON 响应等都要交给结果判定，不能据此直接重发。"""
     try:
         status = int(response.status_code)
     except Exception:  # noqa: BLE001
@@ -266,31 +266,41 @@ def _classify_post_response(response) -> tuple[str, object]:
         result = response.json()
     except Exception:  # noqa: BLE001 - 非 JSON 正文按文本/状态码继续分类
         result = None
+    return status, raw_text, result
 
+
+def _token_rejected(status, raw_text, result):
+    if status not in (200, 400, 403):
+        return False
+    if isinstance(result, dict):
+        # 只读错误字段，标题或视频介绍中也可能包含 edit token。
+        raw_text = " ".join(
+            str(result[key])
+            for key in ("details", "error", "message", "msg")
+            if result.get(key) is not None
+        )
+    blob = str(raw_text).lower()
+    return "edit token" in blob or "badtoken" in blob
+
+
+def _classify_post_response(response) -> tuple[str, object]:
+    """分类单次导入 POST 响应：token / success / definite_fail / unclear。"""
+    status, raw_text, result = _video_response_data(response)
     if (
         200 <= status < 300
         and isinstance(result, dict)
         and result.get("success") is True
     ):
         return "success", result
-    parts = [] if isinstance(result, dict) else [str(raw_text)]
-    if isinstance(result, dict):
-        for key in ("details", "error", "message", "msg"):
-            value = result.get(key)
-            if value is not None:
-                parts.append(str(value))
-    blob = " ".join(parts).lower()
-    if status in (200, 400, 403) and ("edit token" in blob or "badtoken" in blob):
+    if _token_rejected(status, raw_text, result):
         return "token", result if result is not None else raw_text[:300]
-
     if 200 <= status < 300:
         if isinstance(result, dict) and result.get("success") is False:
             return "definite_fail", result
         return "unclear", f"unexpected HTTP {status} body: {raw_text[:200] or result}"
     if (
-        status in (HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.TOO_MANY_REQUESTS)
+        status in (0, HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.TOO_MANY_REQUESTS)
         or status >= 500
-        or status == 0
     ):
         return (
             "unclear",
@@ -322,6 +332,90 @@ def _save_pending(path: Path, pending: dict[str, dict]) -> None:
         path.unlink(missing_ok=True)
 
 
+def _reconcile_pending(path, known_ids):
+    pending = _load_pending(path)
+    confirmed = pending.keys() & known_ids
+    for vid in confirmed:
+        del pending[vid]
+        pwb.logging.info("Pending video %s confirmed on zh; cleared from pending.", vid)
+    if confirmed or (not pending and path.exists()):
+        _save_pending(path, pending)
+    for vid, rec in pending.items():
+        pwb.logging.error(
+            "Pending video still unverified (not resending): videoId=%s title=%s reason=%s",
+            vid,
+            rec.get("title"),
+            rec.get("reason"),
+        )
+    return pending
+
+
+def _video_queue(videos, known_ids, pending):
+    """每个 ID 只投递第一个标题；未核销的 ID 即使本批没再出现也计入失败。"""
+    queue = {}
+    failed = set(pending)
+    for title, video_id in videos.items():
+        if not isinstance(video_id, str) or not video_id.strip():
+            pwb.logging.error("Invalid videoId for %s: %r", title, video_id)
+            failed.add(f"invalid:{title}")
+        elif video_id in known_ids:
+            pwb.logging.info(
+                "Skip video %s (%s): videoId already exists on zh.", title, video_id
+            )
+        elif video_id not in pending:
+            queue.setdefault(video_id, title)
+    return queue, failed
+
+
+def _post_video(site, uri, video_id, token):
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    try:
+        response = http.request(
+            site, uri, method="POST", data={"url": url, "token": token}
+        )
+        outcome = _classify_post_response(response)
+    except Exception as exc:  # noqa: BLE001 - 超时等结果不明，转入回读而非重发
+        outcome = "unclear", f"{type(exc).__name__}: {exc}"
+    time.sleep(max(pwb.config.put_throttle, 2))
+    return outcome
+
+
+def _submit_video(site, uri, video_id, token):
+    """只有明确的 token 错误才允许重取后重试一次；保留刷新后的会话 token。"""
+    kind, detail = _post_video(site, uri, video_id, token)
+    if kind == "token":
+        try:
+            token = fresh_csrf(site)
+        except Exception as exc:  # noqa: BLE001 - 明确未投递，继续下一项
+            return token, "definite_fail", f"Failed to refresh csrf token: {exc}"
+        kind, detail = _post_video(site, uri, video_id, token)
+    return token, kind, detail
+
+
+def _confirm_video(site, title, video_id, kind, detail, pending):
+    """明确失败可下轮重试；只有独立回读确认或明确失败时才解除待核。"""
+    if kind in ("token", "definite_fail"):
+        del pending[video_id]
+        pwb.logging.error("FAILED to import %s (%s): %s", title, video_id, detail)
+        return False
+    verified_title = readback_video(site, video_id)
+    if verified_title is None:
+        reason = f"{kind}: {detail}"[:500]
+        pending[video_id]["reason"] = reason
+        pwb.logging.error(
+            "UNVERIFIED video import %s (%s), will not resend: %s",
+            title,
+            video_id,
+            reason,
+        )
+        return False
+    del pending[video_id]
+    pwb.logging.info(
+        "Verified video %s (%s) on zh as %s", title, video_id, verified_title
+    )
+    return True
+
+
 def import_videos(
     site,
     videos: dict[str, str],
@@ -345,50 +439,9 @@ def import_videos(
         return 0
 
     path = state_path if state_path is not None else PENDING_VIDEOS
-    pending = _load_pending(path)
     known_ids = set(existing_ids or ())
-
-    changed = False
-    for vid in list(pending):
-        if vid in known_ids:
-            del pending[vid]
-            changed = True
-            pwb.logging.info(
-                "Pending video %s confirmed on zh; cleared from pending.", vid
-            )
-    if changed or (not pending and path.exists()):
-        _save_pending(path, pending)
-
-    failed_keys: set[str] = set()
-    for vid, rec in pending.items():
-        pwb.logging.error(
-            "Pending video still unverified (not resending): videoId=%s title=%s reason=%s",
-            vid,
-            rec.get("title"),
-            rec.get("reason"),
-        )
-        failed_keys.add(vid)
-
-    queue: list[tuple[str, str]] = []
-    seen_queued: set[str] = set()
-    for title, video_id in videos.items():
-        if not isinstance(video_id, str) or not video_id.strip():
-            pwb.logging.error("Invalid videoId for %s: %r", title, video_id)
-            failed_keys.add(f"invalid:{title}")
-            continue
-        if video_id in known_ids:
-            pwb.logging.info(
-                "Skip video %s (%s): videoId already exists on zh.", title, video_id
-            )
-            continue
-        if video_id in pending:
-            failed_keys.add(video_id)  # 待核未决，绝不盲重发
-            continue
-        if video_id in seen_queued:
-            continue  # 同批多个 en 页指向同一 videoId 只导入一次
-        seen_queued.add(video_id)
-        queue.append((title, video_id))
-
+    pending = _reconcile_pending(path, known_ids)
+    queue, failed_keys = _video_queue(videos, known_ids, pending)
     if not queue:
         return len(failed_keys)
 
@@ -404,91 +457,16 @@ def import_videos(
     )
     token = fresh_csrf(site)
     ok = 0
-    for title, video_id in tqdm(queue, "Importing videos"):
-        if video_id in known_ids:
-            continue
-        if video_id in pending:
-            failed_keys.add(video_id)
-            continue
-        yt_url = f"https://www.youtube.com/watch?v={video_id}"
-        verified_title: str | None = None
-        pend_reason = ""
-        # POST 后进程可能在收到回执或回读前退出。先记意图，下一轮只能先核销。
+    for video_id, title in tqdm(queue.items(), "Importing videos"):
+        # 在 POST 前持久化意图。若回执、回读或核销阶段被打断，下轮不得重发。
         pending[video_id] = {"title": title, "reason": "已准备投递，结果待回读"}
         _save_pending(path, pending)
-        for attempt in range(2):
-            try:
-                r = http.request(
-                    site, uri, method="POST", data={"url": yt_url, "token": token}
-                )
-                kind, detail = _classify_post_response(r)
-            except Exception as e:  # noqa: BLE001 - 超时/5xx 等按结果不明先回读
-                kind, detail = "unclear", f"{type(e).__name__}: {e}"
-            time.sleep(max(pwb.config.put_throttle, 2))
-
-            if kind == "token" and attempt == 0:
-                try:
-                    token = fresh_csrf(site)
-                except Exception as e:  # noqa: BLE001 - 取不到新 token 记明确失败
-                    pwb.logging.error(
-                        "Failed to refresh csrf token for %s (%s): %s",
-                        title,
-                        video_id,
-                        e,
-                    )
-                    failed_keys.add(video_id)
-                    break
-                continue  # 仅明确 token 错误换新 token 重试一次
-
-            if kind == "token":
-                pwb.logging.error(
-                    "FAILED to import %s (%s): token error persists after refresh: %s",
-                    title,
-                    video_id,
-                    detail,
-                )
-                failed_keys.add(video_id)
-                break
-            if kind == "definite_fail":
-                pwb.logging.error(
-                    "FAILED to import %s (%s): %s", title, video_id, detail
-                )
-                failed_keys.add(video_id)
-                break
-
-            # success 与 unclear 都必须独立回读实际标题和 videoId；回读未果绝不重发 POST
-            verified_title = readback_video(site, video_id)
-            if verified_title is not None:
-                break
-            pend_reason = f"{kind}: {detail}"[:500]
-            break
-
-        if verified_title is not None or video_id in failed_keys:
-            del pending[video_id]
-            _save_pending(path, pending)
-        if verified_title is not None:
-            known_ids.add(video_id)
+        token, kind, detail = _submit_video(site, uri, video_id, token)
+        if _confirm_video(site, title, video_id, kind, detail, pending):
             ok += 1
-            pwb.logging.info(
-                "Verified video %s (%s) on zh as %s",
-                title,
-                video_id,
-                verified_title,
-            )
-        elif video_id not in failed_keys:
-            pending[video_id] = {
-                "title": title,
-                "reason": pend_reason or "unknown import outcome",
-            }
-            _save_pending(path, pending)
+        else:
             failed_keys.add(video_id)
-            pwb.logging.error(
-                "UNVERIFIED video import %s (%s) saved to pending %s (will not resend): %s",
-                title,
-                video_id,
-                path,
-                pend_reason,
-            )
+        _save_pending(path, pending)
     pwb.logging.info(
         "Imported %d/%d videos (%d failed or pending).",
         ok,

@@ -38,10 +38,67 @@ def _target(title, redirects, sources):
     return final if final in sources else None
 
 
+def _collect_claims(zh, zh_red, report):
+    links = {}
+    claims = defaultdict(list)
+    for z, text in sorted(zh.items()):
+        targets = list(dict.fromkeys(map(normalize, en_titles(text))))
+        if not targets:
+            continue
+        if z in zh_red:
+            report["redirect_with_link"].append((z, targets[0]))
+            continue
+        if len(targets) > 1:
+            report["multiple_links"].append((z, targets))
+        links[z] = targets[0]
+        for e in targets:
+            claims[e].append(z)
+    report["duplicate_claim"] = [
+        (e, pages) for e, pages in sorted(claims.items()) if len(pages) > 1
+    ]
+    return links
+
+
+def _check_transfers(source_titles, zh, zh_red, links, report):
+    """同名搬运链：从英文正文页找中文目标，并核对其反向声明。"""
+    names = {}
+    for e in sorted(source_titles):
+        z = _target(e, zh_red, zh)
+        if z is None:
+            if e in zh_red:
+                report["unresolved_redirect"].append(("zh", e))
+            else:
+                report["untransferred"].append(e)
+            continue
+        names[e] = z
+        if z not in links:
+            report["missing_link"].append((e, z))
+        elif links[z] == e:
+            report["match"].append((e, z))
+        else:
+            report["divergent"].append((e, z, links[z]))
+    return names
+
+
+def _check_claims(links, names, en, en_red, zh, report):
+    """从中文声明反查英文页，区分红链、改名和已有异名对应页。"""
+    for z, e in links.items():
+        if e in en_red:
+            target = _target(e, en_red, en)
+            if target is None:
+                report["unresolved_redirect"].append(("en", z, e))
+            else:
+                report["link_via_en_redirect"].append((z, e, target))
+        elif e not in en:
+            report["dead_link"].append((z, e))
+        elif e not in zh:
+            report["link_no_counterpart"].append((z, e, None))
+        elif e in names and names[e] != z:
+            report["cross_link"].append((z, e, names[e]))
+
+
 def compare(en, zh):
     en_red, zh_red = _redirects(en), _redirects(zh)
-    names, links = {}, {}
-    claims = defaultdict(list)
     report = {
         k: []
         for k in (
@@ -59,49 +116,9 @@ def compare(en, zh):
             "unresolved_redirect",
         )
     }
-    for z, text in sorted(zh.items()):
-        targets = list(dict.fromkeys(map(normalize, en_titles(text))))
-        if not targets:
-            continue
-        if z in zh_red:
-            report["redirect_with_link"].append((z, targets[0]))
-            continue
-        if len(targets) > 1:
-            report["multiple_links"].append((z, targets))
-        links[z] = targets[0]
-        for e in targets:
-            claims[e].append(z)
-    for e in sorted(en.keys() - en_red.keys()):
-        z = _target(e, zh_red, zh)
-        if z is None:
-            if e in zh_red:
-                report["unresolved_redirect"].append(("zh", e))
-            else:
-                report["untransferred"].append(e)
-            continue
-        names[e] = z
-        if z not in links:
-            report["missing_link"].append((e, z))
-        elif links[z] == e:
-            report["match"].append((e, z))
-        else:
-            report["divergent"].append((e, z, links[z]))
-    for z, e in links.items():
-        if e in en_red:
-            target = _target(e, en_red, en)
-            if target is None:
-                report["unresolved_redirect"].append(("en", z, e))
-            else:
-                report["link_via_en_redirect"].append((z, e, target))
-        elif e not in en:
-            report["dead_link"].append((z, e))
-        elif e not in zh:
-            report["link_no_counterpart"].append((z, e, None))
-        elif e in names and names[e] != z:
-            report["cross_link"].append((z, e, names[e]))
-    report["duplicate_claim"] = [
-        (e, pages) for e, pages in sorted(claims.items()) if len(pages) > 1
-    ]
+    links = _collect_claims(zh, zh_red, report)
+    names = _check_transfers(en.keys() - en_red.keys(), zh, zh_red, links, report)
+    _check_claims(links, names, en, en_red, zh, report)
     return report
 
 

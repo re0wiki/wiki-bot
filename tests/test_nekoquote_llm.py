@@ -550,6 +550,26 @@ def test_content_filter_block_persisted_before_later_failure(monkeypatch, tmp_pa
     _run_translate(monkeypatch)
 
 
+def test_legacy_blocks_cover_body_and_repeated_questions(monkeypatch, tmp_path):
+    a, b, q1, q2 = _tids(4)
+    tweets = {
+        a: {"text": "正文 https://t.co/a", "author": "nezumiironyanko", "reply_to": q1},
+        b: {"text": "正文", "author": "nezumiironyanko", "reply_to": q2},
+        q1: {"text": "@a 提问", "author": "fan"},
+        q2: {"text": "@b 提问", "author": "fan"},
+    }
+    _setup_translate(monkeypatch, tmp_path, tweets)
+    blocked = tmp_path / "zh_blocked.json"
+    blocked.write_text(json.dumps([["正文", "正文"], [q1, "提问"]]), encoding="utf-8")
+    monkeypatch.setattr(llm, "chat", lambda *a, **k: pytest.fail("旧隔离记录不得重发"))
+    _run_translate(monkeypatch)
+    _run_translate(monkeypatch)
+    assert json.loads(blocked.read_text(encoding="utf-8")) == [
+        {"field": "zh", "key": "正文", "text": "正文"},
+        {"field": "qzh", "key": q1, "text": "提问"},
+    ]
+
+
 def test_same_text_cannot_bypass_block(monkeypatch, tmp_path):
     a, b = _tids(2)
     tw = {k: {"author": "nezumiironyanko", "text": "原文"} for k in (a, b)}

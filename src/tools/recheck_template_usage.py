@@ -57,71 +57,53 @@ def usage_pattern(name: str) -> re.Pattern[str]:
     )
 
 
-def main(out_dir: str | Path | None = None, *, site=None) -> dict[str, list[str]]:
-    from src.atomic_json import write_json
+def _load_sources(site):
+    """一次读取每个命名空间：保留模板原文用于识别重定向，调用只看有效源码。"""
     from src.wiki_read import page_text, read_namespace
     from src.wiki_text import active_text
 
-    target_dir = Path(OUT_DIR if out_dir is None else out_dir)
-    if site is None:
-        site = pywikibot.Site("zh", "re0")
-
-    # 先完整抓取所有待扫命名空间；任一失败抛错，不覆盖既有报告
-    raw_ns: dict[int, dict[str, dict]] = {}
+    templates = {}
+    sources = {}
     for ns in SCAN_NAMESPACES:
-        raw_ns[ns] = read_namespace(site, ns)
-        print(f"ns {ns} done, pages={len(raw_ns[ns])}", flush=True)
-
-    tpl_raw = raw_ns[TEMPLATE_NS]
-    tpl_texts: dict[str, str] = {}
-    templates: dict[str, str] = {}  # 短名 -> 完整标题
-    for key, page in tpl_raw.items():
-        full = str(page.get("title") or key)
-        text = page_text(page)
-        tpl_texts[full] = text
-        if _is_doc_title(full):
-            continue
-        short = full.split(":", 1)[1] if ":" in full else full
-        templates[short] = full
-    print(f"候选模板（含功能子页、含重定向，不含 /doc） {len(templates)} 个")
-
-    # 非遮罩原文用于识别重定向说明；匹配统一在 active_text 上进行
-    pages_active: dict[str, str] = {}
-    for pages in raw_ns.values():
+        pages = read_namespace(site, ns)
+        print(f"ns {ns} done, pages={len(pages)}", flush=True)
         for key, page in pages.items():
-            full = str(page.get("title") or key)
-            pages_active[full] = active_text(page_text(page))
+            title = str(page.get("title") or key)
+            text = page_text(page)
+            sources[title] = (_title_key(title), active_text(text))
+            if ns == TEMPLATE_NS and not _is_doc_title(title):
+                short = title.split(":", 1)[-1]
+                templates[short] = (title, text)
+    return templates, sources
 
+
+def _collect_usage(templates, sources):
+    """功能子页不是文档，命中时必须计入实际调用者。"""
     result: dict[str, list[str]] = {}
     doc_only: dict[str, list[str]] = {}
-    self_keys = {short: _title_key(full) for short, full in templates.items()}
-    self_doc_keys = {
-        short: _title_key(full + "/doc") for short, full in templates.items()
-    }
-
     for short in sorted(templates):
         pat = usage_pattern(short)
         users: list[str] = []
         doc_users: list[str] = []
-        sk, sdk = self_keys[short], self_doc_keys[short]
-        for page_title, text in pages_active.items():
-            pk = _title_key(page_title)
-            if pk == sk or pk == sdk:
-                continue  # 排除模板自身页与自身 /doc
-            if pat.search(text):
-                if _is_doc_title(page_title):
-                    doc_users.append(page_title)
-                else:
-                    users.append(page_title)
+        full, _ = templates[short]
+        excluded = {_title_key(full), _title_key(full + "/doc")}
+        for title, (key, text) in sources.items():
+            if key in excluded or not pat.search(text):
+                continue
+            target = doc_users if _is_doc_title(title) else users
+            target.append(title)
         result[short] = sorted(users)
         if not users and doc_users:
             doc_only[short] = sorted(doc_users)
+    return result, doc_only
 
+
+def _print_summary(templates, result, doc_only):
     zero = {t: u for t, u in result.items() if not u}
     print(f"\n=== 非 /doc 零引用模板 {len(zero)} 个 ===")
     for t in sorted(zero):
         note = ""
-        m = _REDIRECT_RE.match(tpl_texts.get(templates[t], ""))
+        m = _REDIRECT_RE.match(templates[t][1])
         if m:
             note = f" [重定向 -> {m.group(1).strip()}]"
         if t in doc_only:
@@ -137,12 +119,24 @@ def main(out_dir: str | Path | None = None, *, site=None) -> dict[str, list[str]
     for t in sorted(low):
         print(f"  {t}: {low[t]}")
 
+
+def main(out_dir: str | Path | None = None, *, site=None) -> dict[str, list[str]]:
+    from src.atomic_json import write_json
+
+    target_dir = Path(OUT_DIR if out_dir is None else out_dir)
+    if site is None:
+        site = pywikibot.Site("zh", "re0")
+    templates, sources = _load_sources(site)
+    print(f"候选模板（含功能子页、含重定向，不含 /doc） {len(templates)} 个")
+    result, doc_only = _collect_usage(templates, sources)
+    _print_summary(templates, result, doc_only)
+
     target_dir.mkdir(parents=True, exist_ok=True)
     today = datetime.datetime.now(tz=datetime.UTC).date()
     out = target_dir / f"template_usage_recheck_{today:%Y-%m-%d}.json"
     doc_out = target_dir / f"template_usage_doc_only_{today:%Y-%m-%d}.json"
-    write_json(out, {t: result[t] for t in sorted(result)}, indent=1)
-    write_json(doc_out, {t: doc_only[t] for t in sorted(doc_only)}, indent=1)
+    write_json(out, result, indent=1)
+    write_json(doc_out, doc_only, indent=1)
     print(f"\nsaved {out}")
     print(f"saved {doc_out}")
     return result

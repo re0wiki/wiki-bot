@@ -367,14 +367,14 @@ def test_recompress_png_rejects_animated_png(tmp_path):
     assert img._recompress_png(str(source)) is None
 
 
-def test_upload_all_counts_failures(monkeypatch):
+def test_upload_all_counts_failures(monkeypatch, tmp_path):
     class FakeSite:
         def login(self):
             return None
 
     monkeypatch.setattr(img.pwb, "Site", lambda *args: FakeSite())
     monkeypatch.setattr(img, "upload_one", lambda image, filename: image != "bad")
-    items = [("good", "/tmp/good"), ("bad", "/tmp/bad")]
+    items = [(name, str(tmp_path / name)) for name in ("good", "bad")]
     assert img.upload_all(items) == 1
 
 

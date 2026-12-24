@@ -13,6 +13,7 @@ import re
 import sys
 import time
 from collections import defaultdict
+from itertools import batched
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[2]))
@@ -32,7 +33,6 @@ from src.nekoquote.state import stage_lock, write_json
 
 BATCH = 50
 MISSING_RETRIES = 2  # 首轮后对仍缺漏子集最多补试 2 轮；不做单条递归重跑
-BLOCKED = []
 
 
 def batch_prompt(items, prompt_prefix):
@@ -70,7 +70,6 @@ def _isolate_filter(items, prompt_prefix, budget, on_blocked, on_result):
     """content_filter 二分隔离；单条触线记录并立即持久化，绝不重发其原文。"""
     if len(items) == 1:
         print("  !! 单条触发内容过滤，已隔离", flush=True)
-        BLOCKED.append(items[0])
         if on_blocked is not None:
             on_blocked(items[0][0], items[0][1])
         return {}
@@ -141,222 +140,196 @@ PROMPT_T = "把以下作者推文逐条翻译成简体中文（编号与推文�
 PROMPT_Q = "把以下粉丝提问推文逐条翻译成简体中文（@前缀已剥除）。"
 
 
+def _prompt_text(text):
+    text = re.sub(r"\s*https?://(?:t\.co|a\.co)/\S+", "", text).strip()
+    return re.sub(r"\s*\n\s*", " ", text)
+
+
+def _collect_inputs(tweets, existing_ids):
+    """正文按文本去重，保留关联的每个推文 ID；提问按回复目标 ID 收集。"""
+    by_text = defaultdict(list)
+    questions = {}
+    merged = 0
+    for tid, rec in tweets.items():
+        if rec.get("author") != "nezumiironyanko" or tid in existing_ids:
+            continue
+        if not is_valid_tweet_month(build.snowflake_jst(tid).strftime("%Y-%m")):
+            continue
+        merged += 1
+        if text := _prompt_text(rec.get("text", "")):
+            by_text[text].append(tid)
+        qid = rec.get("reply_to")
+        if qid and qid in tweets and tweets[qid].get("author") != "nezumiironyanko":
+            raw = re.sub(r"^(@\w+\s*)+", "", tweets[qid].get("text", "")).strip()
+            if question := _prompt_text(raw):
+                questions[qid] = question
+    print(f"合流 raw 推 {merged} 条")
+    return by_text, questions
+
+
+def _load_blocked_entries(blocked_path):
+    if not blocked_path.exists():
+        return []
+    raw = json.loads(blocked_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise TypeError("隔离清单格式异常，停止翻译")
+    entries = []
+    for item in raw:
+        if (
+            isinstance(item, dict)
+            and item.get("field") in ("zh", "qzh")
+            and item.get("key") is not None
+        ):
+            entries.append(dict(item))
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            key, text = item
+            field = "qzh" if isinstance(key, str) and key.isdigit() else "zh"
+            entries.append({"field": field, "key": key, "text": text})
+        else:
+            raise ValueError("无法识别的隔离记录，停止翻译")
+    return entries
+
+
+def _settled(record, field):
+    """已有译文、人工删除和模型隔离均不得自动补写。"""
+    return bool(
+        record.get(field)
+        or record.get(field + "_deleted")
+        or record.get(field + "_blocked")
+    )
+
+
+def _signed_body(records):
+    for record in records:
+        if record.get("zh_deleted") or record.get("zh_blocked"):
+            continue
+        if record.get("zh") and record.get("provider") and record.get("model"):
+            return record
+    return None
+
+
+class _TranslationCache:
+    """本次翻译共享的译文、署名和隔离记录。成功子批和单条隔离均立即落盘。"""
+
+    def __init__(self, data, model, by_text):
+        self.model = model
+        self.by_text = by_text
+        self.zh_path = data / "zh.json"
+        self.blocked_path = data / "zh_blocked.json"
+        self.done = (
+            json.loads(self.zh_path.read_text(encoding="utf-8"))
+            if self.zh_path.exists()
+            else {}
+        )
+        self.blocked = _load_blocked_entries(self.blocked_path)
+        self.blocked_keys = {(e["field"], e["key"]) for e in self.blocked}
+        self.blocked_questions = {
+            e["text"] for e in self.blocked if e["field"] == "qzh" and e.get("text")
+        }
+        self.block_count = 0
+
+    def persist(self):
+        write_json(self.zh_path, self.done)
+        write_json(self.blocked_path, self.blocked)
+
+    def _fill(self, tid, field, value, provider, model):
+        record = self.done.setdefault(tid, {})
+        if not _settled(record, field):
+            record.update({field: value, "provider": provider, "model": model})
+
+    def pending_bodies(self):
+        todo = []
+        for text, tids in self.by_text.items():
+            records = [self.done.get(tid, {}) for tid in tids]
+            if ("zh", text) in self.blocked_keys or any(
+                r.get("zh_blocked") for r in records
+            ):
+                continue
+            # 同文只复用带真实署名的首条译文；已有逐条译稿与署名不动。
+            source = _signed_body(records)
+            if source is not None:
+                for tid in tids:
+                    self._fill(
+                        tid, "zh", source["zh"], source["provider"], source["model"]
+                    )
+            elif any(not _settled(r, "zh") for r in records):
+                todo.append(text)
+        return todo
+
+    def pending_questions(self, questions):
+        # 先恢复所有隔离文本，再筛选同文不同 ID 的提问，不依赖输入顺序。
+        for qid, text in questions.items():
+            if ("qzh", qid) in self.blocked_keys or self.done.get(qid, {}).get(
+                "qzh_blocked"
+            ):
+                self.blocked_questions.add(text)
+        return [
+            (qid, text)
+            for qid, text in questions.items()
+            if text not in self.blocked_questions
+            and not _settled(self.done.get(qid, {}), "qzh")
+        ]
+
+    def record_bodies(self, batch):
+        for text, zh in batch.items():
+            for tid in self.by_text[text]:
+                self._fill(tid, "zh", zh, "kimi", self.model)
+        write_json(self.zh_path, self.done)
+
+    def record_questions(self, batch):
+        for qid, zh in batch.items():
+            self._fill(qid, "qzh", zh, "kimi", self.model)
+        write_json(self.zh_path, self.done)
+
+    def _block(self, field, key, text, tids):
+        self.block_count += 1
+        for tid in tids:
+            record = self.done.setdefault(tid, {})
+            if not _settled(record, field):
+                record[field + "_blocked"] = True
+        if (field, key) not in self.blocked_keys:
+            self.blocked_keys.add((field, key))
+            entry = {"field": field, "key": key, "text": text}
+            if field == "zh":
+                entry["tids"] = sorted(tids)
+            self.blocked.append(entry)
+        self.persist()
+
+    def block_body(self, _key, text):
+        self._block("zh", text, text, self.by_text[text])
+
+    def block_question(self, qid, text):
+        self.blocked_questions.add(text)
+        self._block("qzh", qid, text, [qid])
+
+
 def _run_translation():
     try:
         model = get_config("kimi")[2]
     except FileNotFoundError as exc:
         print(f"跳过翻译：{exc}（新推将以日文上线，配置 key 后再次进入全链才补译）")
         return
-    existing_ids = set(build.base_status_ids(DATA))
-
-    tw = json.loads((DATA / "tweets.json").read_text(encoding="utf-8"))
-    merged = {}
-    for tid, rec in tw.items():
-        if rec.get("author") != "nezumiironyanko" or tid in existing_ids:
-            continue
-        if not is_valid_tweet_month(build.snowflake_jst(tid).strftime("%Y-%m")):
-            continue
-        merged[tid] = rec
-    print(f"合流 raw 推 {len(merged)} 条")
-
-    zh_path = DATA / "zh.json"
-    blocked_path = DATA / "zh_blocked.json"
-    done = json.loads(zh_path.read_text(encoding="utf-8")) if zh_path.exists() else {}
-
-    tids_by_text = defaultdict(list)
-    tid2text = {}
-    texts = {}  # 归一文本 -> None（去重池，保留输入顺序）
-    for tid, rec in merged.items():
-        t = re.sub(r"\s*https?://(?:t\.co|a\.co)/\S+", "", rec.get("text", "")).strip()
-        t = re.sub(r"\s*\n\s*", " ", t)
-        if t:
-            tid2text[tid] = t
-            tids_by_text[t].append(tid)
-            texts.setdefault(t)
-
-    qids = {}
-    for tid, rec in merged.items():
-        qid = rec.get("reply_to")
-        if qid and qid in tw and tw[qid].get("author") != "nezumiironyanko":
-            qt = re.sub(r"^(@\w+\s*)+", "", tw[qid].get("text", "")).strip()
-            qt = re.sub(r"\s*https?://(?:t\.co|a\.co)/\S+", "", qt)
-            qt = re.sub(r"\s*\n\s*", " ", qt).strip()
-            if qt:
-                qids[qid] = qt
-
-    def load_blocked_entries():
-        if not blocked_path.exists():
-            return []
-        raw = json.loads(blocked_path.read_text(encoding="utf-8"))
-        if not isinstance(raw, list):
-            raise TypeError("隔离清单格式异常，停止翻译")
-        entries = []
-        for item in raw:
-            if (
-                isinstance(item, dict)
-                and item.get("field") in ("zh", "qzh")
-                and item.get("key") is not None
-            ):
-                entries.append(dict(item))
-            elif isinstance(item, (list, tuple)) and len(item) == 2:
-                key, text = item
-                field = "qzh" if isinstance(key, str) and key.isdigit() else "zh"
-                entries.append({"field": field, "key": key, "text": text})
-            else:
-                raise ValueError("无法识别的隔离记录，停止翻译")
-        return entries
-
-    blocked_entries = load_blocked_entries()
-    blocked_entry_keys = {(e["field"], e["key"]) for e in blocked_entries}
-    blocked_body_texts = {e["key"] for e in blocked_entries if e["field"] == "zh"}
-    blocked_qids = {e["key"] for e in blocked_entries if e["field"] == "qzh"}
-    for tid, rec in done.items():
-        if not isinstance(rec, dict):
-            continue
-        if rec.get("zh_blocked") and tid in tid2text:
-            blocked_body_texts.add(tid2text[tid])
-        if rec.get("qzh_blocked"):
-            blocked_qids.add(tid)
-    blocked_q_texts = {qids[q] for q in blocked_qids if q in qids}
-    blocked_q_texts.update(
-        e["text"] for e in blocked_entries if e["field"] == "qzh" and e.get("text")
-    )
-
-    # 可复用池只收有真实 provider/model 署名的已有译文，且不含 tombstone/隔离记录
-    text_signed = {}
-    for tid, t in tid2text.items():
-        rec = done.get(tid)
-        if not isinstance(rec, dict):
-            continue
-        if rec.get("zh_deleted") or rec.get("zh_blocked"):
-            continue
-        if rec.get("zh") and rec.get("provider") and rec.get("model"):
-            text_signed.setdefault(
-                t,
-                {
-                    "zh": rec["zh"],
-                    "provider": rec["provider"],
-                    "model": rec["model"],
-                },
-            )
-
-    def persist_state():
-        write_json(zh_path, done)
-        write_json(blocked_path, blocked_entries)
-
-    def fill_body(tid, zh, provider, model):
-        """只补缺译正文；绝不覆盖已有 zh，绝不动 zh_deleted tombstone 或其原署名。"""
-        rec = done.get(tid)
-        if rec is not None and (
-            rec.get("zh_deleted") or rec.get("zh_blocked") or rec.get("zh")
-        ):
-            return False
-        rec = done.setdefault(tid, {})
-        rec["zh"] = zh
-        rec["provider"] = provider
-        rec["model"] = model
-        return True
-
-    def fill_question(qid, qzh, provider, model):
-        rec = done.get(qid)
-        if rec is not None and (
-            rec.get("qzh_deleted") or rec.get("qzh_blocked") or rec.get("qzh")
-        ):
-            return False
-        rec = done.setdefault(qid, {})
-        rec["qzh"] = qzh
-        rec["provider"] = provider
-        rec["model"] = model
-        return True
-
-    def record_body_result(batch):
-        for text, zh in batch.items():
-            for tid in tids_by_text[text]:
-                fill_body(tid, zh, "kimi", model)
-        write_json(zh_path, done)
-
-    def record_body_block(_key, text):
-        blocked_body_texts.add(text)
-        tids = list(tids_by_text.get(text, ()))
-        for tid in tids:
-            rec = done.get(tid)
-            if rec is not None and (rec.get("zh") or rec.get("zh_deleted")):
-                continue
-            done.setdefault(tid, {})["zh_blocked"] = True
-        ekey = ("zh", text)
-        if ekey not in blocked_entry_keys:
-            blocked_entry_keys.add(ekey)
-            blocked_entries.append(
-                {"field": "zh", "key": text, "text": text, "tids": sorted(tids)}
-            )
-        persist_state()
-
-    def record_question_result(batch):
-        for qid, zh in batch.items():
-            fill_question(qid, zh, "kimi", model)
-        write_json(zh_path, done)
-
-    def record_question_block(qid, text):
-        blocked_qids.add(qid)
-        if text:
-            blocked_q_texts.add(text)
-        rec = done.get(qid)
-        if rec is None or not (rec.get("qzh") or rec.get("qzh_deleted")):
-            done.setdefault(qid, {})["qzh_blocked"] = True
-        ekey = ("qzh", qid)
-        if ekey not in blocked_entry_keys:
-            blocked_entry_keys.add(ekey)
-            blocked_entries.append({"field": "qzh", "key": qid, "text": text})
-        persist_state()
-
-    def body_settled(tid):
-        rec = done.get(tid)
-        if not isinstance(rec, dict):
-            return False
-        return bool(rec.get("zh") or rec.get("zh_deleted") or rec.get("zh_blocked"))
-
-    def question_settled(qid):
-        rec = done.get(qid)
-        if not isinstance(rec, dict):
-            return False
-        return bool(rec.get("qzh") or rec.get("qzh_deleted") or rec.get("qzh_blocked"))
-
+    existing_ids = build.base_status_ids(DATA)
+    tweets = json.loads((DATA / "tweets.json").read_text(encoding="utf-8"))
+    by_text, questions = _collect_inputs(tweets, existing_ids)
+    cache = _TranslationCache(DATA, model, by_text)
     t0 = time.time()
-    # 离线同文复用先落盘（零请求），随后每批/每子批增量断点写 zh.json
-    for tid, t in tid2text.items():
-        src = text_signed.get(t)
-        if src is not None and t not in blocked_body_texts:
-            fill_body(tid, src["zh"], src["provider"], src["model"])
-    persist_state()
-
-    todo_texts = [
-        t
-        for t in texts
-        if t not in blocked_body_texts
-        and any(not body_settled(tid) for tid in tids_by_text[t])
-    ]
-    todo_qs = {
-        q: t
-        for q, t in qids.items()
-        if q not in blocked_qids
-        and t not in blocked_q_texts
-        and not question_settled(q)
-    }
+    todo_texts = cache.pending_bodies()
+    todo_qs = cache.pending_questions(questions)
+    cache.persist()  # 同文复用与既有隔离记录先落盘，再启动付费请求
     print(
-        f"待译正文 {len(todo_texts)}（唯一文本 {len(texts)}）；待译提问 {len(todo_qs)}"
+        f"待译正文 {len(todo_texts)}（唯一文本 {len(by_text)}）；待译提问 {len(todo_qs)}"
     )
-
-    batches = [todo_texts[i : i + BATCH] for i in range(0, len(todo_texts), BATCH)]
-    qlist = list(todo_qs.items())
-    qbatches = [qlist[i : i + BATCH] for i in range(0, len(qlist), BATCH)]
-    budget = RequestBudget(max(120, 60 * max(1, len(batches) + len(qbatches))))
+    batches = list(batched(todo_texts, BATCH))
+    qbatches = list(batched(todo_qs, BATCH))
+    budget = RequestBudget(max(120, 60 * (len(batches) + len(qbatches))))
     for bi, b in enumerate(batches):
         run_batch(
             [(t, t) for t in b],
             PROMPT_T,
             budget=budget,
-            on_blocked=record_body_block,
-            on_result=record_body_result,
+            on_blocked=cache.block_body,
+            on_result=cache.record_bodies,
         )
         print(
             f"正文 {bi + 1}/{len(batches)} 批，{(time.time() - t0) / 60:.1f}min",
@@ -365,16 +338,16 @@ def _run_translation():
     for bi, b in enumerate(qbatches):
         # 更早的子批可能已隔离同文提问。
         run_batch(
-            [(qid, text) for qid, text in b if text not in blocked_q_texts],
+            [(qid, text) for qid, text in b if text not in cache.blocked_questions],
             PROMPT_Q,
             budget=budget,
-            on_blocked=record_question_block,
-            on_result=record_question_result,
+            on_blocked=cache.block_question,
+            on_result=cache.record_questions,
         )
         print(f"提问 {bi + 1}/{len(qbatches)} 批", flush=True)
     print(
-        f"完成：{len(done)} 条记录，本轮触线跳过 {len(BLOCKED)} 条，"
-        f"累计隔离 {len(blocked_entries)} 条，{(time.time() - t0) / 60:.1f}min"
+        f"完成：{len(cache.done)} 条记录，本轮触线跳过 {cache.block_count} 条，"
+        f"累计隔离 {len(cache.blocked)} 条，{(time.time() - t0) / 60:.1f}min"
     )
 
 

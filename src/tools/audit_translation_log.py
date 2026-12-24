@@ -211,14 +211,13 @@ def counted(replacement, counts):
     return record
 
 
-def summarize(pages: Pages) -> dict:
+def _build_replay(counts):
     # fixes 导入仓库根的 user-fixes.py；用不带 API 通信的 BaseSite 解析跨语言保护区。
     site = BaseSite("zh", "re0")
     builder = _load_replace_module()
     rules, _ = builder._build_fix_set(
         "translation", deepcopy(fixes.fixes["translation"]), None
     )
-    counts: Counter[str] = Counter()
     for rule in rules:
         rule.compile(False, 0)
         rule.new = counted(rule.new, counts)
@@ -235,6 +234,40 @@ def summarize(pages: Pages) -> dict:
             )
         return result
 
+    return apply_rules
+
+
+def _aligned(h: Hunk) -> bool:
+    """两侧行号一致、范围等长且没有被 ndiff 隐藏的行。"""
+    return h.start == h.new_start and h.span == len(h.old) == h.new_span == len(h.new)
+
+
+def _replay_page(title, hunks, old, new, apply_rules) -> int | None:
+    """返回已核销行对数。跨段保护导致上下文不全时不运行规则，也不累计替换。"""
+    aligned = all(_aligned(h) for h in hunks)
+    if all(_protection_local(s) for s in (*old, *new)):
+        # SequenceMatcher 可将重复行跨段对齐。规则幂等，隐藏的等行不贡献替换，
+        # 可用整页可见行的多重集核对；无隐藏且范围对齐时还应核对顺序。
+        mapped = [apply_rules(line) for line in old]
+        match = mapped == new if aligned else Counter(mapped) == Counter(new)
+        if not match or mapped == old:
+            raise ValueError(f"{title} 现行规则不能解释日志差异")
+        return min(len(old), len(new))
+
+    # 跨行 as-is 必须在同一完整段内闭合。先检查整页，之后才能计数。
+    if not aligned or not all(
+        _protection_local("\n".join(lines)) for h in hunks for lines in (h.old, h.new)
+    ):
+        return None
+    for h in hunks:
+        if apply_rules("\n".join(h.old)) != "\n".join(h.new) or h.old == h.new:
+            raise ValueError(f"{title} {h.header} 现行规则不能解释日志差异")
+    return len(old)
+
+
+def summarize(pages: Pages) -> dict:
+    counts: Counter[str] = Counter()
+    apply_rules = _build_replay(counts)
     kana = set()
     partial = []
     manual_review = []
@@ -244,53 +277,17 @@ def summarize(pages: Pages) -> dict:
             continue
         all_old = [source for hunk in hunks for source in hunk.old]
         all_new = [target for hunk in hunks for target in hunk.new]
-        for source in all_old:
-            if KANA.search(source):
-                kana.add(title)
+        if any(KANA.search(source) for source in all_old):
+            kana.add(title)
         for hunk in hunks:
             # pwb 的格式化 diff 不输出 ndiff 等行；不能从范围猜测替换数。
             if hunk.span != len(hunk.old):
                 partial.append(f"{title} {hunk.header}")
-
-        # SequenceMatcher / ndiff 会把同名行跨段对齐、在段内重排 -/+ 顺序，
-        # 不能逐段 zip 配对。对幂等的逐行规则（隐藏等行满足 f(L)==L，不贡献替换），
-        # 全页可见旧行的改写多重集恒等于可见新行多重集，且改写计数与全页一致。
-        if all(_protection_local(s) for s in (*all_old, *all_new)):
-            mapped = [apply_rules(line) for line in all_old]
-            # 无隐藏行且两侧范围完全对齐时，顺序是可核验信息，不许互换两行。
-            aligned = all(
-                h.start == h.new_start
-                and h.span == len(h.old) == h.new_span == len(h.new)
-                for h in hunks
-            )
-            match = (
-                mapped == all_new if aligned else Counter(mapped) == Counter(all_new)
-            )
-            if not match or mapped == all_old:
-                raise ValueError(f"{title} 现行规则不能解释日志差异")
-            pairs += min(len(all_old), len(all_new))
-            continue
-
-        # 段内跨行 as-is（保护对两端都在段内且无隐藏行、起止行对齐）整段多行回放。
-        if all(
-            h.span == len(h.old)
-            and h.new_span == len(h.new)
-            and len(h.old) == len(h.new)
-            and h.start == h.new_start
-            and _protection_local("\n".join(h.old))
-            and _protection_local("\n".join(h.new))
-            for h in hunks
-        ):
-            for h in hunks:
-                old_text = "\n".join(h.old)
-                if apply_rules(old_text) != "\n".join(h.new) or h.old == h.new:
-                    raise ValueError(f"{title} {h.header} 现行规则不能解释日志差异")
-            pairs += sum(len(h.old) for h in hunks)
-            continue
-
-        # 保护跨界到段外/隐藏行时单行或段内回放不可信（既可能误拒也可能假通过）：
-        # 整页标为需人工复核，不把未核行计入已核行对和替换统计；main 非零退出。
-        manual_review.extend(f"{title} {h.header}" for h in hunks)
+        verified = _replay_page(title, hunks, all_old, all_new, apply_rules)
+        if verified is None:
+            manual_review.extend(f"{title} {h.header}" for h in hunks)
+        else:
+            pairs += verified
     return {
         "read_pages": len(pages),
         "changed_pages": sum(bool(lines) for lines in pages.values()),

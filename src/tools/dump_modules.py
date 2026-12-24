@@ -34,6 +34,11 @@ _WIN_RESERVED = {
 _WIN_FORBIDDEN = set('<>:"\\|?*') | {chr(c) for c in range(32)}
 
 
+def _filename_suffix(name: str) -> str:
+    """保持已有快照的文件名；短摘要只用于区分重名，不作完整性校验。"""
+    return hashlib.sha1(name.encode("utf-8"), usedforsecurity=False).hexdigest()[:8]
+
+
 def _safe_stem(short: str) -> str:
     s = short.replace("/", "__")
     s = "".join("_" if c in _WIN_FORBIDDEN else c for c in s).strip(". ")
@@ -42,8 +47,7 @@ def _safe_stem(short: str) -> str:
     if s.split(".")[0].upper() in _WIN_RESERVED:
         s = "_" + s
     if len(s) > 120:
-        digest = hashlib.sha1(s.encode("utf-8")).hexdigest()[:8]
-        s = s[:100] + "-" + digest
+        s = s[:100] + "-" + _filename_suffix(s)
     return s
 
 
@@ -60,8 +64,7 @@ def snapshot_filenames(short_titles) -> dict[str, str]:
         stem = raw[t][:-4]
         candidate = raw[t]
         if len(groups[candidate.casefold()]) > 1:
-            digest = hashlib.sha1(t.encode("utf-8")).hexdigest()[:8]
-            candidate = f"{stem}-{digest}.lua"
+            candidate = f"{stem}-{_filename_suffix(t)}.lua"
         n = 2
         while candidate.casefold() in used:
             candidate = f"{stem}-{n}.lua"

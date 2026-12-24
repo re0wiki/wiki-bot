@@ -14,12 +14,14 @@ dependencies = [
 [tool.ruff]
 # *.md：docs 内嵌代码块的注释对齐是手工排版的，不让 formatter 动。
 extend-exclude = ['pwb', 'logs', '*.md']
-# src 加 pwb：让 isort 的 first-party 探测能找到 pwb/pywikibot/（submodule
-# 改名前靠的是根目录 pywikibot/ 被探测到）。
-src = [".", "pwb"]
+src = ["."]
 # watchdog 经 runpy 运行在项目 venv 之外，入口和共享模块均须兼容 Python 3.11，
 # 避免 Ruff 按项目版本改成 PEP 758 的无括号 except 等新语法。
 per-file-target-version = { "src/tools/recent_changes_watchdog.py" = "py311", "src/atomic_json.py" = "py311", "src/wiki_http.py" = "py311" }
+
+[tool.ruff.lint.isort]
+# 定制 fork 属于本项目；导入分组不应取决于检查时是否检出了子模块。
+known-first-party = ["pywikibot"]
 
 [tool.ruff.lint.per-file-ignores]
 # user-config.py 的名字由 pywikibot 注入；user-fixes.py 的 fixes 由

@@ -40,6 +40,36 @@ def _merge_page(pages: dict, page: dict) -> None:
             raise ValueError(f"续页时页面数据改变：{title} ({key})")
 
 
+def _merge_query(query, pages, aliases):
+    """同一响应内不能重复，跨响应按标题拼接属性续页。"""
+    for key in ("normalized", "converted", "redirects"):
+        for link in query.get(key, []):
+            start, end = link["from"], link["to"]
+            if aliases.setdefault(start, end) != end:
+                raise ValueError(f"标题映射冲突：{start}")
+    titles = set()
+    for page in query.get("pages", []):
+        if page["title"] in titles:
+            raise ValueError(f"响应页重复：{page['title']}")
+        titles.add(page["title"])
+        _merge_page(pages, page)
+
+
+def _finish_page(page, params):
+    if "missing" in page:
+        return
+    if "revisions" in params["prop"].split("|"):
+        if not page.get("revisions"):
+            raise ValueError(f"缺少修订：{page['title']}")
+        props = params.get("rvprop", "").split("|")
+        if "content" in props:
+            page_text(page)
+        if "ids" in props and not page["revisions"][0].get("revid"):
+            raise ValueError(f"缺少修订号：{page['title']}")
+    if "categories" in page:
+        page["categories"] = list({c["title"]: c for c in page["categories"]}.values())
+
+
 def _read_batch(site, batch, params):
     pages, aliases, cursor = {}, {}, {}
     seen = set()
@@ -54,18 +84,7 @@ def _read_batch(site, batch, params):
         ).submit()
         if "error" in result or "warnings" in result or "query" not in result:
             raise ValueError(f"页面查询不完整：{batch}")
-        query = result["query"]
-        for key in ("normalized", "converted", "redirects"):
-            for link in query.get(key, []):
-                start, end = link["from"], link["to"]
-                if aliases.setdefault(start, end) != end:
-                    raise ValueError(f"标题映射冲突：{start}")
-        titles = set()
-        for page in query.get("pages", []):
-            if page["title"] in titles:
-                raise ValueError(f"响应页重复：{page['title']}")
-            titles.add(page["title"])
-            _merge_page(pages, page)
+        _merge_query(result["query"], pages, aliases)
         if "continue" not in result:
             break
         cursor = result["continue"]
@@ -78,20 +97,7 @@ def _read_batch(site, batch, params):
     if diff := set(pages) ^ set(mapping.values()):
         raise ValueError(f"响应标题与请求不符：{sorted(diff)}")
     for page in pages.values():
-        if "missing" in page:
-            continue
-        if "revisions" in params["prop"].split("|"):
-            if not page.get("revisions"):
-                raise ValueError(f"缺少修订：{page['title']}")
-            props = params.get("rvprop", "").split("|")
-            if "content" in props:
-                page_text(page)
-            if "ids" in props and not page["revisions"][0].get("revid"):
-                raise ValueError(f"缺少修订号：{page['title']}")
-        if "categories" in page:
-            page["categories"] = list(
-                {c["title"]: c for c in page["categories"]}.values()
-            )
+        _finish_page(page, params)
     return {t: pages[final] for t, final in mapping.items()}
 
 
