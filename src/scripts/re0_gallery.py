@@ -1,6 +1,14 @@
-"""按页内 en 链接同步图库，使用 pwb 页面生成器指定范围。"""
+"""按页内 en 链接同步图库，使用 pwb 页面生成器指定范围。
+
+只处理主空间（ns0）非重定向页（分类成员中的文件/模板/分类页与重定向跳过；
+普通 ns0 由生成器分类范围与源码 en 链接准入，不要求固定 /图库 后缀）。
+从 en 导入的图库图注在比较前用真实 fix:translation 规则回放归一，文件名、
+图库外源码与规则内保护（如 <!--as-is-->）均不改，避免与 fix:translation 互改。
+"""
 
 import sys
+from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
@@ -14,6 +22,7 @@ from pywikibot.exceptions import EditConflictError
 from pywikibot.pagegenerators import GeneratorFactory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.tools.audit_translation_log import _build_replay
 from src.wiki_cli import script_args, zh_site
 from src.wiki_read import page_text, query_pages
 from src.wiki_text import active_text, en_title
@@ -118,10 +127,44 @@ def merge_galleries(zh_raw_text: str, en_raw_text: str) -> MergeResult:
     return MergeResult("".join(out), False, "")
 
 
+@lru_cache(maxsize=1)
+def _translation_replay():
+    """复用真实 fix:translation 规则（构建一次，计数 Counter 不随页数重建累积）。"""
+    return _build_replay(Counter())
+
+
+def normalize_gallery_captions(text: str) -> str:
+    """对外层 <gallery> 各行 | 后的受管图注套 fix:translation 回放，文件名不动。"""
+    replay = _translation_replay()
+    out, cur = [], 0
+    for s, e in _outer_spans(text, GALLERY_REGEX):
+        lines = text[s:e].split("\n")
+        for i, line in enumerate(lines):
+            prefix = ""
+            body = line
+            if body.lstrip().lower().startswith("<gallery"):
+                gt = body.find(">")
+                if gt == -1:
+                    continue
+                prefix, body = body[: gt + 1], body[gt + 1 :]
+            head, sep, caption = body.partition("|")
+            if sep:
+                lines[i] = prefix + head + sep + replay(caption)
+        out.append(text[cur:s])
+        out.append("\n".join(lines))
+        cur = e
+    out.append(text[cur:])
+    return "".join(out)
+
+
 class GalleryBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
     """Replace zh galleries with en galleries."""
 
     def treat_page(self) -> None:
+        if self.current_page.isRedirectPage() or self.current_page.namespace() != 0:
+            return pwb.logging.info(
+                "Skip redirect or non-mainspace %s.", self.current_page.title()
+            )
         zh_raw_text = self.current_page.text
         revid = self.current_page.latest_revision.revid
 
@@ -158,7 +201,9 @@ class GalleryBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
             )
 
         # Cosmetic changes.
-        zh_text = CosmeticChangesToolkit(self.current_page).change(result.text)
+        zh_text = CosmeticChangesToolkit(self.current_page).change(
+            normalize_gallery_captions(result.text)
+        )
         if isinstance(zh_text, bool):
             return pwb.logging.error(
                 "Cosmetic failed for %s.", self.current_page.title()

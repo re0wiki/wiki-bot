@@ -299,7 +299,8 @@ class MoveBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
-        self.moved_sources: list[str] = []  # 本轮已移动的源标题（含模拟）
+        self.moved_sources: list[str] = []  # 本轮已移动（含模拟）的源标题
+        self.planned_targets: set[str] = set()  # 本轮已计划占用的规范目标标题
         self.pending: list[tuple[BasePage, str]] = []  # 待分类判定的 (页, en 标题)
 
     def _queue_prefix_candidate(self, page: BasePage, old: str) -> None:
@@ -331,10 +332,14 @@ class MoveBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
             if target.site != self.site or target.namespace() != page.namespace():
                 pwb.warning(f"SKIP（跨站或跨命名空间）: {old} -> {new}")
                 return
-            if target.exists() and not (
-                target.isRedirectPage()
-                and target.getRedirectTarget() == page
-                and len(list(target.revisions(total=2))) == 1
+            target_key = target.title()
+            if target_key in self.planned_targets or (
+                target.exists()
+                and not (
+                    target.isRedirectPage()
+                    and target.getRedirectTarget() == page
+                    and len(list(target.revisions(total=2))) == 1
+                )
             ):
                 pwb.warning(f"SKIP（目标已存在，需人工合并）: {old} -> {new}")
                 return
@@ -361,6 +366,7 @@ class MoveBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
                 pwb.error(f"移动失败: {old} -> {new}: {exc}")
                 return
         self.moved_sources.append(old)
+        self.planned_targets.add(target_key)
 
     def teardown(self) -> None:
         """前缀归位：批量取候选页 en 链接目标的分类（API 重定向跟随，en 站

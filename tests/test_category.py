@@ -661,3 +661,101 @@ def test_build_report_no_stray_transclusion_or_assignment():
 
 
 # endregion
+
+
+# region 排除集合冲突优先级与受管边界
+def test_excluded_target_not_readded_and_converges():
+    """目标自身在自动清空集合：清除残留且不加回，首轮即收敛、次轮零保存。"""
+    mapping = {"Image Gallery": "图库"}
+    managed = {"Image Gallery", "图库"}
+    excluded = {"图库"}
+    text = "文字\n[[Category:图库]]\n[[en:Example]]\n"
+    new, added, removed, unmapped, init_missing = rc.compute_sync(
+        text, {"图库"}, ["Image Gallery"], mapping, managed, excluded, set()
+    )
+    assert new == "文字\n[[en:Example]]\n"
+    assert added == set() and removed == {"图库"}
+    assert new != text and unmapped == [] and init_missing == []
+    second = rc.compute_sync(
+        new, set(), ["Image Gallery"], mapping, managed, excluded, set()
+    )
+    assert second[0] is None
+
+
+def test_excluded_target_absent_emits_no_save():
+    mapping = {"Image Gallery": "图库"}
+    new = rc.compute_sync(
+        "文字\n[[en:Example]]\n",
+        set(),
+        ["Image Gallery"],
+        mapping,
+        {"Image Gallery", "图库"},
+        {"图库"},
+        set(),
+    )
+    assert new[0] is None and new[1] == set() and new[2] == set()
+
+
+def test_excluded_en_key_reader_nav_mapping_not_purged_zh_target():
+    """仅 en 键被排除：映射退为读者导航用，清 en 名残留但保留人工中文分类行。"""
+    mapping = {"Image Gallery": "图库"}
+    managed = {"Image Gallery", "图库"}
+    excluded = {"Image Gallery"}
+    text = "文字\n[[Category:Image Gallery]]\n[[Category:图库]]\n[[en:Example]]\n"
+    new, added, removed, *_ = rc.compute_sync(
+        text, {"图库"}, ["Image Gallery"], mapping, managed, excluded, set()
+    )
+    assert new == "文字\n[[Category:图库]]\n[[en:Example]]\n"
+    assert added == set() and removed == {"Image Gallery"}
+    assert (
+        rc.compute_sync(
+            new, {"图库"}, ["Image Gallery"], mapping, managed, excluded, set()
+        )[0]
+        is None
+    )
+
+
+def test_excluded_en_key_multiple_mappings_same_target_not_dropped():
+    """多 en 键映射同一目标：一条被排除不误删另一条有效映射仍受管的中文目标。"""
+    mapping = {"Image Gallery": "图库", "Other Gallery": "图库"}
+    managed = set(mapping) | set(mapping.values())
+    excluded = {"Image Gallery"}
+    text = "文字\n[[Category:图库]]\n[[en:Example]]\n"
+    # 另一条有效映射仍驱动目标写入与保留
+    new, added, removed, *_ = rc.compute_sync(
+        "文字\n[[en:Example]]\n",
+        set(),
+        ["Other Gallery", "Image Gallery"],
+        mapping,
+        managed,
+        excluded,
+        set(),
+    )
+    assert new == text and added == {"图库"} and removed == set()
+    assert (
+        rc.compute_sync(
+            text, {"图库"}, ["Other Gallery"], mapping, managed, excluded, set()
+        )[0]
+        is None
+    )
+
+
+def test_excluded_en_key_single_source_via_main_style_mapping():
+    """走 __main__ 式 managed 全量装配时，排除中文名残留清除与读者导航区分一致。"""
+    cats = {
+        "图库": "[[en:Category:Image Gallery]]",
+        "Image Gallery": "{{Category redirect|图库}}\n[[Category:自动清空分类]]",
+    }
+    mapping, _, _, conflicted = rc.build_mapping(cats)
+    managed = set(mapping) | set(mapping.values())
+    excluded = rc.find_autoempty(cats) | rc.TRACKING_CATEGORIES
+    assert excluded == {"Image Gallery"} | rc.TRACKING_CATEGORIES
+    src = "文字\n[[Category:Image Gallery]]\n[[Category:图库]]\n[[en:Example]]\n"
+    new, _, removed, *_ = rc.compute_sync(
+        src, {"图库"}, ["Image Gallery"], mapping, managed, excluded, set(), conflicted
+    )
+    assert new == "文字\n[[Category:图库]]\n[[en:Example]]\n"
+    assert removed == {"Image Gallery"}
+
+
+# endregion

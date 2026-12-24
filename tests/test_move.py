@@ -157,7 +157,7 @@ def test_only_single_revision_redirect_can_be_replaced(monkeypatch, revisions):
     target.revisions.return_value = iter(range(revisions))
     monkeypatch.setattr(mv.pwb, "Page", Mock(return_value=target))
     monkeypatch.setattr(mv.pwb.config, "simulate", False)
-    bot = SimpleNamespace(site=site, moved_sources=[])
+    bot = SimpleNamespace(site=site, moved_sources=[], planned_targets=set())
     mv.MoveBot._do_move(bot, page, "目标", "测试")
     assert page.move.call_count == int(revisions == 1)
     assert bot.moved_sources == (["源"] if revisions == 1 else [])
@@ -405,6 +405,155 @@ def test_resolve_api_title_normalized_and_redirect_chain():
 def test_resolve_api_title_redirect_loop_terminates():
     with pytest.raises(ValueError, match="成环"):
         resolve_title("A", {}, {"A": "B", "B": "A"})
+
+
+# endregion
+
+
+# region 同目标移动：simulate 预报冲突与正式一致
+def _collision_bot_and_pages(monkeypatch, simulate, fail_first=False):
+    from collections import Counter
+
+    existing = set()
+    moves = []
+    logs = []
+
+    class FakeTarget:
+        def __init__(self, s, title):
+            self.site = s
+            self._title = title
+
+        def title(self):
+            return self._title.replace("_", " ")
+
+        def namespace(self):
+            return 0
+
+        def exists(self):
+            return self._title.replace("_", " ") in existing
+
+        def isRedirectPage(self):
+            return False
+
+    def make_page(title):
+        def do_move(new, **kw):
+            if fail_first and title == "甲":
+                from pywikibot.exceptions import LockedPageError
+
+                raise LockedPageError(mv.pwb.Page(site, title), "locked")
+            existing.add(new.replace("_", " "))
+            moves.append((title, new))
+
+        return SimpleNamespace(
+            title=lambda: title,
+            namespace=lambda: 0,
+            isRedirectPage=lambda: False,
+            move=do_move,
+        )
+
+    site = object()
+    monkeypatch.setattr(mv.pwb, "Page", lambda s, t: FakeTarget(s, t))
+    monkeypatch.setattr(mv.pwb.config, "simulate", simulate)
+    monkeypatch.setattr(mv.pwb, "info", logs.append)
+    monkeypatch.setattr(mv.pwb, "warning", logs.append)
+    bot = SimpleNamespace(
+        site=site,
+        moved_sources=[],
+        planned_targets=set(),
+        counter=Counter(),
+    )
+    return bot, make_page, existing, moves, logs
+
+
+@pytest.mark.parametrize("simulate", [True, False])
+def test_move_collision_simulate_matches_formal(monkeypatch, simulate):
+    """貝阿托莉絲 / 贝阿托莉丝 同指 碧翠丝：模拟与正式都只移第一项并预报第二项跳过。"""
+    bot, make_page, existing, moves, logs = _collision_bot_and_pages(
+        monkeypatch, simulate
+    )
+
+    # 目标页对象对两种输入返回相同 canonical title，模拟正式站点的规范名收敛
+    class CanonicalTarget:
+        def __init__(self, s, t):
+            self.site = s
+            self._t = "碧翠丝" if t in ("碧翠丝", "碧翠絲") else t
+
+        def title(self):
+            return self._t
+
+        def namespace(self):
+            return 0
+
+        def exists(self):
+            return self._t in existing
+
+        def isRedirectPage(self):
+            return False
+
+    monkeypatch.setattr(mv.pwb, "Page", lambda s, t: CanonicalTarget(s, t))
+    for src in ("貝阿托莉絲", "贝阿托莉丝"):
+        name, reason = mv.resolve_move(src)
+        assert (name, reason) == ("碧翠丝", None)
+        mv.MoveBot._do_move(bot, make_page(src), name, "译名归一")
+    assert bot.moved_sources == ["貝阿托莉絲"]
+    assert bot.counter["failed"] == 0
+    if simulate:
+        assert moves == []  # 模拟不实际移动
+        assert any("[SIMULATE] 貝阿托莉絲 -> 碧翠丝" in m for m in logs)
+    else:
+        assert moves == [("貝阿托莉絲", "碧翠丝")]
+    assert sum("SKIP（目标已存在，需人工合并）" in m for m in logs) == 1
+    assert any("贝阿托莉丝 -> 碧翠丝" in m for m in logs if "SKIP" in m)
+
+
+def test_move_planned_target_canonical_spelling(monkeypatch):
+    bot, _, _, _, logs = _collision_bot_and_pages(monkeypatch, True)
+
+    def fake_page(title):
+        return SimpleNamespace(
+            title=lambda: title, namespace=lambda: 0, move=lambda n, **kw: None
+        )
+
+    monkeypatch.setattr(mv, "_resolve_subpage_target", lambda s, o, n: n)
+    mv.MoveBot._do_move(bot, fake_page("源一"), "Foo Bar", "测试")
+    mv.MoveBot._do_move(bot, fake_page("源二"), "Foo_Bar", "测试")
+    assert bot.moved_sources == ["源一"]
+    assert sum("SKIP" in m for m in logs) == 1
+
+
+def test_move_failed_first_does_not_reserve_target_or_count_success(monkeypatch):
+    bot, make_page, _, moves, _ = _collision_bot_and_pages(
+        monkeypatch, False, fail_first=True
+    )
+    mv.MoveBot._do_move(bot, make_page("甲"), "共同目标", "测试")
+    assert bot.moved_sources == [] and bot.counter["failed"] == 1
+    # 第一次失败未占用目标，第二个不同源仍可移动到该目标
+    mv.MoveBot._do_move(bot, make_page("乙"), "共同目标", "测试")
+    assert bot.moved_sources == ["乙"]
+    assert moves == [("乙", "共同目标")]
+
+
+def test_move_simulate_keeps_subpages_and_distinct_targets(monkeypatch):
+    bot, make_page, _, _, _ = _collision_bot_and_pages(monkeypatch, True)
+    # 子页目标不同，不因父目标已计划占用而误判；被移动父页的遗留子页仍由 moved_sources 排除
+    mv.MoveBot._do_move(bot, make_page("角色:甲"), "角色:乙", "测试")
+    assert mv.is_leftover("角色:甲/梗概", bot.moved_sources)
+    assert not mv.is_leftover("角色:乙/梗概", bot.moved_sources)
+    mv.MoveBot._do_move(bot, make_page("丙/梗概"), "丙/新梗概", "测试")
+    mv.MoveBot._do_move(bot, make_page("丁/梗概"), "丁/新梗概", "测试")
+    assert bot.moved_sources == ["角色:甲", "丙/梗概", "丁/梗概"]
+
+
+def test_move_simulation_uses_real_normalized_titles(monkeypatch):
+    site = MoveSite(ServerError("模拟不能发请求"))
+    monkeypatch.setattr(mv.pwb.config, "simulate", True)
+    monkeypatch.setattr(mv.pwb, "Site", lambda *a: site)
+    bot = mv.MoveBot(site=site, generator=[])
+    bot._do_move(mv.pwb.Page(site, "A"), "Foo_Bar", "测试")
+    bot._do_move(mv.pwb.Page(site, "B"), "Foo Bar", "测试")
+    assert bot.moved_sources == ["A"]
+    assert bot.planned_targets == {"Foo Bar"}
+    site.submissions.assert_not_called()
 
 
 # endregion

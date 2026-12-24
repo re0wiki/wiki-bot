@@ -16,7 +16,9 @@
    （registered − 源码行：模板已提供的不写源码行，避免双重来源；Init 前缀分类
    机制保留，与本任务互补——Init 管标题可判定的结构基线，本任务管 en 数据驱动
    的内容分类）；
-4. 受管集合 = 映射键 ∪ 映射值：源码中受管分类行整体按 desired 重写
+4. 受管集合 = 有效同步映射的键 ∪ 其值（排除项 en 键对应的非同步映射不把中文值
+   纳入受管，除非该中文值仍被未排除 en 键的有效映射使用）：源码中受管分类行整体按
+   desired 重写
    （en 名残留行随之归一，重复受管行随之去重），不受管的源码分类行（人工添加、
    新搬运待整理/机翻待校对等）不碰；保存绑定快照 revid（baserevid），
    编辑冲突时重读源码与 registered 分类重算一次，仍冲突则响亮失败；
@@ -24,8 +26,10 @@
    en 名分类页挂 [[Category:自动清空分类]] 即声明不同步（优先于 interwiki
    映射——分类页的 en 链接同时是读者导航，语义 1:N 的如 图库↔Image Gallery
    保留链接但不同步），且其 en 名源码残留行一律清除（本任务吸收原
-   cat-image-gallery/cat-relationships 两专职任务的清空职能）；
-   TRACKING_CATEGORIES 是 en 站 MW 追踪分类（解析器带入、非内容），
+   cat-image-gallery/cat-relationships 两专职任务的清空职能）；中文分类页
+   自身挂该分类时，其中文分类名也不写回 desired（目标在排除集不加回），
+   结果与原文相同则不保存；仅 en 键在排除集时，映射仅供读者导航，不因此清除
+   对应中文分类行。TRACKING_CATEGORIES 是 en 站 MW 追踪分类（解析器带入、非内容），
    完整清单再生成规程见常量注释；
 6. 未映射 en 分类与映射冲突写报告页 REPORT_PAGE（有变更才编辑）；含冲突 en 的
    页面整轮保持现状，不按未映射或待删除项处理，冲突解除后下轮自动追平。
@@ -275,19 +279,23 @@ def source_category_state(text, managed, excluded):
 
 
 def desired_categories(source_names, registered, en_cats, mapping, excluded, init_cats):
-    """计算应写源码的分类与 Init 带入缺失报告。"""
+    """计算应写源码的分类与 Init 带入缺失报告（目标在排除集的不写回也不报 Init）。"""
     registered_norm = {normalize(r) for r in registered}
     non_source = registered_norm - source_names
     desired = {
         mapping[c]
         for c in en_cats
-        if c in mapping and c not in excluded and mapping[c] not in init_cats
+        if c in mapping
+        and c not in excluded
+        and mapping[c] not in excluded
+        and mapping[c] not in init_cats
     } - non_source
     init_missing = [
         mapping[c]
         for c in en_cats
         if c in mapping
         and c not in excluded
+        and mapping[c] not in excluded
         and mapping[c] in init_cats
         and mapping[c] not in registered_norm
     ]
@@ -340,7 +348,10 @@ def compute_sync(
 
     new_text 为 None 表示无需改动。unmapped 是缺映射且未豁免的 en 分类。
     excluded（自动清空分类成员 ∪ MW 追踪分类）优先于 mapping，其源码行
-    一律清除（残留清空职能）。映射目标属 init_cats 的不写入，仅当
+    一律清除（残留清空职能）；映射目标自身在 excluded 的也不加回 desired。
+    仅 en 键在 excluded 的映射退为读者导航用的非同步映射：不驱动 desired，
+    其中文目标也不因该映射受管（仍被其他未排除 en 键映射的目标除外）。
+    结果与原文相同不发保存。映射目标属 init_cats 的不写入，仅当
     registered 缺失时记入 init_missing 报告。受管源码行重复（集合比对
     不可见）同样视为需改动——重写删全部受管行、按 desired 去重插入。
     含任一冲突 en 的页面整轮保持现状，避免冲突目标与有效 managed 重叠时
@@ -349,8 +360,13 @@ def compute_sync(
     unmapped = unmapped_categories(en_cats, mapping, excluded, conflicted)
     if set(en_cats) & set(conflicted):
         return None, set(), set(), unmapped, []
+    active_targets = {zh for en_key, zh in mapping.items() if en_key not in excluded}
+    retired_targets = {
+        zh for en_key, zh in mapping.items() if en_key in excluded
+    } - active_targets
+    effective_managed = set(managed) - retired_targets
     source_names, current, purged, managed_counts = source_category_state(
-        text, managed, excluded
+        text, effective_managed, excluded
     )
     desired, init_missing = desired_categories(
         source_names, registered, en_cats, mapping, excluded, init_cats
@@ -360,7 +376,9 @@ def compute_sync(
     removed = (current - desired) | purged
     added = desired - current
     insert_text = "".join(f"[[Category:{n}]]\n" for n in sorted(desired))
-    new_text = insert_category_text(text, insert_text, managed, excluded)
+    new_text = insert_category_text(text, insert_text, effective_managed, excluded)
+    if new_text == text:
+        return None, set(), set(), unmapped, init_missing
     return new_text, added, removed, unmapped, init_missing
 
 
