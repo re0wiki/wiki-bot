@@ -19,9 +19,15 @@ api.php 上传）。创建的文件页标题与正文自动取自 YouTube 当前
 同步约束：
 - 下载/上传按项绑定独占本地路径，不按标题重建路径：as_filename 会合并
   不同字符，且 Windows 文件名通常不区分大小写。
+- 上传目标以显式 File: + 原始裸名构造，上传前核对目标站点、File 命名空间与
+  规范名；写前用最初 zh 清单快照与最新 imageinfo 比对，线上已变动则保留线上版本。
+- 上传结果以独立 imageinfo 回读真实 SHA-1 为准（重编码版本核对重编码字节 SHA-1）：
+  已落库即成功；回读失败不盲重传；确认未落库后仅明确拒绝或 WAF（含异常形式）
+  才用无损 PNG 重编码兜底，且兜底前再次核对线上未变、兜底后也回读 SHA-1。
 - 视频按 YouTube videoId 查重（zh 已有同 videoId 的轮换标题或 -2 页即跳过，
-  同批同 videoId 只导入一次）；导入端点成功回执不等于落库标题，必须独立
-  回读最近上传与 imageinfo metadata 核对实际创建标题与 videoId。
+  同批同 videoId 只导入一次）；同名占位区分同 ID（去重跳过）、不同 videoId 与
+  非视频占名（记冲突并计入失败，不覆盖、不重投、不自动建 -2）。导入端点成功回执
+  不等于落库标题，必须独立回读最近上传与 imageinfo metadata 核对实际创建标题与 videoId。
 - POST 前在 .cache/re0_image_pending_videos.json 记投递意图；未确认不重发。
   只有明确的 edit token 错误才重取 fresh_csrf 重试一次。zh 视频身份清单不完整
   时不投新视频，其他单项错误记录标题和原因，批末汇总后非零退出。
@@ -43,11 +49,12 @@ from tqdm import tqdm
 import pywikibot as pwb
 import pywikibot.config
 from pywikibot.comms import http
+from pywikibot.exceptions import APIError, ClientError, UploadError
 from pywikibot.tools import compute_file_hash
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from src.atomic_json import write_json
-from src.wiki_cli import check_zh_site, script_args
+from src.wiki_cli import BOT, check_zh_site, script_args
 
 YOUTUBE_MIME = "video/youtube"
 PENDING_VIDEOS = (
@@ -56,12 +63,15 @@ PENDING_VIDEOS = (
 VIDEO_METADATA_BATCH = 25
 READBACK_ATTEMPTS = 4
 READBACK_INTERVAL = 3.0
+IMAGE_READBACK_ATTEMPTS = 3
+IMAGE_READBACK_INTERVAL = 1.0
+_UNSET = object()
 
 
 def list_images(site) -> dict[str, dict[str, str]]:
     """{图片名（无命名空间前缀）: {"ts": 最新版本时间戳, "mime": MIME 类型}}。
 
-    时间戳与 mime 随列表同批返回。以 name 为键：en/zh 的 File 命名空间
+    时间戳、mime 与可用的 SHA-1 随列表同批返回。以 name 为键：en/zh 的 File 命名空间
     本地化名不同（File:/文件:），跨站比对必须避开标题形式。
     """
     out = {}
@@ -71,7 +81,7 @@ def list_images(site) -> dict[str, dict[str, str]]:
         data = site.simple_request(
             action="query",
             list="allimages",
-            aiprop="timestamp|mime",
+            aiprop="timestamp|mime|sha1",
             ailimit="max",
             formatversion="2",
             format="json",
@@ -80,7 +90,10 @@ def list_images(site) -> dict[str, dict[str, str]]:
         for img in data["query"]["allimages"]:
             if img["name"] in out:
                 raise ValueError(f"图片清单重复：{img['name']}")
-            out[img["name"]] = {"ts": img["timestamp"], "mime": img["mime"]}
+            info = {"ts": img["timestamp"], "mime": img["mime"]}
+            if img.get("sha1"):
+                info["sha1"] = img["sha1"]
+            out[img["name"]] = info
         if "continue" not in data:
             break
         cont = data["continue"]
@@ -618,9 +631,28 @@ def _recompress_png(filename: str) -> str | None:
                 target_path.unlink(missing_ok=True)
 
 
+def _target_filepage(site, bare: str):
+    """用显式 File: 构造目标并核对实际站点、文件命名空间与规范名。"""
+    check_zh_site(site, login=False)
+    target = pwb.FilePage(site, f"File:{bare}")
+    if target.site != site:
+        raise ValueError(f"上传目标站点不符：解析到 {target.site}，预期 {site}")
+    if target.namespace() != 6:
+        raise ValueError(
+            f"上传目标不在文件命名空间：{target.title(with_section=False)}"
+        )
+    full_title = target.title(with_section=False)
+    if not site.sametitle(f"File:{bare}", full_title):
+        raise ValueError(f"上传目标规范名不符：{full_title}，预期 File:{bare}")
+    return target
+
+
 def _upload_file(image: pwb.FilePage, filename: str, *, site) -> bool:
-    text = f"[[en:{image.title()}]]"
-    target = pwb.FilePage(site, image.title(with_ns=False))
+    bare = image.title(with_ns=False)
+    if not bare:
+        raise ValueError(f"图片缺少目标文件名：{image.title()}")
+    target = _target_filepage(site, bare)
+    text = f"[[en:File:{bare}]]"
     return target.upload(
         filename,
         summary=text,
@@ -630,28 +662,211 @@ def _upload_file(image: pwb.FilePage, filename: str, *, site) -> bool:
     )
 
 
-def upload_one(image: pwb.FilePage, filename: str, *, site=None) -> bool:
-    """从绑定的 filename 上传 image；原图失败时以逐像素一致的 8 位静态 PNG 重编码文件重试。
+def _query_imageinfo(site, bare: str) -> dict | None:
+    """独立查询目标最新 imageinfo（不经 FilePage 缓存）；确认缺文件返回 None。"""
+    data = site.simple_request(
+        action="query",
+        titles=f"File:{bare}",
+        prop="imageinfo",
+        iiprop="timestamp|sha1",
+        formatversion="2",
+        format="json",
+    ).submit()
+    pages = data.get("query", {}).get("pages", [])
+    if isinstance(pages, dict):
+        pages = list(pages.values())
+    if not isinstance(pages, list):
+        raise TypeError(f"imageinfo 响应格式异常：{bare}")
+    matched = [
+        p
+        for p in pages
+        if isinstance(p, dict)
+        and isinstance(p.get("title"), str)
+        and site.sametitle(p["title"], f"File:{bare}")
+    ]
+    if len(matched) != 1:
+        raise ValueError(f"imageinfo 未唯一匹配目标 File:{bare}（{len(matched)} 项）")
+    page = matched[0]
+    if "missing" in page and page["missing"] is not False:
+        return None
+    infos = page.get("imageinfo")
+    if not isinstance(infos, list) or not infos or not isinstance(infos[0], dict):
+        raise ValueError(f"imageinfo 缺文件信息：File:{bare}")
+    info = infos[0]
+    if "filemissing" in info:
+        return None
+    if not isinstance(info.get("sha1"), str) or not isinstance(
+        info.get("timestamp"), str
+    ):
+        raise TypeError(f"imageinfo 缺 sha1/timestamp：File:{bare}")
+    return {"sha1": info["sha1"], "ts": info["timestamp"]}
 
-    兜底保留像素与 sRGB/gAMA/DPI，但 zh 文件压缩字节和 SHA-1 可与 en 不同。
-    最终失败时以 error 日志记录图片标题及原图与兜底各自的具体原因。
+
+def _verify_remote_sha1(site, bare: str, expected_sha1: str, *, retry_mismatch: bool):
+    """回读真实 SHA-1：返回 (landed / not_landed / unknown, 最近远端状态)。"""
+    last_info = None
+    query_failed = False
+    for attempt in range(IMAGE_READBACK_ATTEMPTS):
+        try:
+            info = _query_imageinfo(site, bare)
+            last_info = info
+            query_failed = False
+            if info is not None and info["sha1"] == expected_sha1:
+                return "landed", info
+            if not retry_mismatch:
+                return "not_landed", info
+        except Exception as e:  # noqa: BLE001 - 回读失败不能当作未落库
+            query_failed = True
+            pwb.logging.warning("Imageinfo readback failed for %s: %s", bare, e)
+        if attempt + 1 < IMAGE_READBACK_ATTEMPTS:
+            time.sleep(IMAGE_READBACK_INTERVAL)
+    return ("unknown", None) if query_failed else ("not_landed", last_info)
+
+
+def _is_rejection_or_waf(exc: Exception) -> bool:
+    """明确拒绝或 WAF 拒绝（含以异常形式出现的 403/Cloudflare 拦截）。"""
+    if isinstance(exc, UploadError):
+        return True
+    if isinstance(exc, APIError):
+        # 限流、认证和站点错误不是更改文件内容的理由。
+        return exc.code in {
+            "verification-error",
+            "badfiletype",
+            "filetype-mime-mismatch",
+        }
+    if isinstance(exc, ClientError):
+        return str(exc).startswith("HTTP 403:")
+    text = str(exc).lower()
+    return "cloudflare" in text and (
+        "challenge" in text or "attention required" in text
+    )
+
+
+def _baseline_action(current, baseline, orig_sha1: str) -> tuple[str, str]:
+    """按最初 zh 快照与最新 imageinfo 判定 upload / done / abort。"""
+    baseline_ts = baseline["ts"] if baseline is not None else None
+    if baseline_ts is None:
+        if current is None:
+            return "upload", ""
+        if current["sha1"] == orig_sha1:
+            return "done", "zh 已存在相同内容（SHA-1 一致）"
+        return "abort", "zh 在初始清单后被新建同名文件"
+    if current is None:
+        return "abort", "zh 同名文件在初始清单后被删除"
+    if current["ts"] != baseline_ts or (
+        baseline.get("sha1") and current["sha1"] != baseline["sha1"]
+    ):
+        if current["sha1"] == orig_sha1:
+            return "done", "zh 已被并发更新为相同内容（SHA-1 一致）"
+        return (
+            "abort",
+            f"zh 在初始清单后已更新（快照 ts={baseline_ts}，当前 ts={current['ts']}）",
+        )
+    if current["sha1"] == orig_sha1:
+        return "done", "zh 当前版本 SHA-1 已与目标内容一致"
+    return "upload", ""
+
+
+def upload_one(
+    image: pwb.FilePage,
+    filename: str,
+    *,
+    site=None,
+    zh_baseline=_UNSET,
+) -> bool:
+    """上传并独立回读 SHA-1 核实；原图结果不明先核实，仅明确拒绝/WAF 才兜底重编码。
+
+    zh_baseline 为最初 zh 清单中该文件的 {"ts": ...} 项（None 表示清单时缺失）。
+    直接调用未给基线时以调用时读到的版本为基线，仍避免兜底覆盖并发变化。
     """
     if site is None:
         site = pwb.Site("zh", "re0")
         check_zh_site(site)
-    title = image.title()
+    else:
+        check_zh_site(site, login=False)
+        if site.user() != BOT:
+            raise RuntimeError("re0:zh 登录账号不符")
+    bare = image.title(with_ns=False)
+    label = f"File:{bare}"
     try:
-        if _upload_file(image, filename, site=site):
-            return True
-        original_reason = "original upload returned False"
-    except Exception as e:  # noqa: BLE001 - 继续尝试下述无损重编码兜底
+        orig_sha1 = compute_file_hash(filename)
+    except OSError as e:
+        pwb.logging.error("FAILED to upload %s: cannot read local file %s", label, e)
+        return False
+
+    try:
+        current = _query_imageinfo(site, bare)
+    except Exception as e:  # noqa: BLE001 - 无法核对基线时不写入
+        pwb.logging.error(
+            "FAILED to upload %s: pre-upload imageinfo failed %s: %s",
+            label,
+            type(e).__name__,
+            e,
+        )
+        return False
+    baseline = current if zh_baseline is _UNSET else zh_baseline
+    action, note = _baseline_action(current, baseline, orig_sha1)
+    if action == "done":
+        pwb.logging.info("Skip upload of %s: %s", label, note)
+        return True
+    if action == "abort":
+        pwb.logging.error("CONFLICT skip upload of %s: %s；保留线上版本", label, note)
+        return False
+
+    returned_false = False
+    orig_exc = None
+    try:
+        ok = _upload_file(image, filename, site=site)
+        returned_false = not ok
+    except Exception as e:  # noqa: BLE001 - 超时等异常可能是已落库后的丢响应
+        orig_exc = e
         original_reason = f"original upload raised {type(e).__name__}: {e}"
+    else:
+        original_reason = (
+            "original upload returned False"
+            if returned_false
+            else "original upload returned True"
+        )
+
+    status, after_info = _verify_remote_sha1(
+        site, bare, orig_sha1, retry_mismatch=not returned_false
+    )
+    if status == "landed":
+        if orig_exc is not None or returned_false:
+            pwb.logging.info(
+                "Original upload of %s confirmed on zh by SHA-1 despite %s; no fallback.",
+                label,
+                original_reason,
+            )
+        return True
+    if status == "unknown":
+        pwb.logging.error(
+            "FAILED to upload %s: %s；独立回读 imageinfo 失败，结果不明不重传也不重编码",
+            label,
+            original_reason,
+        )
+        return False
+
+    if after_info != current:
+        pwb.logging.error("CONFLICT: %s 在原图上传期间变动，保留线上版本", label)
+        return False
+    eligible = returned_false or (
+        orig_exc is not None and _is_rejection_or_waf(orig_exc)
+    )
+    if not eligible:
+        pwb.logging.error(
+            "FAILED to upload %s: %s；尚未查到目标版本，且非明确拒绝，不重编码兜底",
+            label,
+            original_reason,
+        )
+        return False
+
     try:
         recompressed = _recompress_png(filename)
     except Exception as e:  # noqa: BLE001 - 整批完成后统一非零报告
         pwb.logging.error(
             "FAILED to upload %s: %s; recompression raised %s: %s",
-            title,
+            label,
             original_reason,
             type(e).__name__,
             e,
@@ -660,21 +875,61 @@ def upload_one(image: pwb.FilePage, filename: str, *, site=None) -> bool:
     if recompressed is None:
         pwb.logging.error(
             "FAILED to upload %s: %s; recompression unavailable",
-            title,
+            label,
             original_reason,
         )
         return False
-    pwb.logging.info("Retrying upload of %s with recompressed PNG", title)
     try:
-        if _upload_file(image, recompressed, site=site):
+        recomp_sha1 = compute_file_hash(recompressed)
+        # 兜底前与首次上传前的已核实版本比较，避免把并发更新当成新基线。
+        try:
+            latest = _query_imageinfo(site, bare)
+        except Exception as e:  # noqa: BLE001
+            pwb.logging.error(
+                "FAILED to upload %s: pre-fallback imageinfo failed %s: %s",
+                label,
+                type(e).__name__,
+                e,
+            )
+            return False
+        if latest is not None and latest["sha1"] == orig_sha1:
+            pwb.logging.info(
+                "Original upload of %s landed late; SHA-1 verified.", label
+            )
             return True
-        fallback_reason = "recompressed upload returned False"
-    except Exception as e:  # noqa: BLE001 - 整批完成后统一非零报告
-        fallback_reason = f"recompressed upload raised {type(e).__name__}: {e}"
+        if latest is not None and latest["sha1"] == recomp_sha1:
+            return True
+        if latest != current:
+            pwb.logging.error(
+                "CONFLICT abort fallback for %s: zh 在核实后又被改动，保留线上版本",
+                label,
+            )
+            return False
+
+        pwb.logging.info("Retrying upload of %s with recompressed PNG", label)
+        try:
+            fallback_false = not _upload_file(image, recompressed, site=site)
+            fallback_reason = (
+                "recompressed upload returned False"
+                if fallback_false
+                else "recompressed upload receipt unverified"
+            )
+        except Exception as e:  # noqa: BLE001 - 整批完成后统一非零报告
+            fallback_false = False
+            fallback_reason = f"recompressed upload raised {type(e).__name__}: {e}"
+        fstatus, _ = _verify_remote_sha1(
+            site, bare, recomp_sha1, retry_mismatch=not fallback_false
+        )
+        if fstatus == "landed":
+            return True
+        if fstatus == "unknown":
+            fallback_reason += "; fallback imageinfo readback unverified"
+        else:
+            fallback_reason += "; fallback sha1 not found on zh"
     finally:
         Path(recompressed).unlink(missing_ok=True)
     pwb.logging.error(
-        "FAILED to upload %s: %s; %s", title, original_reason, fallback_reason
+        "FAILED to upload %s: %s; %s", label, original_reason, fallback_reason
     )
     return False
 
@@ -698,18 +953,34 @@ def download_all(
     return downloaded
 
 
-def upload_all(items: list[tuple[pwb.FilePage, str]], *, site=None) -> int:
+def upload_all(
+    items: list[tuple[pwb.FilePage, str]],
+    *,
+    site=None,
+    zh_snapshot: dict | None = None,
+) -> int:
     """按绑定的 (FilePage, 本地路径) 逐项上传并返回失败数；失败项不阻断后续项。
 
-    上传前统一登录并核验预期账号，批内所有上传复用该已验证站点。
+    上传前统一登录并核验预期账号（批内只登录一次）；zh_snapshot 为任务最初的
+    zh list_images 快照，用于上传前与最新 imageinfo 比对避免覆盖并发更新。
     """
     if site is None:
         site = pwb.Site("zh", "re0")
     check_zh_site(site)
+    if not items:
+        return 0
+    if zh_snapshot is None:
+        zh_snapshot = list_images(site)
     failed = 0
     for image, filename in tqdm(items, "Uploading images"):
         try:
-            ok = upload_one(image, filename, site=site)
+            bare = image.title(with_ns=False)
+            ok = upload_one(
+                image,
+                filename,
+                site=site,
+                zh_baseline=zh_snapshot.get(bare),
+            )
         except Exception as e:  # noqa: BLE001 - 单项未预期异常不阻断其余图片
             pwb.logging.error(
                 "FAILED to upload %s: unexpected error %s: %s",
@@ -756,11 +1027,17 @@ def main() -> None:
         with TemporaryDirectory() as tmp_dir:
             downloaded = download_all(diff, tmp_dir)
             failed += len(diff) - len(downloaded)
-            failed += upload_all(downloaded, site=zh)
+            failed += upload_all(downloaded, site=zh, zh_snapshot=zh_images)
     state_path = PENDING_VIDEOS
-    if video_titles or state_path.exists():
+    occupied_video_titles = [
+        t
+        for t, info in en_images.items()
+        if info["mime"] == YOUTUBE_MIME and t in zh_images
+    ]
+    if video_titles or occupied_video_titles or state_path.exists():
+        en_query_titles = list(dict.fromkeys([*video_titles, *occupied_video_titles]))
         en_videos, en_md_errors = (
-            fetch_video_ids(en, video_titles) if video_titles else ({}, {})
+            fetch_video_ids(en, en_query_titles) if en_query_titles else ({}, {})
         )
         zh_video_names = [
             t for t, info in zh_images.items() if info["mime"] == YOUTUBE_MIME
@@ -769,10 +1046,47 @@ def main() -> None:
             fetch_video_ids(zh, zh_video_names) if zh_video_names else ({}, {})
         )
         failed += len(en_md_errors) + len(zh_md_errors)
+
+        # 同名占位诊断：区分同 ID 去重、不同 videoId 冲突与非视频占名；不覆盖、不强投 -2。
+        for title in occupied_video_titles:
+            occ_mime = zh_images[title]["mime"]
+            en_vid = en_videos.get(title)
+            if occ_mime != YOUTUBE_MIME:
+                pwb.logging.error(
+                    "同名视频冲突（非视频占名）：File:%s en videoId=%s 被 zh mime=%s 占用；保留现状，不覆盖也不自动导入",
+                    title,
+                    en_vid or "unknown",
+                    occ_mime,
+                )
+                if title not in en_md_errors:
+                    failed += 1
+                continue
+            zh_vid = zh_videos.get(title)
+            if en_vid is None or zh_vid is None:
+                # metadata 缺口已计入 en_md_errors / zh_md_errors
+                continue
+            if zh_vid == en_vid:
+                pwb.logging.info(
+                    "同名视频 videoId 相同，按去重跳过：File:%s videoId=%s",
+                    title,
+                    en_vid,
+                )
+            else:
+                pwb.logging.error(
+                    "同名视频冲突（不同 videoId）：File:%s en videoId=%s，zh videoId=%s；不覆盖、不重投也不自动建 -2",
+                    title,
+                    en_vid,
+                    zh_vid,
+                )
+                failed += 1
+
+        missing_video_candidates = {
+            t: en_videos[t] for t in video_titles if t in en_videos
+        }
         failed += import_videos(
             zh,
             # zh 清单有缺口时不能排除同 ID 在异名页，仍可核销已确认的待查项。
-            {} if zh_md_errors else en_videos,
+            {} if zh_md_errors else missing_video_candidates,
             existing_ids=set(zh_videos.values()),
             state_path=state_path,
         )
