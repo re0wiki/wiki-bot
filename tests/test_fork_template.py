@@ -1,5 +1,6 @@
 """F05：template 普通替换/移除只改活动模板，不改禁用区与注释中的示例源码。"""
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -12,8 +13,12 @@ from pywikibot.exceptions import NoPageError
 from pywikibot.site import BaseSite, Namespace
 from src.jobs.jobs import jobs
 from src.jobs.run_job import build_cmd
+from src.tools.audit_translation_log import _load_replace_module
 
-template = load_module("fork_template", "pwb/scripts/template.py")
+# editable 安装不暴露顶层 scripts 包；只在加载 template 时绑定同一 fork 的真实依赖。
+with pytest.MonkeyPatch.context() as _imports:
+    _imports.setitem(sys.modules, "scripts.replace", _load_replace_module())
+    template = load_module("fork_template", "pwb/scripts/template.py")
 
 _JOB_MAP = {job.name: job for job in jobs}
 _replace_args = _JOB_MAP["template"].cmd[1:]
