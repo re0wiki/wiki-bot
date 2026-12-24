@@ -158,7 +158,13 @@ def main(outdir: str | Path | None = None, *, site=None) -> dict:
         raise
 
     for stale in old.keys() - set(filenames.values()):
-        old[stale].unlink()
+        try:
+            old[stale].unlink(missing_ok=True)
+        except OSError as exc:
+            print(
+                f"快照已提交，旧文件 {stale} 清理失败，重跑可重试：{exc}",
+                file=sys.stderr,
+            )
 
     for short in sorted(filenames):
         print(f"{short:<40} {len(modules[short]):>6} chars")

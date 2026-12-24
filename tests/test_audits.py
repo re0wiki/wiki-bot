@@ -411,6 +411,30 @@ def test_dump_modules_manifest_commit_failure_keeps_old_manifest_targets(
     assert (outdir / "new" / "keep.lua").read_text(encoding="utf-8") == "STAGED"
 
 
+def test_committed_snapshot_survives_stale_file_lock(
+    tmp_path, monkeypatch, wiki_stubs, capsys
+):
+    mod = load_tool("dump_modules")
+    wiki_stubs["set_pages"]({828: {"Module:A": "old", "Module:B": "B"}})
+    first = mod.main(tmp_path, site=object())
+    stale = tmp_path / first["modules"]["B"]
+    wiki_stubs["set_pages"]({828: {"Module:A": "new"}})
+    original = Path.unlink
+
+    def locked(path, *args, **kwargs):
+        if path == stale:
+            raise PermissionError("locked")
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "unlink", locked)
+        current = mod.main(tmp_path, site=object())
+    assert stale.exists() and "B.lua" in capsys.readouterr().err
+    assert (tmp_path / current["modules"]["A"]).read_text(encoding="utf-8") == "new"
+    assert json.loads((tmp_path / "manifest.json").read_bytes()) == current
+    assert mod.main(tmp_path, site=object()) == current and not stale.exists()
+
+
 def test_dump_modules_partial_lua_failure_rolls_back_live_files(
     tmp_path, monkeypatch, wiki_stubs
 ):
