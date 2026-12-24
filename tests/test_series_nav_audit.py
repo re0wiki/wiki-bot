@@ -163,11 +163,18 @@ class FakeSite:
         self.redirs = dict(redirs or {})
         self.page_titles = list(page_titles) if page_titles is not None else list(store)
         self.broken_content = set(broken_content)
+        self.allpages_calls = []
 
     def allpages(self, namespace=0, **kwargs):
         assert namespace == 0
         assert kwargs.get("filterredir") is False
-        return [SimpleNamespace(title=lambda t=t: t) for t in self.page_titles]
+        self.allpages_calls.append(kwargs.get("prefix", ""))
+        prefix = kwargs.get("prefix") or ""
+        return [
+            SimpleNamespace(title=lambda t=t: t)
+            for t in self.page_titles
+            if t.startswith(prefix)
+        ]
 
     def simple_request(self, **kwargs):
         assert kwargs["action"] == "query"
@@ -415,3 +422,55 @@ def test_check_splits_cross_work_and_duplicate_part_mismatch():
     sg2 = {"Y": {"前篇": "Y前篇", "（前篇）": "Y（前篇）"}}
     mismatches2, _ = sna.check_splits(site, pages2, sg2)
     assert len(mismatches2) == 1
+
+
+def test_tab_call_template_and_chinese_namespace_forms():
+    texts = {
+        "小说:A": "{{Init}}\n{{Tab/LN}}\n正文",
+        "小说:B": "{{Init}}\n{{Template:Tab/LN}}\n正文",
+        "小说:C": "{{Init}}\n{{模板:Tab/LN}}\n{{ template : Tab/Anime S1 |x=1}}\n",
+        "小说:D": "<!-- {{Tab/Fake}} -->\n{{模板:Tab/Real}}\n<nowiki>{{Template:Tab/No}}</nowiki>",
+    }
+    site = FakeSite(texts)
+    pages, _, _ = sna.scan_zh(site)
+    assert pages["小说:A"]["tabs"] == {"LN"}
+    assert pages["小说:B"]["tabs"] == {"LN"}
+    assert pages["小说:C"]["tabs"] == {"LN", "Anime S1"}
+    assert pages["小说:D"]["tabs"] == {"Real"}
+    for form in ("LN", "Tab/LN", "Template:Tab/LN", "模板:Tab/LN"):
+        assert sna.tab_template_title(form) == "Template:Tab/LN"
+
+
+def test_check_splits_parts_above_4_and_redirect_gaps():
+    # Part 3、4 已合并重定向（序号有空洞），en 现存独立 Part 页为 1、2、6
+    store = {
+        "Work Part 1": "p1",
+        "Work Part 2": "p2",
+        "Work Part 6": "p6",
+    }
+    redirs = {"Work Part 3": "Work Part 2", "Work Part 4": "Work Part 6"}
+    site = FakeSite(store, redirs=redirs, page_titles=[*store, *redirs])
+    pages = {
+        "W前篇": {"en": "Work Part 1", "tabs": set()},
+        "W中篇": {"en": "Work Part 2", "tabs": set()},
+        "W后篇": {"en": "Work Part 6", "tabs": set()},
+    }
+    sg = {"W": {"前篇": "W前篇", "中篇": "W中篇", "后篇": "W后篇"}}
+    mismatches, n_groups = sna.check_splits(site, pages, sg)
+    assert n_groups == 1 and mismatches == []
+    # 走前缀枚举而非全空间扫描，也不硬编码只查 Part 1..4
+    assert site.allpages_calls and all(
+        p.startswith("Work Part") for p in site.allpages_calls
+    )
+
+
+def test_check_splits_counts_five_parts_not_capped_at_four():
+    store = {f"Five Part {i}": "x" for i in range(1, 6)}
+    site = FakeSite(store)
+    pages = {
+        "F前篇": {"en": "Five Part 1", "tabs": set()},
+        "F后篇": {"en": "Five Part 5", "tabs": set()},
+    }
+    sg = {"F": {"前篇": "F前篇", "后篇": "F后篇"}}
+    mismatches, _ = sna.check_splits(site, pages, sg)
+    assert mismatches and any("en 拆 5 篇" in p for _, ps in mismatches for p in ps)

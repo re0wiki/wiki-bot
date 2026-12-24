@@ -36,7 +36,9 @@ from src.wiki_read import page_text, query_pages, read_namespace
 from src.wiki_text import active_text, en_title, normalize
 
 RE_LINK = re.compile(r"\[\[([^\]|#]+)")
-RE_TAB = re.compile(r"\{\{\s*Tab/([^}|]+)", re.IGNORECASE)
+RE_TAB_CALL = re.compile(
+    r"\{\{\s*(?:(?:Template|模板)\s*:\s*)?Tab/([^}|]+)", re.IGNORECASE
+)
 RE_SPLIT = re.compile(
     r"^(.*?)(（前篇）|（中篇）|（后篇）|（後篇）|前篇|中篇|后篇|後篇)$"
 )
@@ -89,13 +91,11 @@ def chunks(seq, n):
 
 
 def tab_template_title(tab: str) -> str:
-    """接受 'LN'、'Tab/LN' 或 'Template:Tab/LN'，返回完整模板标题。"""
-    t = tab.strip()
-    if t.startswith("Template:"):
-        return t
-    if t.startswith("Tab/"):
-        return f"Template:{t}"
-    return f"Template:Tab/{t}"
+    """接受 'LN'、'Tab/LN'、'Template:Tab/LN' 或 '模板:Tab/LN'，返回完整模板标题。"""
+    t = re.sub(r"^(?:Template|模板)\s*:\s*", "", tab.strip(), flags=re.IGNORECASE)
+    if not t.lower().startswith("tab/"):
+        t = f"Tab/{t}"
+    return f"Template:{t}"
 
 
 def brace_spans(s: str) -> list[tuple[int, int, int, int]]:
@@ -254,7 +254,9 @@ def scan_zh(site):
         en_link = norm(en_raw) if en_raw else ""
         pages[t] = {
             "en": en_link,
-            "tabs": {norm(x) for x in RE_TAB.findall(active_text(text)) if x.strip()},
+            "tabs": {
+                norm(x) for x in RE_TAB_CALL.findall(active_text(text)) if x.strip()
+            },
         }
         if en_link:
             en2zh.setdefault(en_link, t)
@@ -591,10 +593,11 @@ def group_problems(base, members, en_base, en_existing, zh_en):
         return ["整组无 en 链接"]
     en_base_n = norm(en_base)
     en_parts = sorted(
-        i
-        for i in (1, 2, 3, 4)
-        if f"{en_base} Part {i}" in en_existing
-        or norm(f"{en_base_n} Part {i}") in en_existing
+        {
+            int(m.group(2))
+            for t in en_existing
+            if (m := RE_PART.match(norm(t))) and norm(m.group(1)) == en_base_n
+        }
     )
     problems = []
     if not en_parts:
@@ -617,23 +620,53 @@ def group_problems(base, members, en_base, en_existing, zh_en):
     return problems
 
 
+def _part_titles_for_base(en_site, en_base: str) -> set[str]:
+    """按 en 前缀枚举该基名下现存非重定向 Part 页（norm 标题），不扫全空间。"""
+    en_base_n = norm(en_base)
+    prefix = f"{en_base} Part "
+    out = set()
+    for page in en_site.allpages(namespace=0, prefix=prefix, filterredir=False):
+        t = norm(page.title())
+        m = RE_PART.match(t)
+        if m and norm(m.group(1)) == en_base_n:
+            out.add(t)
+    return out
+
+
 def check_splits(en_site, pages, split_groups):
     """检查 2：zh 拆分页与 en Part 结构对应。返回 (失配清单, 组数)。"""
     zh_en = {t: i["en"] for t, i in pages.items() if i["en"]}
     groups = real_split_groups(split_groups, zh_en)
-    group_en_base = resolve_en_bases(groups, zh_en)
+    if not groups:
+        return [], 0
+    group_titles = {t for members in groups.values() for t in members.values()} | set(
+        groups
+    )
+    raw_links = {zh_en[t] for t in group_titles if zh_en.get(t)}
+    rmap = redirect_map(en_site, raw_links) if raw_links else {}
+    # 成员与裸页 en 链接经重定向归一到终态标题，与 en 现存 Part 集合同口径
+    zh_en_r = dict(zh_en)
+    for t in group_titles:
+        link = zh_en.get(t)
+        if link:
+            zh_en_r[t] = rmap.get(norm(link), norm(link))
+    group_en_base = resolve_en_bases(groups, zh_en_r)
 
+    part_titles_by_base: dict[str, set[str]] = {}
     probe = set()
     for en_base in group_en_base.values():
-        if en_base:
-            probe.add(en_base)
-            probe.update(f"{en_base} Part {i}" for i in (1, 2, 3, 4))
+        if not en_base:
+            continue
+        bn = norm(en_base)
+        if bn not in part_titles_by_base:
+            part_titles_by_base[bn] = _part_titles_for_base(en_site, en_base)
+        probe |= part_titles_by_base[bn]
     en_existing = exists_batch(en_site, probe)
 
     mismatches = []
     for base, members in sorted(groups.items()):
         problems = group_problems(
-            base, members, group_en_base[base], en_existing, zh_en
+            base, members, group_en_base[base], en_existing, zh_en_r
         )
         if problems:
             mismatches.append((base, problems))
