@@ -1,6 +1,8 @@
 """常驻任务依赖的 fork 行为：断点、页面例外和逐页编辑摘要。"""
 
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
@@ -117,3 +119,191 @@ def test_fixes_skip_mediawiki_js_but_process_messages(monkeypatch, fix, text):
     bot.userPut.assert_not_called()
     bot.treat(Mock(title=lambda **kw: "MediaWiki:Custom-nav-X/zh-hans", text=text))
     bot.userPut.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", [None, "server", "connection"])
+@pytest.mark.parametrize("restore", [False, True])
+def test_interwiki_waits_for_actual_saves(monkeypatch, tmp_path, restore, failure):
+    """查下一页时允许异步保存；退出与断点清理必须等到实际结果。"""
+    iw = load_module("fork_interwiki", "pwb/scripts/interwiki.py")
+    path = tmp_path / "data/interwiki-dumps/re0-zh.txt"
+    if restore:
+        path.parent.mkdir(parents=True)
+        path.write_text("[[A]]\n[[B]]\n", encoding="utf-8")
+    site = BaseSite("zh", "re0")
+    en = BaseSite("en", "re0")
+    monkeypatch.setattr(config, "base_dir", str(tmp_path))
+    monkeypatch.setattr(config, "simulate", False)
+    monkeypatch.setattr(config, "cosmetic_changes", False)
+    monkeypatch.setattr(site, "siteinfo", {"mainpage": "Main"}, raising=False)
+    monkeypatch.setattr(pwb, "Site", lambda *a, **kw: site)
+    monkeypatch.setattr(pwb, "handle_args", lambda args: args)
+    monkeypatch.setattr(pwb, "showDiff", Mock())
+    messages = Mock()
+    monkeypatch.setattr(pwb, "info", messages)
+    monkeypatch.setattr(config, "max_queue_size", 2)
+    monkeypatch.setattr(pwb.Page, "botMayEdit", lambda page: True)
+    monkeypatch.setattr(iw.InterwikiBotConfig, "skip", set())
+    monkeypatch.setattr(iw, "botMayEdit", lambda page: True)
+    monkeypatch.setattr(
+        iw, "compareLanguages", lambda *a: ("add en", "test", [en], [], [])
+    )
+    monkeypatch.setattr(
+        iw.textlib, "replaceLanguageLinks", lambda t, *a, **kw: t + "\n[[en:X]]"
+    )
+    second_queued = Event()
+    writes = []
+
+    def edit(page, **options):
+        assert options["nocreate"] and "[[en:X]]" in page.text
+        assert second_queued.wait(timeout=5), "异步写入不应阻塞下一页取数"
+        writes.append(page.title())
+        if page.title() == "B" and failure:
+            if failure == "server":
+                raise pwb.exceptions.ServerError("offline failure")
+            raise ConnectionError("offline failure")
+        return True
+
+    monkeypatch.setattr(site, "editpage", edit, raising=False)
+
+    def one_query(bot):
+        assert bot.conf.asynchronous
+        pages = (
+            list(bot.pageGenerator) if restore else [pwb.Page(site, x) for x in "AB"]
+        )
+        bot.pageGenerator = None
+        for page in pages:
+            page._pageid = 1
+            monkeypatch.setattr(page, "get", lambda: "正文")
+            monkeypatch.setattr(page, "iterlanglinks", lambda: iter(()))
+            sub = iw.Subject(origin=page, conf=bot.conf)
+            sub.isDone = lambda: True
+            sub._fetch_text = lambda p: "正文"
+            sub.finish = lambda s=sub, p=page: s.replaceLinks(
+                p, {site: p, en: pwb.Page(en, "X")}
+            )
+            bot.subjects.insert(0, sub)
+            if page.title() == "B":
+                submit = sub.finish
+
+                def last(submit=submit):
+                    submit()
+                    second_queued.set()
+
+                sub.finish = last
+
+    monkeypatch.setattr(iw.InterwikiBot, "oneQuery", one_query)
+    # 旧实现的后台请求也限制在测试生命周期内。
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        monkeypatch.setattr(pwb, "async_request", worker.submit)
+        args = [
+            "-localonly",
+            "-async",
+            "-auto",
+            "-force",
+            "-restore" if restore else "-page:A",
+        ]
+        if failure:
+            errors = (pwb.exceptions.OtherPageSaveError, ConnectionError)
+            with pytest.raises(errors, match="offline failure"):
+                iw.main(*args)
+            assert path.read_text(encoding="utf-8").splitlines() == ["[[B]]"]
+            assert not any(
+                "terminated successfully" in str(c) for c in messages.call_args_list
+            )
+        else:
+            iw.main(*args)
+            assert not path.exists()
+        assert writes == ["A", "B"]
+        if failure:
+            failure = None
+            restore = True
+            iw.main("-localonly", "-async", "-auto", "-force", "-restore")
+            assert writes == ["A", "B", "B"] and not path.exists()
+
+
+@pytest.mark.parametrize("failure", [None, "server", "locked"])
+def test_replace_cli_distinguishes_rejection_from_server_failure(monkeypatch, failure):
+    """走真实 replace -always 和 Page.save，拦截最末端 editpage。"""
+    from test_fork_redirect import Wiki, install_site
+
+    from pywikibot.site import Namespace
+    from src.jobs.jobs import jobs
+    from src.jobs.run_job import build_cmd
+
+    class Site(Wiki):
+        @staticmethod
+        def _build_namespaces():
+            return Namespace.builtin_namespaces() | {
+                828: Namespace(828, "Module", case="first-letter")
+            }
+
+        def editpage(self, page, **kwargs):
+            self.saves.append((page.title(), page.text))
+            if page.title() == "A":
+                if failure == "server":
+                    raise pwb.exceptions.ServerError("server offline")
+                if failure == "locked":
+                    raise pwb.exceptions.LockedPageError(page)
+            return True
+
+    site = Site()
+    install_site(site, monkeypatch)
+    monkeypatch.setattr(site, "allpages", lambda **kw: iter(()), raising=False)
+    monkeypatch.setattr(site, "mediawiki_message", lambda key: ", ", raising=False)
+    monkeypatch.setattr(site, "login", Mock(), raising=False)
+    site.pages = {t: (1, "贝阿托莉丝") for t in ["MediaWiki:Common.js", "A", "B"]}
+    monkeypatch.setattr(pwb.Page, "has_permission", lambda page: True)
+    monkeypatch.setattr(config, "cosmetic_changes", False)
+    mod = _load_replace_module()
+    monkeypatch.setattr(
+        mod,
+        "_build_generator",
+        lambda *a, **kw: (pwb.Page(site, t) for t in site.pages),
+    )
+    treated = []
+    treat = mod.ReplaceRobot.treat
+
+    def observe(bot, page):
+        treated.append(page.title())
+        return treat(bot, page)
+
+    monkeypatch.setattr(mod.ReplaceRobot, "treat", observe)
+    cmd = build_cmd(next(j.cmd for j in jobs if j.name == "fix:translation"))
+    if failure == "server":
+        with pytest.raises(pwb.exceptions.ServerError, match="server offline"):
+            mod.main(*cmd[3:])
+        assert site.saves == [("A", "碧翠丝")]
+    else:
+        mod.main(*cmd[3:])
+        assert site.saves == [("A", "碧翠丝"), ("B", "碧翠丝")]
+    assert "MediaWiki:Common.js" not in treated
+
+
+@pytest.mark.parametrize("kind", ["invalid-200", "denied-403", "timeout", "server"])
+def test_upload_transport_does_not_retry_an_unconfirmed_write(monkeypatch, kind):
+    import requests
+
+    from pywikibot.comms import http
+    from pywikibot.data.api import Request
+    from pywikibot.exceptions import ClientError, Server504Error, ServerError
+
+    # 在实际 Request 的传输/解码边界注入失败，不能由库在业务回读前重投。
+    req = Mock(action="upload", site=Mock(), json_warning=True, _params={})
+    if kind in ("timeout", "server"):
+        error = Server504Error if kind == "timeout" else ServerError
+        send = Mock(side_effect=error("no response"))
+        monkeypatch.setattr(http, "request", send)
+        with pytest.raises(error):
+            Request._http_request(req, False, "/api.php", {}, {}, "")
+        send.assert_called_once()
+    else:
+        response = requests.Response()
+        response.status_code = 403 if kind == "denied-403" else 200
+        response._content = b"<html>Attention Required!</html>"
+        response.request = requests.Request(
+            "POST", "https://example.invalid/"
+        ).prepare()
+        with pytest.raises(ClientError if response.status_code == 403 else ServerError):
+            Request._json_loads(req, response)
+    req.wait.assert_not_called()

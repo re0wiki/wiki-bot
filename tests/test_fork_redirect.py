@@ -1,5 +1,6 @@
 """真实 redirect br 参数及修复/删除分流；站点数据与最终写入均在内存。"""
 
+from itertools import pairwise
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -75,9 +76,7 @@ class Wiki(BaseSite):
             yield SimpleNamespace(target_page=pwb.Page(self, target))
 
 
-@pytest.fixture
-def wiki(monkeypatch):
-    site = Wiki()
+def install_site(site, monkeypatch):
     monkeypatch.setattr(pwb, "Site", lambda *a, **kw: site)
     monkeypatch.setattr(pwb, "_sites", {})
     monkeypatch.setattr(pwb.bot, "writeToCommandLogFile", lambda: None)
@@ -86,10 +85,16 @@ def wiki(monkeypatch):
     monkeypatch.setattr(pwb, "info", Mock())
     monkeypatch.setattr(redirect.i18n, "twtranslate", lambda s, key, *a, **kw: key)
     monkeypatch.setattr(pwb.Page, "botMayEdit", lambda page: True)
+    monkeypatch.setattr(pwb, "stopme", Mock())
+
+
+@pytest.fixture
+def wiki(monkeypatch):
+    site = Wiki()
+    install_site(site, monkeypatch)
     monkeypatch.setattr(
         pwb.Page, "_save", lambda page, **kw: site.saves.append((page.text, kw))
     )
-    monkeypatch.setattr(pwb, "stopme", Mock())
     return site
 
 
@@ -223,3 +228,91 @@ def test_missing_delete_right_preserves_speedy_deletion_path(wiki, monkeypatch):
     [(text, options)] = wiki.saves
     assert text == "{{Speedy}}\n" + wiki.pages["A"][1]
     assert options["baserevid"] == 1 and options["nocreate"] is True
+
+
+@pytest.mark.parametrize("fragment", ["", "#章节"])
+@pytest.mark.parametrize("hops", [1, 2, 3])
+def test_double_redirect_uses_the_terminal_article(wiki, monkeypatch, fragment, hops):
+    from pywikibot.site import APISite
+
+    names = "ABCD"[: hops + 1]
+    links = []
+    for index, (src, dst) in enumerate(pairwise(names)):
+        anchor = fragment if index == 0 else ""
+        wiki.pages[src] = (index + 1, f"#REDIRECT [[{dst}{anchor}]]\n<!-- keep -->")
+        links.append({"from": src, "to": dst, "tofragment": anchor.lstrip("#")})
+    end = names[-1]
+    wiki.pages[end] = (8, "正文")
+    wiki.double_redirects = lambda: iter([pwb.Page(wiki, "A")])
+    wiki.mediawiki_message = lambda key: "非目标"
+    monkeypatch.setattr(pwb.Page, "properties", lambda *args, **kw: {})
+
+    def request(*, titles, **kwargs):
+        query = {
+            "redirects": links[names.index(titles) :],
+            "pages": {"8": {"pageid": 8, "title": end, "ns": 0, "lastrevid": 8}},
+        }
+        return SimpleNamespace(submit=lambda: {"query": query})
+
+    wiki.simple_request = request
+    wiki.getredirtarget = APISite.getredirtarget.__get__(wiki)
+    cmd = build_cmd(next(j.cmd for j in jobs if j.name == "redirect-do"))
+    redirect.main(*cmd[3:])
+    wiki.delete.assert_not_called()
+    if hops == 1:
+        assert not wiki.saves
+        return
+    [(text, options)] = wiki.saves
+    assert text == f"#REDIRECT [[{end}{fragment}]]\n<!-- keep -->"
+    assert options["baserevid"] == 1 and options["nocreate"] is True
+
+
+@pytest.mark.parametrize("target", ["A", "A#其他", "B", "X", "Template:T"])
+def test_move_to_invalid_redirect_chain_is_not_a_repair_or_deletion(wiki, target):
+    wiki.moves["B"] = "C"
+    wiki.pages["C"] = (2, f"#REDIRECT [[{target}]]")
+    wiki.pages["Template:T"] = (3, "模板")
+    run()
+    assert not wiki.saves
+    wiki.delete.assert_not_called()
+
+
+@pytest.mark.parametrize("via_move", [False, True])
+def test_move_and_redirect_chain_reaches_live_article(wiki, via_move):
+    wiki.moves["B"] = "C"
+    wiki.pages["C"] = (2, "#REDIRECT [[X]]")
+    if via_move:
+        wiki.moves["X"] = "D"
+    else:
+        wiki.pages["X"] = (3, "#REDIRECT [[D]]")
+    wiki.pages["D"] = (4, "正文")
+    run()
+    [(text, options)] = wiki.saves
+    assert text == "#REDIRECT [[D#章节]]\n<!-- keep -->"
+    assert not options["asynchronous"]
+    wiki.delete.assert_not_called()
+
+
+def test_double_redirect_source_changed_to_article(wiki):
+    wiki.pages["A"] = (2, "救回的正文")
+    wiki.double_redirects = lambda: iter([pwb.Page(wiki, "A")])
+    redirect.main("do", "-always")
+    assert not wiki.saves
+    wiki.delete.assert_not_called()
+
+
+def test_system_error_during_repair_propagates_without_delete(monkeypatch):
+    site = Wiki()
+    site.moves["B"] = "C"
+    site.pages["C"] = (2, "正文")
+    edit = Mock(side_effect=pwb.exceptions.ServerError("outage"))
+    monkeypatch.setattr(site, "editpage", edit, raising=False)
+    install_site(site, monkeypatch)
+    # 原有异步路径不能用真实线程在夹具销毁后继续保存。
+    queued = Mock()
+    monkeypatch.setattr(pwb, "async_request", queued)
+    with pytest.raises(pwb.exceptions.ServerError, match="outage"):
+        run()
+    queued.assert_not_called()
+    edit.assert_called_once()
+    site.delete.assert_not_called()
