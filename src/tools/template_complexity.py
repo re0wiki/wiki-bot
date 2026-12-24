@@ -4,10 +4,11 @@
 范围：Template 命名空间的非重定向、非 /doc 页面（含功能子页模板，排除重定向与文档页）。
 正文经共享 read_namespace 完整读取（失败抛错，不覆盖旧报告）；指标在 active_text 掩蔽后
 去掉 <noinclude> 的可转置源码上统计，参数三花括号 {{{}}} 不计为模板调用或模板嵌套。
+长度按这段源码中的非空白字符计，避免把注释等长遮罩计入分数。source_len 是计分前的原长。
 复杂度指标：
 - parser function 数量（#if/#ifeq/#switch/#expr/#ifexist/#time/#invoke 等）
 - 嵌套深度（{{ }} 括号深度最大值）
-- 源码长度
+- 可转置源码长度
 - 是否已走 Module（含 #invoke）
 """
 
@@ -85,7 +86,8 @@ def main(out_path: str | Path | None = None, *, site=None) -> list[dict[str, Any
         rows.append(
             {
                 "title": full,
-                "len": len(text),
+                "len": len("".join(body.split())),
+                "source_len": len(text),
                 "parser_funcs": len(funcs),
                 "func_kinds": sorted({f.lower() for f in funcs}),
                 "max_depth": max_depth(body),

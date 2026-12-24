@@ -2,7 +2,10 @@
 
 扫描 zh 站主空间全部页面源码（共享 read_namespace 完整取数，active_text 掩蔽注释
 与 nowiki/pre 等标签），找出 ``[[wikipedia:...]]`` 链接，按规范键分组：
-语言码小写（裸写默认 en），目标经 normalize（首字母大写、下划线与空白归一）并去 #锚点。
+语言码小写（裸写或首段为标题命名空间时默认 en），目标经 normalize（首字母大写、下划线与
+空白归一）并去 #锚点。语言前缀取自 pywikibot wikipedia_family 的离线已知语种及常见变体，
+不用短码正则猜测；首段既非已知语种也非标题命名空间时，保留含原前缀的目标并单列到
+``UNKNOWN_LANG``（``"_unknown"``）键下；空目标（含 ``en:`` 后为空）不计入。
 scan() 返回 (语言 -> 规范目标 -> 页面集, 完整抓取页数)，保持既有消费者接口。只读，不写 wiki。
 
 用法：uv run python src/tools/audit_wikipedia_links.py
@@ -19,12 +22,69 @@ if __package__ in (None, ""):
         sys.path.insert(0, _root)
 
 import pywikibot
+from pywikibot.families.wikipedia_family import Family as WikipediaFamily
 
 # [[wikipedia:en:X|Y]] / [[wikipedia:X]]（裸写 = en）/ [[wikipedia:zh:X]]（前缀大小写不敏感）
 LINK_RE = re.compile(
     r"\[\[\s*wikipedia\s*:\s*(?P<body>[^\]|]*)(?:\|[^\]]*)?\]\]", re.IGNORECASE
 )
-LANG_RE = re.compile(r"[a-z][a-z0-9-]*")
+KNOWN_LANGS = (
+    frozenset(WikipediaFamily.codes)
+    | frozenset(WikipediaFamily.closed_wikis)
+    | frozenset(WikipediaFamily.code_aliases)
+    | frozenset(
+        {
+            "zh-hans",
+            "zh-hant",
+            "zh-cn",
+            "zh-tw",
+            "zh-hk",
+            "zh-mo",
+            "zh-sg",
+            "sr-ec",
+            "sr-el",
+        }
+    )
+)
+# 标题中常见命名空间（含 talk 与别名）：首段命中时整个 body 是 en 站标题而非语种前缀。
+TITLE_NAMESPACES = frozenset(
+    {
+        "media",
+        "special",
+        "talk",
+        "user",
+        "user talk",
+        "project",
+        "project talk",
+        "wikipedia",
+        "wikipedia talk",
+        "file",
+        "image",
+        "file talk",
+        "image talk",
+        "mediawiki",
+        "mediawiki talk",
+        "template",
+        "template talk",
+        "help",
+        "help talk",
+        "category",
+        "category talk",
+        "portal",
+        "portal talk",
+        "draft",
+        "draft talk",
+        "module",
+        "module talk",
+        "book",
+        "book talk",
+        "timedtext",
+        "timedtext talk",
+        "gadget",
+        "gadget talk",
+    }
+)
+UNKNOWN_LANG = "_unknown"
 
 
 def scan(site=None) -> tuple[dict[str, dict[str, set[str]]], int]:
@@ -47,13 +107,17 @@ def scan(site=None) -> tuple[dict[str, dict[str, set[str]]], int]:
         for m in LINK_RE.finditer(text):
             body = m.group("body").strip()
             lang, sep, rest = body.partition(":")
-            lang_norm = lang.strip().lower().replace("_", "-")
-            if sep and LANG_RE.fullmatch(lang_norm) and rest.strip():
+            prefix_norm = lang.strip().lower().replace("_", "-")
+            ns_norm = " ".join(lang.strip().lower().replace("_", " ").split())
+            if sep and prefix_norm in KNOWN_LANGS:
+                lang_norm = prefix_norm
                 target_raw = rest.strip()
+            elif sep and ns_norm not in TITLE_NAMESPACES:
+                lang_norm, target_raw = UNKNOWN_LANG, body
             else:
                 lang_norm, target_raw = "en", body  # 裸写默认 en.wikipedia
             target_raw = target_raw.split("#", 1)[0].strip()
-            if not target_raw:
+            if not target_raw or target_raw.endswith(":"):
                 continue
             target = normalize(target_raw)
             if target:
@@ -79,7 +143,12 @@ def main() -> None:
         raise RuntimeError(f"只抓到 {total} 页，少于 articles={articles}，分页被截断")
 
     for lang in sorted(hits):
-        print(f"== wikipedia:{lang} == ({len(hits[lang])} 个目标)")
+        label = (
+            "未判定语言前缀（保留原目标）"
+            if lang == UNKNOWN_LANG
+            else f"wikipedia:{lang}"
+        )
+        print(f"== {label} == ({len(hits[lang])} 个目标)")
         for target in sorted(hits[lang]):
             pages = sorted(hits[lang][target])
             print(f"  {target}  <- {', '.join(pages)}")
