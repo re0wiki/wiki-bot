@@ -206,7 +206,11 @@ def test_summary_source_conflict_preserves_wip(tmp_path, monkeypatch):
 def test_marker_only_edit_is_not_translation(tmp_path, monkeypatch):
     work = make_work(tmp_path, monkeypatch)
     stamp = "LLM: revid 100 同步标记：无增量"
-    stub_api(monkeypatch, make_rev(101, lt.BOT, f"旧文。\n{MARKER}", stamp))
+    zh_old = (work / "角色_测试.zh.txt").read_text(encoding="utf-8")
+    content = lt.add_marker(zh_old, MARKER).rstrip("\n")
+    rev = make_rev(101, lt.BOT, content, stamp)
+    rev["parentid"] = 90
+    stub_api(monkeypatch, rev)
     with pytest.raises(SystemExit, match="管线摘要"):
         lt.cmd_done("角色_测试")
     lt.resolve_wip()

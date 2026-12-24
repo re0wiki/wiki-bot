@@ -34,6 +34,7 @@ def make_work(tmp_path, monkeypatch, zh_text="{{Init}}\n\n旧文。\n"):
         json.dumps(META, ensure_ascii=False), encoding="utf-8"
     )
     (work / f"{SLUG}.zh.txt").write_text(zh_text, encoding="utf-8")
+    (work / f"{SLUG}.conv.txt").write_text("新文。\n", encoding="utf-8")
     monkeypatch.setattr(lt, "WORK", work)
     return work
 
@@ -273,6 +274,7 @@ def test_publish_conflict_keeps_wip_and_publication_metadata(tmp_path, monkeypat
 )
 def test_publish_accepts_content_templates_as_body(tmp_path, monkeypatch, template):
     work = make_work(tmp_path, monkeypatch)
+    (work / f"{SLUG}.conv.txt").write_text(template + "\n", encoding="utf-8")
     (work / f"{SLUG}.new.txt").write_text(
         f"{{{{Init}}}}\n{template}\n", encoding="utf-8"
     )
@@ -287,14 +289,26 @@ def test_republish_recovers_failed_done(tmp_path, monkeypatch):
     (work / f"{SLUG}.conv.txt").write_text("新文。\n", encoding="utf-8")
     new_file = work / f"{SLUG}.new.txt"
     new_file.write_text("{{Init}}\n\n新文。\n", encoding="utf-8")
-    wiki = FakeWiki(monkeypatch, old)
-    lt.cmd_publish(SLUG)
+    # 线上已存在漏语言链接的已发布稿（构造线上错误），done 事后拒绝并保留现场
+    bad_live = lt.finalize_new_text(
+        new_file.read_text(encoding="utf-8"), 100, old
+    ).rstrip("\n")
+    wiki = FakeWiki(monkeypatch, bad_live, revid=91)
+    wiki.parentid = 90
+    meta = dict(
+        META,
+        published={
+            "revid": 91,
+            "sha256": hashlib.sha256(bad_live.encode("utf-8")).hexdigest(),
+        },
+    )
+    lt.save_json(work / f"{SLUG}.meta.json", meta)
     with pytest.raises(SystemExit, match="语言链接"):
         lt.cmd_done(SLUG)
 
     new_file.write_text("{{Init}}\n\n修正文。\n\n[[en:Test]]\n", encoding="utf-8")
     lt.cmd_republish(SLUG)
-    assert wiki.saved[1]["baserevid"] == 91
+    assert len(wiki.saved) == 1 and wiki.saved[0]["baserevid"] == 91
     meta = json.loads((work / f"{SLUG}.meta.json").read_text(encoding="utf-8"))
     assert meta["published"] == {
         "revid": 92,

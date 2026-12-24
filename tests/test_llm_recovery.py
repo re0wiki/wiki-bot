@@ -203,6 +203,8 @@ def test_first_publish_interrupted_then_normalize_does_not_discard(
     old = "{{Init}}\n\n旧文。\n\n[[en:Test]]\n"
     draft = "{{Init}}\n\n贝阿托莉丝。[[没有授权的目标]]\n\n[[en:Test]]\n"
     work = make_work(tmp_path, monkeypatch, old)
+    meta = dict(META, unresolved_links=["没有授权的目标"])
+    lt.save_json(work / f"{SLUG}.meta.json", meta)
     (work / f"{SLUG}.conv.txt").write_text("贝阿托莉丝。", encoding="utf-8")
     (work / f"{SLUG}.new.txt").write_text(draft, encoding="utf-8")
     wiki = FakeWiki(monkeypatch, content=old, revid=90, strict_base=True)
@@ -251,11 +253,16 @@ def test_first_publish_interrupted_bad_draft_isolated_not_discarded(
     work = make_work(tmp_path, monkeypatch, old)
     (work / f"{SLUG}.conv.txt").write_text("贝阿托莉丝。", encoding="utf-8")
     (work / f"{SLUG}.new.txt").write_text(draft, encoding="utf-8")
-    wiki = FakeWiki(monkeypatch, content=old, revid=90, strict_base=True)
-    with monkeypatch.context() as m:
-        _fail_meta_save(m, OSError("写后中断"))
-        with pytest.raises(OSError):
-            lt.cmd_publish(SLUG)
+    # 构造「线上已落账该违规发布稿但未记录 published」的现场，验证事后核验不误判未发布
+    final_text = lt.finalize_new_text(draft, 100, old).rstrip("\n")
+    meta = dict(
+        META,
+        pending_publish={"base_revid": 90, "sha256": _sha(final_text)},
+    )
+    lt.save_json(work / f"{SLUG}.meta.json", meta)
+    wiki = FakeWiki(monkeypatch, content=final_text, revid=91, strict_base=True)
+    wiki.parentid = 90
+    wiki.saved.append({"baserevid": 90, "nocreate": True, "summary": wiki.comment})
 
     if with_history:
         # 模拟插入非管线后续编辑但本地 API 只返回最新一条：状态不明也须保留现场
@@ -346,16 +353,22 @@ def test_publish_keeps_post_done_whitelist_for_nonempty_draft(tmp_path, monkeypa
     old = "{{Init}}\n\n旧文。\n\n[[en:Test]]\n"
     work = make_work(tmp_path, monkeypatch, old)
     (work / f"{SLUG}.conv.txt").write_text("正文。", encoding="utf-8")
-    (work / f"{SLUG}.new.txt").write_text(
-        "{{Init}}\n\n正文含 [[未获准内链]] 和 {{未获准模板}}。\n\n[[en:Test]]\n",
-        encoding="utf-8",
-    )
+    draft = "{{Init}}\n\n正文含 [[未获准内链]] 和 {{未获准模板}}。\n\n[[en:Test]]\n"
+    (work / f"{SLUG}.new.txt").write_text(draft, encoding="utf-8")
     wiki = FakeWiki(monkeypatch, content=old, revid=90, strict_base=True)
-    lt.cmd_publish(SLUG)  # 直接发布不前置全量白名单
-    assert len(wiki.saved) == 1
+    with pytest.raises(SystemExit, match="内链|模板"):
+        lt.cmd_publish(SLUG)
+    assert wiki.saved == []  # 保存前同套白名单已拦下
+
+    # 线上已存在该违规发布稿时，done 仍独立回读拒绝并保留 WIP（不依赖前置拦截）
+    live_bad = lt.finalize_new_text(draft, 100, old).rstrip("\n")
+    wiki.content = live_bad
+    wiki.revid = 91
+    wiki.parentid = 90
     with pytest.raises(SystemExit, match="内链|模板"):
         lt.cmd_done(SLUG)
     assert (work / f"{SLUG}.meta.json").exists()
+    assert not wiki.saved
 
 
 # ------------------------------------------------------------ 4. 清理/备料隔离旧稿与重排歧义、延期
