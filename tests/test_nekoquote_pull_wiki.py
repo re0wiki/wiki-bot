@@ -187,25 +187,41 @@ def test_explicit_empty_question_without_record_is_suppressed(monkeypatch, tmp_p
     assert "q" not in names and "t" in names
 
 
+OLD_LIVE = build.emit_table([])
+
+
 def run_pull_wiki_with_online(
-    monkeypatch, tmp_path, tw, zh, online, live_text, before=None
+    monkeypatch, tmp_path, tw, zh, online, live_text, before=None, extra_online=None
 ):
-    (tmp_path / "lua_base").mkdir(exist_ok=True)
-    (tmp_path / "lua_live").mkdir(exist_ok=True)
+    base_dir = tmp_path / "lua_base"
+    base_dir.mkdir(exist_ok=True)
+    complete = tmp_path / "lua_base.complete"
+    live_dir = tmp_path / "lua_live"
+    live_dir.mkdir(exist_ok=True)
+    extra_online = dict(extra_online or {})
+    if not complete.exists():
+        # 另一张真实非空基线支持测试单月空表；不让更早的完整性门禁掩盖回写断言。
+        sep = extra_online.setdefault(
+            "2026-09", build.emit_table([{"fields": [("src", '"', "2026-09-01")]}])
+        )
+        for directory in (base_dir, live_dir):
+            (directory / "2026-09.lua").write_text(sep, encoding="utf-8")
+        bootstrap.write_complete(base_dir, complete)
     (tmp_path / "zh.json").write_text(json.dumps(zh), encoding="utf-8")
     (tmp_path / "tweets.json").write_text(json.dumps(tw), encoding="utf-8")
     (tmp_path / "lua_live" / "2026-10.lua").write_text(live_text, encoding="utf-8")
 
-    class FakePage:
-        text = online.rstrip("\n")
+    page_texts = {**extra_online, "2026-10": online}
+    fake_pages = {
+        month: SimpleNamespace(text=text.rstrip("\n"))
+        for month, text in sorted(page_texts.items())
+    }
 
     monkeypatch.setattr(pkg, "DATA", tmp_path)
     monkeypatch.setattr(pull_wiki, "DATA", tmp_path)
     monkeypatch.setattr(build, "DATA", tmp_path)
     monkeypatch.setattr(pwb, "Site", lambda *args: object())
-    monkeypatch.setattr(
-        pull_wiki, "collect_pages", lambda site: {"2026-10": FakePage()}
-    )
+    monkeypatch.setattr(pull_wiki, "collect_pages", lambda site: fake_pages)
     monkeypatch.setattr(
         pull_wiki.pagegenerators, "PreloadingGenerator", lambda pages: pages
     )
@@ -226,10 +242,10 @@ def test_no_false_provenance_or_poisoned_json(monkeypatch, tmp_path, has_old):
     entry["fields"].append(("t", '"', "人工译文"))
     online = build.emit_table([entry])
     assert (
-        run_pull_wiki_with_online(monkeypatch, tmp_path, tw, zh, online, "OLD\n") == 1
+        run_pull_wiki_with_online(monkeypatch, tmp_path, tw, zh, online, OLD_LIVE) == 1
     )
     assert json.loads((tmp_path / "zh.json").read_bytes()) == zh
-    assert (tmp_path / "lua_live/2026-10.lua").read_text() == "OLD\n"
+    assert (tmp_path / "lua_live/2026-10.lua").read_text() == OLD_LIVE
 
 
 @pytest.mark.parametrize(
@@ -271,7 +287,7 @@ def test_pull_wiki_refreshes_replayable_live_snapshot(monkeypatch, tmp_path):
     online = build.emit_table([build.raw_tweet_entry(TID, tw[TID], None)])
     assert (
         run_pull_wiki_with_online(
-            monkeypatch, tmp_path, tw, {TID: {"zh": "旧译"}}, online, "OLD\n"
+            monkeypatch, tmp_path, tw, {TID: {"zh": "旧译"}}, online, online
         )
         == 0
     )
@@ -286,12 +302,11 @@ def test_pull_replays_existing_empty_month_without_creating_missing_months(
     base.mkdir()
     (base / "2026-10.lua").write_text(online, encoding="utf-8")
 
-    assert (
-        run_pull_wiki_with_online(monkeypatch, tmp_path, {}, {}, online, "OLD\n") == 0
-    )
+    assert run_pull_wiki_with_online(monkeypatch, tmp_path, {}, {}, online, online) == 0
     for directory in ("lua", "lua_live"):
-        (month,) = (tmp_path / directory).glob("*.lua")
-        assert month.name == "2026-10.lua"
+        months = {p.name: p for p in (tmp_path / directory).glob("*.lua")}
+        assert set(months) == {"2026-09.lua", "2026-10.lua"}
+        month = months["2026-10.lua"]
         assert month.read_text(encoding="utf-8") == online
 
 
@@ -302,12 +317,12 @@ def test_unparseable_month_is_not_an_empty_month(monkeypatch, tmp_path):
     (base / "2026-10.lua").write_text(broken, encoding="utf-8")
 
     assert (
-        run_pull_wiki_with_online(monkeypatch, tmp_path, {}, {}, broken, "OLD\n") == 1
+        run_pull_wiki_with_online(monkeypatch, tmp_path, {}, {}, broken, OLD_LIVE) == 1
     )
     assert not (tmp_path / "lua" / "2026-10.lua").exists()
     assert (tmp_path / "lua_live" / "2026-10.lua").read_text(
         encoding="utf-8"
-    ) == "OLD\n"
+    ) == OLD_LIVE
 
 
 def test_unreplayable_online_edit_is_rejected_before_live_refresh(
@@ -318,15 +333,20 @@ def test_unreplayable_online_edit_is_rejected_before_live_refresh(
     entry["fields"][0] = ("src", '"', entry["fields"][0][2] + " · 人工复核")
     online = build.emit_table([entry])
     assert (
-        run_pull_wiki_with_online(monkeypatch, tmp_path, tw, {}, online, "OLD\n") == 1
+        run_pull_wiki_with_online(monkeypatch, tmp_path, tw, {}, online, OLD_LIVE) == 1
     )
     assert (tmp_path / "lua_live" / "2026-10.lua").read_text(
         encoding="utf-8"
-    ) == "OLD\n"
+    ) == OLD_LIVE
 
 
 def test_stale_output_cannot_participate_in_replay(monkeypatch, tmp_path):
     online = build.emit_table([build.raw_tweet_entry(TID, {"text": "线上独有"}, None)])
+    sep_online = build.emit_table(
+        [{"fields": [("src", '"', "2026-09-01"), ("jt", '"', "九月基线")]}]
+    )
+    (tmp_path / "lua_base").mkdir()
+    (tmp_path / "lua_base/2026-09.lua").write_text(sep_online, encoding="utf-8")
 
     def inject_stale():
         outdir = tmp_path / "lua"
@@ -340,15 +360,16 @@ def test_stale_output_cannot_participate_in_replay(monkeypatch, tmp_path):
             {},
             {},
             online,
-            "OLD\n",
+            OLD_LIVE,
             before=inject_stale,
+            extra_online={"2026-09": sep_online},
         )
         == 1
     )
     assert (tmp_path / "lua/2026-10.lua").read_text(encoding="utf-8") == online
     assert (tmp_path / "lua_live" / "2026-10.lua").read_text(
         encoding="utf-8"
-    ) == "OLD\n"
+    ) == OLD_LIVE
 
 
 def test_missing_raw_entry_aborts_without_writing(monkeypatch, tmp_path):

@@ -13,10 +13,13 @@ import tempfile
 import time
 from pathlib import Path
 
+import wikitextparser as wtp
+
 import pywikibot
 from pywikibot.exceptions import EditConflictError
+from src.wiki_text import active_text, normalize
 
-from . import DATA, bootstrap, build, receipts, verify_rt
+from . import DATA, bootstrap, build, migrations, receipts, verify_rt
 from .lua_table import field_value, parse_table
 from .publication import publish
 from .pull_wiki import question_id, rule_only_tq_replay
@@ -167,7 +170,9 @@ def _align_rule_drift(data: Path, month: str, online: str, baseline: str) -> boo
     return True
 
 
-def _deploy_month(site, month: str, confirmed: str | None = None) -> bool:
+def _deploy_month(
+    site, month: str, confirmed: str | None = None, *, transfer: str | None = None
+) -> bool:
     live = DATA / "lua_live" / f"{month}.lua"
     title = f"Module:NekoQuote/{month}"
     p = pywikibot.Page(site, title)
@@ -180,6 +185,13 @@ def _deploy_month(site, month: str, confirmed: str | None = None) -> bool:
         )
         return False
     content = (DATA / "lua" / f"{month}.lua").read_text(encoding="utf-8")
+    # 迁移已进入撤旧阶段时，不因最后一次回执丢失而倒退到中间稿。
+    if (
+        transfer is not None
+        and not same_wiki_text(online, content)
+        and (confirmed is None or not same_wiki_text(confirmed, content))
+    ):
+        content = transfer
     if (
         p_exists
         and (live.exists() or confirmed is not None)
@@ -190,6 +202,9 @@ def _deploy_month(site, month: str, confirmed: str | None = None) -> bool:
             confirmed if confirmed is not None else live.read_text(encoding="utf-8")
         )
         if not same_wiki_text(online, baseline):
+            if transfer is not None:
+                print(f"  {month} 跨月迁移期间线上已变，请核对现场，中止", flush=True)
+                return False
             if not _align_rule_drift(DATA, month, online, baseline):
                 print(
                     f"  {month} 线上内容与上次部署快照不一致；先运行 pull_wiki 合并，中止",
@@ -210,6 +225,8 @@ def _deploy_month(site, month: str, confirmed: str | None = None) -> bool:
                 flush=True,
             )
             return False
+        # 意图先于请求持久化，即使已落账而月表回执缺失，pull 也不能漏掉 /doc。
+        receipts.require_doc(DATA, month)
         p.text = content
         t0 = time.perf_counter()
         try:
@@ -227,11 +244,25 @@ def _deploy_month(site, month: str, confirmed: str | None = None) -> bool:
     return True
 
 
+def _has_doc(text: str) -> bool:
+    """仅把活动源码中的独立模板调用视为骨架，形参与条件分支不作凭据。"""
+    for template in wtp.parse(active_text(text)).templates:
+        prefix, sep, name = template.name.partition(":")
+        if sep and prefix.strip().casefold() not in {"template", "模板"}:
+            continue
+        if (
+            normalize(name if sep else prefix) == "NekoQuoteDoc"
+            and not template.ancestors()
+        ):
+            return True
+    return False
+
+
 def _deploy_doc(site, month: str) -> bool:
     # /doc：新非空月表补骨架（统一 Template:NekoQuoteDoc）；每次变更都幂等检查。
     title = f"Module:NekoQuote/{month}/doc"
     d = pywikibot.Page(site, title)
-    if "{{NekoQuoteDoc}}" in d.text:
+    if _has_doc(d.text):
         return True
     doc_exists = d.exists()
     # 既有 /doc 含人工内容时不整页清空，保留原文并补齐骨架模板。
@@ -247,21 +278,57 @@ def _deploy_doc(site, month: str) -> bool:
         print(f"  {month}/doc 保存冲突；线上已变化，未覆盖，中止", flush=True)
         return False
     ok, back = _readback(site, title)
-    if not ok or "{{NekoQuoteDoc}}" not in back:
+    if not ok or not _has_doc(back):
         print(f"  {month}/doc 独立回读未确认骨架；未更新部署快照，中止", flush=True)
         return False
     return True
 
 
+def _migrate(site, plan: migrations.Plan) -> bool:
+    """先确认每个目标月，再撤下原月条目。回执保留到文档也已确认。"""
+    if not migrations.path(DATA).exists():
+        # 不为已经被人工改动、无法执行的计划写入中间稿或锁死 pull。
+        for month, expected in plan.before.items():
+            exists, text = _readback(site, f"Module:NekoQuote/{month}")
+            if (text.rstrip("\n") if exists else None) != expected:
+                print(f"  {month} 迁移前线上与基线不符，请核对现场，中止", flush=True)
+                return False
+        plan.save(DATA)
+    for month, text in plan.copies.items():
+        if not _deploy_month(
+            site, month, receipts.load(DATA).get(month), transfer=text
+        ):
+            return False
+    for month, text in plan.final.items():
+        if plan.copies.get(month) == text:
+            continue
+        if not _deploy_month(
+            site, month, receipts.load(DATA).get(month), transfer=text
+        ):
+            return False
+    for month in plan.final:
+        if not _deploy_doc(site, month):
+            return False
+    plan.finish(DATA)
+    for month in plan.final:
+        receipts.discard(DATA, month)
+    return True
+
+
 def main() -> int:
     with stage_lock(DATA):
-        if bootstrap.needed() or verify_rt.main():
-            print("语录基线或部署快照校验失败，拒绝部署", flush=True)
+        if bootstrap.needed():
+            print("语录基线不完整，拒绝部署", flush=True)
             return 1
-        return _deploy_all()
+        try:
+            plan = verify_rt.verify(DATA)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            print(f"语录部署校验失败：{exc}", flush=True)
+            return 1
+        return _deploy_all(plan)
 
 
-def _deploy_all() -> int:
+def _deploy_all(plan: migrations.Plan | None = None) -> int:
     site = pywikibot.Site("zh", "re0")
     site.login()
     if site.user() != "IchiSanNi":
@@ -271,12 +338,17 @@ def _deploy_all() -> int:
         return 1
     print("主模块 ✓")
 
+    if plan and not _migrate(site, plan):
+        return 1
+
     # 同一提问译文可被多个月份引用。合并后复查先前月份，同一稿不重复投递。
     processed = set()
     while True:
         changed = _changed_months()
         pending_receipts = receipts.load(DATA)
-        months = sorted(set(changed) | set(pending_receipts))
+        months = sorted(
+            set(changed) | set(pending_receipts) | receipts.pending_docs(DATA)
+        )
         print(f"变更月表 {len(months)} 张（vs 上次部署/待补 doc 回执）")
         if not months:
             break

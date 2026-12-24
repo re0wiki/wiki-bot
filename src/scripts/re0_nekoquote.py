@@ -21,14 +21,20 @@ from pywikibot import config
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from src.nekoquote import DATA, bootstrap
+from src.nekoquote import DATA, bootstrap, build
 from src.nekoquote.chain import run_chain
-from src.nekoquote.fxtwitter import fetch_quotes, latest_original_id, make_session
+from src.nekoquote.fxtwitter import (
+    canonical_tweet_id,
+    fetch_quotes,
+    latest_original_id,
+    make_session,
+)
 from src.nekoquote.state import (
     PENDING,
     clear_pending,
-    mark_pending,
+    pending_ids,
     state_lock,
+    store_batch,
     write_json,
 )
 from src.wiki_cli import script_args
@@ -58,23 +64,23 @@ def _store_new_quotes(found: dict) -> bool:
     if not new:
         return False
     pwb.info(f"库外新推 {len(new)} 条")
-    # 先落待完成标记再入库：任何后续失败都会在下一轮续跑，不会被当成已完成。
-    mark_pending(PENDING, {"ids": sorted(new)})
-    for tid, text in new.items():
-        tw[tid] = {"text": text, "author": "nezumiironyanko", "src": SOURCE}
-    write_json(tw_path, tw)
+    store_batch(tw_path, tw, new, SOURCE)
     return True
 
 
 def _next_state(state: dict, newest: str | None) -> dict:
     previous = state.get("last_original_id") if state.get("source") == SOURCE else None
-    if previous is not None and str(previous).isdigit():
-        previous = str(previous)
-    else:
-        previous = None
-    if newest and (not previous or int(newest) > int(previous)):
-        previous = str(newest)
+    previous = canonical_tweet_id(previous)
+    newest_norm = canonical_tweet_id(newest)
+    if newest_norm and (not previous or int(newest_norm) > int(previous)):
+        previous = newest_norm
     return {"source": SOURCE, "last_original_id": previous}
+
+
+def _require_published(ids: set[str]) -> None:
+    """已入库、文件已构建或子进程返回 0 都不是站点落账的证据。"""
+    if ids and (missing := ids - build.status_ids(DATA / "lua_live")):
+        raise SystemExit(f"月表未确认以下 ID，不推进水位：{sorted(missing)[:10]}")
 
 
 def _main() -> None:
@@ -85,27 +91,44 @@ def _main() -> None:
     if not isinstance(state, dict):
         state = {}
     previous = state.get("last_original_id") if state.get("source") == SOURCE else None
-    previous = str(previous) if previous and str(previous).isdigit() else None
+    previous = canonical_tweet_id(previous)
     raw_gaps = state.get("empty_ids") if previous else None
     old_gaps = (
-        {x for x in raw_gaps if isinstance(x, str) and x.isdigit()}
+        {
+            t
+            for x in raw_gaps
+            if isinstance(x, str) and (t := canonical_tweet_id(x)) is not None
+        }
         if isinstance(raw_gaps, list)
         else set()
     )
     round_empties: set[str] = set()
+    round_unresolved: set[str] = set()
     found, newest = fetch_quotes(
         session,
         stop_id=previous,
         stop_before=None if previous else MIGRATION_SINCE,
         check_ids=old_gaps,
         empty_ids=round_empties,
+        unresolved_ids=round_unresolved,
     )
 
     # 先恢复旧 pending（此时 tweets.json 尚未混入本批新推），成功后才接纳新批。
     recovered = False
     if PENDING.exists():
+        old_pending_ids = pending_ids(PENDING)
+        tw_before = json.loads((DATA / "tweets.json").read_text(encoding="utf-8"))
+        missing_local = old_pending_ids - {
+            canonical_tweet_id(k) or k for k in tw_before
+        }
+        if missing_local:
+            raise SystemExit(
+                "旧 pending 记录的推文不在 tweets.json 中，不当成功处理："
+                f"{sorted(missing_local)}"
+            )
         pwb.info("上次语录全链未完成，先恢复旧 pending")
         run_chain()
+        _require_published(old_pending_ids)
         clear_pending(PENDING)
         recovered = True
 
@@ -118,20 +141,33 @@ def _main() -> None:
     }
     if gaps:
         next_state["empty_ids"] = sorted(gaps, key=int)
+    # 暂时消失的未决项不是已解决项；若日后以有效身份收录，再从记录中消去。
+    old_unresolved = state.get("unresolved_ids", [])
+    if isinstance(old_unresolved, list):
+        unresolved = {
+            x for x in old_unresolved if isinstance(x, str)
+        } | round_unresolved
+    else:
+        unresolved = round_unresolved
+    if unresolved := unresolved - found.keys():
+        next_state["unresolved_ids"] = sorted(unresolved)
     new = _store_new_quotes(found)
     if new:
-        run_chain()  # 任一失败非零退出，原创边界不推进下轮重试
+        run_chain()
+    _require_published(set(found))
+    if new:
         clear_pending(PENDING)
-        write_json(STATE, next_state)
+    write_json(STATE, next_state)
+    if round_unresolved:
+        raise SystemExit(
+            f"存在格式或月份未决的原创 ID，未让其定义水位，待核查：{sorted(round_unresolved)}"
+        )
+    if new:
         pwb.info("语录同步全链完成 ✓")
-        return
-    if recovered:
-        write_json(STATE, next_state)
+    elif recovered:
         pwb.info("旧 pending 恢复完成 ✓")
-        return
-    if not PENDING.exists():
+    else:
         pwb.info("无库外新推")
-        write_json(STATE, next_state)
 
 
 def main() -> None:

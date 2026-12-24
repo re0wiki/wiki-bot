@@ -249,6 +249,68 @@ def test_confirmed_month_decoupled_from_doc_survives_restart_pull_and_rules(
     )
 
 
+@pytest.mark.parametrize("lost", ["readback", "receipt"])
+@pytest.mark.parametrize("pull", [False, True])
+def test_new_month_crash_before_receipt_preserves_doc_debt(
+    monkeypatch, tmp_path, lost, pull
+):
+    from src.nekoquote import receipts
+
+    data, harness, wiki = make_world(monkeypatch, tmp_path, {}, {})
+    del wiki[OCT_DOC]
+    harness.revisions.pop(OCT_DOC)
+    _write(data, "tweets.json", {TID_A: _raw_rec("原文甲")})
+    nq_state.mark_pending(data / "chain_pending.json", {"ids": [TID_A]})
+    build.main(data)
+    with monkeypatch.context() as m:
+        fail = Mock(side_effect=ConnectionError("lost"))
+        if lost == "readback":
+            m.setattr(deploy_mod, "_readback", fail)
+        else:
+            m.setattr(receipts, "record", fail)
+        with pytest.raises(ConnectionError, match="lost"):
+            deploy_mod.main()
+    assert TID_A in wiki[OCT_TITLE] and OCT_DOC not in wiki
+    assert not receipts.load(data)
+    if pull:
+        assert pull_wiki.main() == 0
+    assert deploy_mod.main() == deploy_mod.main() == 0
+    assert harness.saved == [OCT_TITLE, OCT_DOC]
+    assert wiki[OCT_DOC] == "{{NekoQuoteDoc}}"
+
+
+@pytest.mark.parametrize(
+    "hidden",
+    [
+        "<!--{{NekoQuoteDoc}}-->",
+        "<nowiki>{{NekoQuoteDoc}}</nowiki>",
+        "{{{NekoQuoteDoc}}}",
+        "{{#if:|{{NekoQuoteDoc}}}}",
+    ],
+)
+def test_doc_requires_active_template(monkeypatch, tmp_path, hidden):
+    data, harness, wiki = make_world(monkeypatch, tmp_path, {}, {})
+    wiki[OCT_DOC] = hidden
+    _write(data, "tweets.json", {TID_A: _raw_rec("原文甲")})
+    build.main(data)
+    harness.behavior["tamper_save"] = {OCT_DOC: hidden}
+    assert deploy_mod.main() == 1
+    harness.behavior.clear()
+    assert deploy_mod.main() == 0
+    assert wiki[OCT_DOC] == hidden + "\n\n{{NekoQuoteDoc}}"
+    assert harness.saved == [OCT_TITLE, OCT_DOC, OCT_DOC]
+
+
+@pytest.mark.parametrize("call", ["{{ NekoQuoteDoc }}", "{{模板:NekoQuoteDoc}}"])
+def test_doc_does_not_duplicate_an_active_call(monkeypatch, tmp_path, call):
+    data, harness, wiki = make_world(monkeypatch, tmp_path, {}, {})
+    wiki[OCT_DOC] = "说明\n" + call
+    _write(data, "tweets.json", {TID_A: _raw_rec("原文甲")})
+    build.main(data)
+    assert deploy_mod.main() == 0
+    assert harness.saved == [OCT_TITLE]
+
+
 def test_unconfirmed_month_readback_never_writes_receipt_or_live(monkeypatch, tmp_path):
     data, h, _ = make_world(
         monkeypatch, tmp_path, {TID_A: _raw_rec("原文甲")}, {TID_A: _zh("译文甲")}

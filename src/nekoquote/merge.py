@@ -11,8 +11,9 @@ from pathlib import Path
 
 from . import DATA
 from .chain import run_chain
+from .fxtwitter import valid_tweet_id
 from .parse import extract
-from .state import PENDING, clear_pending, mark_pending, state_lock, write_json
+from .state import PENDING, clear_pending, state_lock, store_batch
 
 
 def _read_export_messages(export_dir: Path) -> list[dict]:
@@ -49,11 +50,9 @@ def _read_export_messages(export_dir: Path) -> list[dict]:
 
 
 def _store_new_tweets(tw_path, tw, new):
-    # 先落待完成标记再入库，失败后的同一导出或其他入口都会续跑。
-    mark_pending(PENDING, {"ids": sorted(new)})
-    for tid, text in new.items():
-        tw[tid] = {"text": text, "author": "nezumiironyanko", "src": "dc_manual"}
-    write_json(tw_path, tw)
+    if invalid := [tid for tid in new if valid_tweet_id(tid) != tid]:
+        raise ValueError(f"导出推文 ID 非法或月份越界，未入库：{invalid[:10]}")
+    store_batch(tw_path, tw, new, "dc_manual")
 
 
 def _reconcile_wb_pending(new):

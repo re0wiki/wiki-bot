@@ -4,13 +4,14 @@ import json
 import os
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from filelock import FileLock
 
 from src.atomic_json import write_json
 
 from . import DATA
-from .publication import recover
+from .publication import publish, recover
 
 __all__ = [
     "PENDING",
@@ -18,6 +19,7 @@ __all__ = [
     "mark_pending",
     "pending_ids",
     "state_lock",
+    "store_batch",
     "write_json",
 ]
 
@@ -27,6 +29,20 @@ PENDING = DATA / "chain_pending.json"
 def mark_pending(path: Path = PENDING, info: dict | None = None) -> None:
     """原子写入待完成标记；旧版 touch 出的空标记同样按存在即待恢复处理。"""
     write_json(path, {} if info is None else info)
+
+
+def store_batch(tw_path: Path, tweets: dict, new: dict[str, str], source: str) -> None:
+    """在状态锁内一起提交批次及原文；不能留下只有 ID、无法续跑的断点。"""
+    data = tw_path.parent
+    updated = tweets | {
+        tid: {"text": text, "author": "nezumiironyanko", "src": source}
+        for tid, text in new.items()
+    }
+    with TemporaryDirectory(prefix=".ingress-", dir=data) as tmp:
+        stage = Path(tmp)
+        mark_pending(stage / PENDING.name, {"ids": sorted(new)})
+        write_json(stage / tw_path.name, updated)
+        publish(data, stage, (PENDING.name, tw_path.name))
 
 
 def clear_pending(path: Path = PENDING) -> None:

@@ -5,6 +5,7 @@ import os
 import runpy
 import sys
 import threading
+from datetime import datetime
 from pathlib import Path
 from subprocess import CompletedProcess
 from types import SimpleNamespace
@@ -19,8 +20,39 @@ import src.nekoquote as pkg
 import src.scripts.re0_nekoquote as auto
 from src.jobs import run_job
 from src.jobs.jobs import jobs
-from src.nekoquote import bootstrap, build, chain, deploy, fxtwitter, merge, verify_rt
+from src.nekoquote import (
+    bootstrap,
+    build,
+    chain,
+    deploy,
+    fxtwitter,
+    merge,
+    translate,
+    verify_rt,
+)
 from src.nekoquote import state as nq_state
+
+
+def _stub_chain(monkeypatch, run):
+    """替身仅在模拟部署成功后生成可按 src 核对的已发布快照。"""
+
+    def publish():
+        run()
+        root = auto.PENDING.parent
+        live = root / "lua_live"
+        live.mkdir(exist_ok=True)
+        ids = json.loads((root / "tweets.json").read_bytes())
+        rows = [
+            {
+                "fields": [
+                    ("src", '"', f"https://twitter.com/nezumiironyanko/status/{tid}")
+                ]
+            }
+            for tid in ids
+        ]
+        (live / "2010-11.lua").write_text(build.emit_table(rows), encoding="utf-8")
+
+    monkeypatch.setattr(auto, "run_chain", publish)
 
 
 @pytest.mark.parametrize("loop", [False, True])
@@ -60,7 +92,7 @@ def test_simulation_isolates_sync_and_preserves_next_run(
     monkeypatch.setattr(bootstrap, "run", init)
     monkeypatch.setattr(auto, "latest_original_id", lambda session: "200")
     monkeypatch.setattr(auto, "fetch_quotes", fetch)
-    monkeypatch.setattr(auto, "run_chain", lambda: calls.append("chain"))
+    _stub_chain(monkeypatch, lambda: calls.append("chain"))
     monkeypatch.setattr(auto.pwb, "_sites", {})  # 子进程不继承其他测试创建的 Site
     monkeypatch.setattr(auto.pwb, "Site", lambda: None)
     monkeypatch.setattr(auto.pwb.bot, "writeToCommandLogFile", lambda: None)
@@ -138,13 +170,13 @@ def test_auto_retries_pending_chain_before_advancing(monkeypatch, tmp_path):
         calls.append("fail")
         raise SystemExit("injected chain failure")
 
-    monkeypatch.setattr(auto, "run_chain", fail_chain)
+    _stub_chain(monkeypatch, fail_chain)
     with pytest.raises(SystemExit, match="injected"):
         auto.main()
     assert json.loads(state.read_text(encoding="utf-8")) == initial
     assert pending.exists()
 
-    monkeypatch.setattr(auto, "run_chain", lambda: calls.append("success"))
+    _stub_chain(monkeypatch, lambda: calls.append("success"))
     auto.main()
     assert calls == ["fail", "success"]
     assert json.loads(state.read_text(encoding="utf-8")) == {
@@ -169,7 +201,7 @@ def test_fetch_failure_preserves_state(monkeypatch, tmp_path):
     monkeypatch.setattr(auto, "script_args", lambda: False)
     monkeypatch.setattr(auto.pwb, "info", lambda *args: None)
     calls = []
-    monkeypatch.setattr(auto, "run_chain", lambda: calls.append("chain"))
+    _stub_chain(monkeypatch, lambda: calls.append("chain"))
 
     def fetch_quotes(session, *, stop_id=None, stop_before=None, **_kwargs):
         raise RuntimeError("injected network failure")
@@ -197,7 +229,7 @@ def test_fbk_state_migrates_with_backfill(monkeypatch, tmp_path):
     monkeypatch.setattr(auto, "script_args", lambda: False)
     monkeypatch.setattr(auto.pwb, "info", lambda *args: None)
     calls = []
-    monkeypatch.setattr(auto, "run_chain", lambda: calls.append("chain"))
+    _stub_chain(monkeypatch, lambda: calls.append("chain"))
 
     fetch_calls = []
 
@@ -242,7 +274,7 @@ def test_bootstrap_seeds_latest_original_without_backfill(monkeypatch, tmp_path)
     monkeypatch.setattr(auto.bootstrap, "needed", lambda: True)
     calls = []
     monkeypatch.setattr(auto.bootstrap, "run", lambda: calls.append("bootstrap"))
-    monkeypatch.setattr(auto, "run_chain", lambda: calls.append("chain"))
+    _stub_chain(monkeypatch, lambda: calls.append("chain"))
     monkeypatch.setattr(auto, "script_args", lambda: False)
     monkeypatch.setattr(auto.pwb, "info", lambda *args: None)
     monkeypatch.setattr(auto, "latest_original_id", lambda session: "900")
@@ -288,7 +320,7 @@ def test_bootstrap_seed_retries_while_state_is_missing(monkeypatch, tmp_path):
 
     monkeypatch.setattr(auto.bootstrap, "run", bootstrap_run)
     monkeypatch.setattr(auto, "latest_original_id", latest_original_id)
-    monkeypatch.setattr(auto, "run_chain", lambda: calls.append("chain"))
+    _stub_chain(monkeypatch, lambda: calls.append("chain"))
     monkeypatch.setattr(auto, "script_args", lambda: False)
     monkeypatch.setattr(auto.pwb, "info", lambda *args: None)
 
@@ -426,7 +458,7 @@ def test_concurrent_ingress_does_not_lose_tweets(monkeypatch, tmp_path):
     monkeypatch.setattr(auto.bootstrap, "needed", lambda: False)
     monkeypatch.setattr(auto, "script_args", lambda: False)
     monkeypatch.setattr(auto.pwb, "info", lambda *args: None)
-    monkeypatch.setattr(auto, "run_chain", lambda: None)
+    _stub_chain(monkeypatch, lambda: None)
 
     def fetch_quotes(session, *, stop_id=None, stop_before=None, **_kwargs):
         tid = "201" if threading.current_thread().name == "worker-a" else "202"
@@ -594,7 +626,7 @@ def test_auto_recovers_legacy_empty_pending_before_new_batch(monkeypatch, tmp_pa
         if outcome["fail"]:
             raise SystemExit("旧批次恢复失败")
 
-    monkeypatch.setattr(auto, "run_chain", fake_chain)
+    _stub_chain(monkeypatch, fake_chain)
     with pytest.raises(SystemExit, match="旧批次恢复失败"):
         auto.main()
     # 恢复失败：不得先接纳新批，不得推进水位或清 pending
@@ -746,7 +778,7 @@ def test_auto_empty_text_original_and_null_cursor_do_not_advance_watermark(
 
     _data, state, pending, tweets = _setup_auto_env(monkeypatch, tmp_path)
     chain_calls = []
-    monkeypatch.setattr(auto, "run_chain", lambda: chain_calls.append("chain"))
+    _stub_chain(monkeypatch, lambda: chain_calls.append("chain"))
     monkeypatch.setattr(
         auto,
         "fetch_quotes",
@@ -914,7 +946,7 @@ def test_auto_legacy_null_last_original_id_migrates_without_crash(
         return {}, None
 
     monkeypatch.setattr(auto, "fetch_quotes", fake_fetch)
-    monkeypatch.setattr(auto, "run_chain", lambda: None)
+    _stub_chain(monkeypatch, lambda: None)
     auto.main()
     assert seen == [(None, auto.MIGRATION_SINCE)]
 
@@ -962,7 +994,7 @@ def test_auto_recovers_partial_months_before_storing_new_push(monkeypatch, tmp_p
         else:
             online["m1"] = "BASE+旧一月+同月新推"
 
-    monkeypatch.setattr(auto, "run_chain", fake_chain)
+    _stub_chain(monkeypatch, fake_chain)
     auto.main()
     assert steps[0][0] == ["200", "201"]  # 恢复旧批时不含新推 202
     assert steps[1][0] == ["200", "201", "202"]
@@ -1060,7 +1092,7 @@ def test_auto_middle_empty_gap_tracked_and_recovered_without_extra_chain(
     session = _TimelineSession()
     monkeypatch.setattr(auto, "make_session", lambda: session)
     chains = []
-    monkeypatch.setattr(auto, "run_chain", lambda: chains.append("chain"))
+    _stub_chain(monkeypatch, lambda: chains.append("chain"))
 
     # 水位 100；300 有文、200 暂时空文：300 入库并推进水位，200 记入待核空文。
     session.set_pages([_tl_item(300, "新"), _tl_item(200, ""), _tl_item(100, "边界")])
@@ -1114,7 +1146,7 @@ def test_auto_permanent_media_gap_never_blocks_new_or_scans_forever(
     session = _TimelineSession()
     monkeypatch.setattr(auto, "make_session", lambda: session)
     chains = []
-    monkeypatch.setattr(auto, "run_chain", lambda: chains.append("chain"))
+    _stub_chain(monkeypatch, lambda: chains.append("chain"))
 
     session.set_pages([_tl_item(300, "新"), _tl_item(200, ""), _tl_item(100, "边界")])
     auto.main()
@@ -1178,7 +1210,7 @@ def test_auto_middle_gap_chain_failure_preserves_watermark_and_recovers(
         if outcome["fail"]:
             raise SystemExit("injected chain failure")
 
-    monkeypatch.setattr(auto, "run_chain", fake_chain)
+    _stub_chain(monkeypatch, fake_chain)
     with pytest.raises(SystemExit, match="injected chain failure"):
         auto.main()
 
@@ -1210,7 +1242,7 @@ def test_auto_check_ids_across_pages_keeps_exact_boundary(monkeypatch, tmp_path)
     session = _TimelineSession()
     monkeypatch.setattr(auto, "make_session", lambda: session)
     chains = []
-    monkeypatch.setattr(auto, "run_chain", lambda: chains.append("chain"))
+    _stub_chain(monkeypatch, lambda: chains.append("chain"))
 
     # 页内乱序 + 跨页才遇到旧空文 200 与水位 300；边界页处理完即停，不抓第 3 页。
     session.set_pages(
@@ -1250,7 +1282,7 @@ def test_auto_malformed_empty_ids_state_compatible(monkeypatch, tmp_path, raw_ga
     monkeypatch.setattr(auto, "make_session", lambda: session)
     session.set_pages([_tl_item(300, "新"), _tl_item(100, "边界")])
     chains = []
-    monkeypatch.setattr(auto, "run_chain", lambda: chains.append("chain"))
+    _stub_chain(monkeypatch, lambda: chains.append("chain"))
 
     auto.main()
 
@@ -1266,7 +1298,7 @@ def test_complete_duplicate_closes_gap(monkeypatch, tmp_path, empty_first):
     _, state, _, tweets = _setup_auto_env(monkeypatch, tmp_path)
     session = _TimelineSession()
     monkeypatch.setattr(auto, "make_session", lambda: session)
-    monkeypatch.setattr(auto, "run_chain", lambda: None)
+    _stub_chain(monkeypatch, lambda: None)
     duplicate = [_tl_item(200, ""), _tl_item(200, "实际正文")]
     if not empty_first:
         duplicate.reverse()
@@ -1274,3 +1306,251 @@ def test_complete_duplicate_closes_gap(monkeypatch, tmp_path, empty_first):
     auto.main()
     assert _read_json(tweets)["200"]["text"] == "实际正文"
     assert "empty_ids" not in _read_json(state)
+
+
+def _snowflake_at(year, month, day, hour=12):
+    dt = datetime(year, month, day, hour, tzinfo=build.JST)
+    return str((int(dt.timestamp() * 1000) - build.EPOCH) << 22)
+
+
+def _auto_real_chain_env(monkeypatch, tmp_path, session, watermark):
+    from test_nekoquote_pull_wiki import make_world
+
+    data, h, w = make_world(monkeypatch, tmp_path, {}, {})
+    monkeypatch.setattr(auto, "STATE", data / "sync_state.json")
+    monkeypatch.setattr(auto, "PENDING", data / "chain_pending.json")
+    monkeypatch.setattr(auto, "script_args", lambda: None)
+    monkeypatch.setattr(auto.config, "simulate", False)
+    for mod in (auto, chain, translate):
+        monkeypatch.setattr(mod, "DATA", data)
+    monkeypatch.setattr(
+        translate,
+        "get_config",
+        lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("offline")),
+    )
+    nq_state.write_json(
+        auto.STATE, {"source": auto.SOURCE, "last_original_id": watermark}
+    )
+    monkeypatch.setattr(auto, "make_session", lambda: session)
+
+    def stage(cmd, **kwargs):
+        name = cmd[2].rsplit(".", 1)[-1]
+        code = {
+            "translate": translate._run_translation,
+            "build": lambda: build.main(data),
+            "verify_rt": lambda: verify_rt.main(data),
+            "deploy": deploy.main,
+        }[name]() or 0
+        return CompletedProcess(cmd, code, stdout="", stderr="")
+
+    monkeypatch.setattr(chain, "subprocess", SimpleNamespace(run=stage), raising=True)
+    return data, h, w
+
+
+def test_auto_out_of_range_future_id_never_sets_watermark_or_blocks_smaller(
+    monkeypatch, tmp_path
+):
+    base_id = _snowflake_at(2026, 10, 1)
+    valid2 = _snowflake_at(2026, 10, 5)
+    valid3 = _snowflake_at(2026, 10, 10)
+    future = _snowflake_at(datetime.now(build.JST).year + 1, 6, 1)
+    session = _TimelineSession()
+    session.set_pages([_tl_item(future, "时间越界"), _tl_item(base_id, "边界")])
+    data, _, w = _auto_real_chain_env(monkeypatch, tmp_path, session, base_id)
+    initial_state = _read_json(data / "sync_state.json")
+
+    with pytest.raises(SystemExit):
+        auto.main()
+    assert _read_json(auto.STATE)["last_original_id"] == base_id
+    assert future not in _read_json(data / "tweets.json")
+    assert "时间越界" not in w.get("Module:NekoQuote/2026-10", "")
+    assert not auto.PENDING.exists()
+
+    # 后续更小的合法 ID 不应被未来水位边界过滤。
+    session.set_pages([_tl_item(valid2, "正常乙"), _tl_item(base_id, "边界")])
+    auto.main()
+    assert _read_json(auto.STATE)["last_original_id"] == valid2
+    assert "正常乙" in w["Module:NekoQuote/2026-10"]
+    assert not auto.PENDING.exists()
+    assert valid3 not in _read_json(data / "tweets.json")
+    assert _read_json(data / "sync_state.json")["last_original_id"] != future
+    assert initial_state["last_original_id"] == base_id
+
+
+def test_auto_future_plus_valid_deploys_valid_and_keeps_future_unresolved(
+    monkeypatch, tmp_path
+):
+    base_id = _snowflake_at(2026, 10, 1)
+    valid2 = _snowflake_at(2026, 10, 5)
+    valid3 = _snowflake_at(2026, 10, 10)
+    future = _snowflake_at(datetime.now(build.JST).year + 1, 6, 1)
+    session = _TimelineSession()
+    f_item = _tl_item(future, "时间越界")
+    f_item["id"] = int(future)  # int 形态 ID 同样拦截
+    session.set_pages([f_item, _tl_item(valid2, "正常乙"), _tl_item(base_id, "边界")])
+    data, _, w = _auto_real_chain_env(monkeypatch, tmp_path, session, base_id)
+
+    with pytest.raises(SystemExit):
+        auto.main()
+    state = _read_json(auto.STATE)
+    assert state["last_original_id"] == valid2
+    assert future in state.get("unresolved_ids", [])
+    assert "正常乙" in w["Module:NekoQuote/2026-10"]
+    assert "时间越界" not in w["Module:NekoQuote/2026-10"]
+    assert future not in _read_json(data / "tweets.json")
+    assert not auto.PENDING.exists()
+
+    # 下一轮更小正常推仍收得到；未决项继续列出且不定义水位。
+    session.set_pages(
+        [
+            f_item,
+            _tl_item(valid3, "正常丙"),
+            _tl_item(valid2, "乙重复"),
+            _tl_item(base_id, "边界"),
+        ]
+    )
+    with pytest.raises(SystemExit):
+        auto.main()
+    state = _read_json(auto.STATE)
+    assert state["last_original_id"] == valid3
+    assert future in state.get("unresolved_ids", [])
+    assert "正常丙" in w["Module:NekoQuote/2026-10"]
+
+
+def test_bootstrap_seed_skips_future_id_and_rejects_all_invalid(monkeypatch, tmp_path):
+    base_id = _snowflake_at(2026, 10, 1)
+    future = _snowflake_at(datetime.now(build.JST).year + 1, 6, 1)
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "tweets.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(auto, "DATA", data)
+    monkeypatch.setattr(auto, "STATE", data / "sync_state.json")
+    monkeypatch.setattr(auto, "PENDING", data / "chain_pending.json")
+    monkeypatch.setattr(auto.bootstrap, "needed", lambda: False)
+    monkeypatch.setattr(auto.pwb, "info", lambda *a: None)
+    monkeypatch.setattr(auto, "script_args", lambda: False)
+    _stub_chain(monkeypatch, lambda: None)
+
+    session = _TimelineSession()
+    session.set_pages([_tl_item(future, "未来"), _tl_item(base_id, "合法")])
+    monkeypatch.setattr(auto, "make_session", lambda: session)
+    with pytest.raises(SystemExit):
+        auto.main()
+    state = _read_json(auto.STATE)
+    assert state["last_original_id"] == base_id
+    assert future in state.get("unresolved_ids", [])
+    assert _read_json(data / "tweets.json") == {}
+
+    # 全新状态且时间线只有越界 ID：播种失败，不写 sync_state.json。
+    (data / "sync_state.json").unlink()
+    session.set_pages([_tl_item(future, "未来")])
+    with pytest.raises(RuntimeError, match="未找到长月原创"):
+        auto.main()
+    assert not (data / "sync_state.json").exists()
+
+
+def test_auto_reconciles_batch_ids_against_built_output_not_exit_code(
+    monkeypatch, tmp_path
+):
+    _data, state, pending, _tweets = _setup_auto_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        auto,
+        "fetch_quotes",
+        lambda s, *, stop_id, stop_before, **_kw: (
+            {"201": "甲", "202": "乙"},
+            "202",
+        ),
+    )
+
+    def partial_build():
+        out = state.parent / "lua_live"
+        out.mkdir(exist_ok=True)
+        fields = [("src", '"', "https://twitter.com/nezumiironyanko/status/201")]
+        (out / "2010-11.lua").write_text(
+            build.emit_table([{"fields": fields}]), encoding="utf-8"
+        )
+
+    monkeypatch.setattr(auto, "run_chain", partial_build)
+    with pytest.raises(SystemExit):
+        auto.main()
+    assert pending.exists()
+    assert _read_json(state)["last_original_id"] == "100"
+
+    # 正对照：本批 201、202 都进入已确认快照后才推进水位并清 pending。
+    def full_build():
+        out = state.parent / "lua_live"
+        fields1 = [("src", '"', "https://twitter.com/nezumiironyanko/status/201")]
+        fields2 = [("src", '"', "https://twitter.com/nezumiironyanko/status/202")]
+        (out / "2010-11.lua").write_text(
+            build.emit_table([{"fields": fields1}, {"fields": fields2}]),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(auto, "run_chain", full_build)
+    auto.main()
+    assert not pending.exists()
+    assert _read_json(state)["last_original_id"] == "202"
+
+
+def test_auto_pending_ids_missing_from_tweets_not_treated_as_success(
+    monkeypatch, tmp_path
+):
+    _data, state, pending, _tweets = _setup_auto_env(monkeypatch, tmp_path)
+    nq_state.mark_pending(pending, {"ids": ["200"]})
+    before_state = _read_json(state)
+    monkeypatch.setattr(
+        auto,
+        "fetch_quotes",
+        lambda *a, **k: ({}, None),
+    )
+    chains = []
+    monkeypatch.setattr(auto, "run_chain", lambda: chains.append("chain"))
+
+    with pytest.raises(SystemExit):
+        auto.main()
+    assert chains == []
+    assert pending.exists()
+    assert _read_json(state) == before_state
+
+
+@pytest.mark.parametrize("state_kind", ["missing", "local", "quoted", "duplicate"])
+def test_auto_requires_confirmed_status_source_before_advancing(
+    monkeypatch, tmp_path, state_kind
+):
+    data, state, pending, tweets = _setup_auto_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(auto, "fetch_quotes", lambda *a, **kw: ({"201": "原文"}, "201"))
+    if state_kind == "duplicate":
+        nq_state.write_json(
+            tweets, {"201": {"text": "原文", "author": fxtwitter.AUTHOR}}
+        )
+
+    def incomplete():
+        if state_kind in {"missing", "duplicate"}:
+            return
+        reference = "https://twitter.com/nezumiironyanko/status/201"
+        row = {"fields": [("src", '"', reference)]}
+        if state_kind == "quoted":
+            row = {"fields": [("src", '"', "别条"), ("jt", '"', reference)]}
+        for name in ("lua", "lua_live"):
+            if name == "lua_live" and state_kind == "local":
+                continue
+            (data / name).mkdir(exist_ok=True)
+            (data / name / "2010-11.lua").write_text(
+                build.emit_table([row]), encoding="utf-8"
+            )
+
+    monkeypatch.setattr(auto, "run_chain", incomplete)
+    with pytest.raises(SystemExit, match="未确认"):
+        auto.main()
+    assert _read_json(state)["last_original_id"] == "100"
+    if state_kind != "duplicate":
+        assert nq_state.pending_ids(pending) == {"201"}
+
+
+def test_manual_invalid_id_never_creates_an_unpublishable_pending(tmp_path):
+    tw = tmp_path / "tweets.json"
+    nq_state.write_json(tw, {})
+    with pytest.raises(ValueError, match="越界"):
+        merge._store_new_tweets(tw, {}, {"99999999999999999999": "异常 ID"})
+    assert not (tmp_path / "chain_pending.json").exists()
+    assert _read_json(tw) == {}

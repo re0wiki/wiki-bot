@@ -10,11 +10,30 @@ from pathlib import Path
 
 from src.atomic_json import write_json
 
-MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
+MONTH_RE = re.compile(r"^[0-9]{4}-(?:0[1-9]|1[0-2])$")
 
 
 def path(data: Path) -> Path:
     return Path(data) / "deploy_receipts.json"
+
+
+def pending_docs(data: Path) -> set[str]:
+    """操作意图不是已读回的月表。pull 可以推进 live，但不能核销文档。"""
+    pending = data / "pending_docs.json"
+    if not pending.exists():
+        return set()
+    months = json.loads(pending.read_text(encoding="utf-8"))
+    if not isinstance(months, list) or not all(
+        isinstance(m, str) and MONTH_RE.fullmatch(m) for m in months
+    ):
+        raise ValueError("文档待确认月份无效")
+    return set(months)
+
+
+def require_doc(data: Path, month: str) -> None:
+    pending = pending_docs(data)
+    if month not in pending:
+        write_json(data / "pending_docs.json", sorted(pending | {month}))
 
 
 def load(data: Path) -> dict[str, str]:
@@ -57,3 +76,6 @@ def discard(data: Path, month: str) -> None:
     if month in months:
         del months[month]
         write_json(path(data), {"version": 1, "months": months})
+    pending = pending_docs(data)
+    if month in pending:
+        write_json(data / "pending_docs.json", sorted(pending - {month}))

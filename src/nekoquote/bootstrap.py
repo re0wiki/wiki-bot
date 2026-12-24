@@ -23,6 +23,7 @@ import pywikibot
 
 from . import DATA
 from .lua_table import parse_table
+from .publication import MOVE_JOURNAL
 from .state import state_lock, write_json
 
 BASE = DATA / "lua_base"
@@ -92,46 +93,28 @@ def _dir_entry_count(directory: Path) -> int | None:
         return None
 
 
-def _matches_manifest(months: dict[str, str]) -> bool:
-    try:
-        files = list(BASE.glob("*.lua"))
-        if len(files) != len(months) or {f.stem for f in files} != set(months):
-            return False
-        for month, digest in months.items():
-            content = (BASE / f"{month}.lua").read_bytes()
-            if hashlib.sha256(content).hexdigest() != digest:
-                return False
-    except OSError:
-        return False
-    return True
-
-
-def needed() -> bool:
-    """基线或部署快照缺失、空、损坏、清单不符或未提交发布会阻断时返回 True。"""
-    targets = _targets()
-    base_total = _dir_entry_count(BASE)
-    live_total = _dir_entry_count(targets[1])
-    targets_ok = bool(base_total and live_total)
-    backups_present = any(_backup(t).exists() for t in targets)
-
-    if COMPLETE.exists():
-        if not COMPLETE.is_file():
-            return True
-        try:
-            raw = COMPLETE.read_bytes()
-        except OSError:
-            return True
-        ok, months = _parse_marker(raw)
-        if not ok:
-            return True
-        if months is not None:
-            return not (targets_ok and _matches_manifest(months))
-        return not targets_ok
-
-    if backups_present:
+def needed(data: Path | None = None) -> bool:
+    """重建、回写及部署共用完整性判定。损坏、缺失或未提交时拒绝沿用。"""
+    if data is None:
+        base, live = _targets()
+        marker = COMPLETE
+    else:
+        base, live = data / "lua_base", data / "lua_live"
+        marker = data / "lua_base.complete"
+    if not _dir_entry_count(base) or not _dir_entry_count(live):
         return True
-    # 兼容尚无完成标记的旧状态：本地 lua_base/lua_live 完整可用即不重抓。
-    return not targets_ok
+    if not marker.exists():
+        # 无标记的兼容状态：备份仍在意味着有未提交发布。
+        return any(_backup(t).exists() for t in (base, live))
+    if not marker.is_file():
+        return True
+    try:
+        ok, months = _parse_marker(marker.read_bytes())
+        return not ok or (
+            months is not None and complete_manifest(base)["months"] != months
+        )
+    except OSError:
+        return True
 
 
 def _targets() -> tuple[Path, Path]:
@@ -234,6 +217,8 @@ def _publish(base_stage: Path, live_stage: Path) -> None:
 
 
 def run() -> None:
+    if (DATA / MOVE_JOURNAL).exists():
+        raise ValueError("跨月迁移未完成，须先恢复原批次，不能将中间稿作为基线")
     DATA.mkdir(parents=True, exist_ok=True)
     _recover_or_cleanup()
     base_stage = DATA / "lua_base.staging"
