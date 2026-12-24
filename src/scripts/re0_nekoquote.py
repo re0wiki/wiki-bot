@@ -31,6 +31,7 @@ from src.nekoquote.state import (
     state_lock,
     write_json,
 )
+from src.wiki_cli import script_args
 
 SOURCE = "fxtwitter_v2"
 MIGRATION_SINCE = int(datetime(2026, 8, 18, tzinfo=UTC).timestamp())
@@ -58,7 +59,7 @@ def _store_new_quotes(found: dict) -> bool:
         return False
     pwb.info(f"库外新推 {len(new)} 条")
     # 先落待完成标记再入库：任何后续失败都会在下一轮续跑，不会被当成已完成。
-    mark_pending(PENDING)
+    mark_pending(PENDING, {"ids": sorted(new)})
     for tid, text in new.items():
         tw[tid] = {"text": text, "author": "nezumiironyanko", "src": SOURCE}
     write_json(tw_path, tw)
@@ -117,7 +118,7 @@ def _main() -> None:
 
 
 def main() -> None:
-    pwb.handle_args()
+    script_args()
     # 锁本身会创建数据目录，且翻译、部署子进程不继承 pwb 的模拟状态。
     if config.simulate:
         pwb.info("模拟：跳过 NekoQuote 采集、入库及翻译部署全链")

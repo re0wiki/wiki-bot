@@ -24,9 +24,10 @@ def _counter_from_files(files: list[Path]) -> Counter:
     return counter
 
 
-def main() -> int:
-    base_dir = DATA / "lua_base"
-    dst_dir = DATA / "lua"
+def main(data: Path | None = None) -> int:
+    root = DATA if data is None else data
+    base_dir = root / "lua_base"
+    dst_dir = root / "lua"
     base_files = sorted(base_dir.glob("*.lua")) if base_dir.is_dir() else []
     dst_files = sorted(dst_dir.glob("*.lua")) if dst_dir.is_dir() else []
 

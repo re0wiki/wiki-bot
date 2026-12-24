@@ -9,6 +9,8 @@ import json
 import re
 import shutil
 import sys
+from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -19,11 +21,51 @@ from . import DATA, bootstrap, build
 from .build import STATUS_RE, parse_table, strip_tco
 from .lua_table import field_value
 from .publication import publish
-from .state import state_lock, write_json
+from .state import PENDING, pending_ids, state_lock, write_json
 
 MONTH_RE = re.compile(r"^NekoQuote/(\d{4}-\d{2})$")
 MENTION_RE = re.compile(r"^(@\w+\s*)+")
 BR_RE = re.compile(r"\s*\r?\n\s*")
+
+
+@lru_cache(maxsize=1)
+def translation_rules():
+    """常驻 fix:translation 的真实确定性重放器（懒加载并缓存）。"""
+    from src.tools.audit_translation_log import _build_replay
+
+    return _build_replay(Counter())
+
+
+def _same_text(left: str, right: str) -> bool:
+    return left.rstrip("\n") == right.rstrip("\n")
+
+
+def rule_only_tq_replay(live_text: str, online_text: str) -> bool:
+    """线上整表恰为已确认 live 的真实规则重放，且仅 t/q 字段值发生变化。"""
+    try:
+        live_entries = parse_table(live_text)
+        online_entries = parse_table(online_text)
+    except TypeError, ValueError:
+        return False
+    if _same_text(live_text, online_text) or len(live_entries) != len(online_entries):
+        return False
+    for (lf, _), (of, _) in zip(live_entries, online_entries, strict=True):
+        if [n for n, _, _ in lf] != [n for n, _, _ in of]:
+            return False
+        for (ln, lq, lr), (on, oq, oraw) in zip(lf, of, strict=True):
+            if ln != on or lq != oq:
+                return False
+            if ln not in ("t", "q") and lr != oraw:
+                return False
+    rules = translation_rules()
+    try:
+        replayed = rules(live_text)
+        if not _same_text(online_text, replayed):
+            return False
+        # 幂等稳定：对齐后线上再次应用规则不再产生新差异。
+        return _same_text(online_text, rules(online_text))
+    except ValueError, TypeError, KeyError, RuntimeError:
+        return False
 
 
 def proc_jt(text: str) -> str:
@@ -166,6 +208,19 @@ def _stage_pages(stage, pages, zh, tw):
     original_ids = build.base_status_ids(stage)
     online_pages = {}
     n_zh = n_tw = n_base = 0
+    rule_cache: dict[str, bool] = {}
+
+    def is_rule_month(month: str, online_text: str) -> bool:
+        if month not in rule_cache:
+            live_file = DATA / "lua_live" / f"{month}.lua"
+            rule_cache[month] = bool(
+                live_file.is_file()
+                and rule_only_tq_replay(
+                    live_file.read_text(encoding="utf-8"), online_text
+                )
+            )
+        return rule_cache[month]
+
     preloaded = pagegenerators.PreloadingGenerator(pages.values())
     for month, page in zip(pages, preloaded, strict=True):
         online = page.text.rstrip("\n") + "\n"
@@ -182,7 +237,13 @@ def _stage_pages(stage, pages, zh, tw):
                 continue
             tid = match[1]
             translated = field_value(fields, "t")
-            if translated and translated != zh.get(tid, {}).get("zh"):
+            # 整表 == 已确认 live 的真实规则重放且仅 t/q 变化时，归一差异由下方
+            # writeback 写回 zh.json（沿用 provider/model），稍后仍须逐字重放核对。
+            if (
+                translated
+                and translated != zh.get(tid, {}).get("zh")
+                and not is_rule_month(month, online)
+            ):
                 raise ValueError(
                     f"{month} {tid} 人工新增或改写译文无法沿用模型署名，请核实来源"
                 )
@@ -196,9 +257,55 @@ def _stage_pages(stage, pages, zh, tw):
     return online_pages, n_zh, n_tw, n_base
 
 
+def _snapshot_ids(directory: Path) -> set[str]:
+    ids: set[str] = set()
+    if not directory.is_dir():
+        return ids
+    for f in directory.glob("*.lua"):
+        for fields, _ in parse_table(f.read_text(encoding="utf-8")):
+            ids.update(STATUS_RE.findall(field_value(fields, "src")))
+    return ids
+
+
+def _matches_raw_month(month, online, generated, zh, tw) -> bool:
+    """只规范化已清空的译文字段和可从旧快照确认的原署名；其余字节必须相同。"""
+    entries = parse_table(online)
+    if online != build.emit_table([{"fields": fields} for fields, _ in entries]):
+        return False
+    live = DATA / "lua_live" / f"{month}.lua"
+    sources = set()
+    if live.is_file():
+        sources = {
+            field_value(fields, "src")
+            for fields, _ in parse_table(live.read_text(encoding="utf-8"))
+        }
+    cleaned = []
+    for fields, _ in entries:
+        src = field_value(fields, "src")
+        match = STATUS_RE.search(src)
+        if not match or match[1] not in tw:
+            return False
+        tid = match[1]
+        qid = question_id(tid, tw)
+        t_deleted = zh.get(tid, {}).get("zh_deleted")
+        q_deleted = qid and zh.get(qid, {}).get("qzh_deleted")
+        kept = []
+        for name, quote, raw in fields:
+            if raw == "" and (
+                (name == "t" and t_deleted) or (name == "q" and q_deleted)
+            ):
+                continue
+            if name == "src" and t_deleted and src in sources:
+                raw = raw.partition(" · 译：")[0]
+            kept.append((name, quote, raw))
+        cleaned.append({"fields": kept})
+    return build.emit_table(cleaned) == generated
+
+
 def _replay(stage, pages):
     zh = json.loads((DATA / "zh.json").read_text(encoding="utf-8"))
     tw = json.loads((DATA / "tweets.json").read_text(encoding="utf-8"))
+    base_months = {p.stem for p in (DATA / "lua_base").glob("*.lua")}
     shutil.copytree(DATA / "lua_base", stage / "lua_base")
     if (DATA / "ep_marks.json").exists():
         shutil.copyfile(DATA / "ep_marks.json", stage / "ep_marks.json")
@@ -206,6 +313,8 @@ def _replay(stage, pages):
     if not online:
         raise ValueError("未取得月表")
     # 不能用本次刚吸收的 raw 项反证旧库完整；逐条以线上 src 为准。
+    # 仅豁免确证 pending 标记中列出、属本地长月 raw 且未进入已确认 lua_live 的未发 ID；
+    # 空标记/{} 或已在 lua_live 上线的条目一律不豁免。
     local = {tid for tid, rec in tw.items() if rec.get("author") == "nezumiironyanko"}
     ids = {
         tid
@@ -213,21 +322,42 @@ def _replay(stage, pages):
         for fields, _ in parse_table(text)
         for tid in STATUS_RE.findall(field_value(fields, "src"))
     }
-    if missing := local - ids:
+    confirmed_pending = pending_ids(DATA / PENDING.name)
+    candidates = confirmed_pending & local
+    live_ids = _snapshot_ids(DATA / "lua_live") if candidates else set()
+    unpub_missing = (candidates - live_ids) - ids
+    if missing := local - ids - unpub_missing:
         raise ValueError(f"wiki 月表缺少本地 raw 条目：{sorted(missing)[:10]}")
     write_json(stage / "zh.json", zh)
-    write_json(stage / "tweets.json", tw)
+    # 先验证已上线部分。只在确有未发条目时才需要第二次构建。
+    published = {k: v for k, v in tw.items() if k not in unpub_missing}
+    write_json(stage / "tweets.json", published)
     build.main(stage)
     generated = {
         p.stem: p.read_text(encoding="utf-8") for p in (stage / "lua").glob("*.lua")
     }
-    different = {
-        m for m in online.keys() | generated.keys() if online.get(m) != generated.get(m)
-    }
+    different = set(online) ^ set(generated)
+    for month in online.keys() & generated.keys():
+        if online[month] == generated[month]:
+            continue
+        if month in base_months or not _matches_raw_month(
+            month, online[month], generated[month], zh, tw
+        ):
+            different.add(month)
     missing_live = {p.stem for p in (DATA / "lua_live").glob("*.lua")} - online.keys()
     if different or missing_live:
         raise ValueError(f"月份缺失或无法逐字重放：{sorted(different | missing_live)}")
-    shutil.copytree(stage / "lua", stage / "lua_live")
+    if unpub_missing:
+        write_json(stage / "tweets.json", tw)
+        build.main(stage)
+        rebuilt = _snapshot_ids(stage / "lua")
+        if not unpub_missing <= rebuilt:
+            raise ValueError("待部署条目未能完整合并到月表")
+
+    live_stage = stage / "lua_live"
+    live_stage.mkdir()
+    for month, text in online.items():
+        (live_stage / f"{month}.lua").write_text(text, encoding="utf-8")
     bootstrap.write_complete(stage / "lua_base", stage / "lua_base.complete")
     publish(
         DATA,

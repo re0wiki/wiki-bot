@@ -123,7 +123,7 @@ def test_auto_retries_pending_chain_before_advancing(monkeypatch, tmp_path):
     monkeypatch.setattr(auto, "STATE", state)
     monkeypatch.setattr(auto, "PENDING", pending, raising=False)
     monkeypatch.setattr(auto.bootstrap, "needed", lambda: False)
-    monkeypatch.setattr(auto.pwb, "handle_args", lambda *args: None)
+    monkeypatch.setattr(auto, "script_args", lambda: False)
     monkeypatch.setattr(auto.pwb, "info", lambda *args: None)
 
     def fetch_quotes(session, *, stop_id=None, stop_before=None):
@@ -166,7 +166,7 @@ def test_fetch_failure_preserves_state(monkeypatch, tmp_path):
     monkeypatch.setattr(auto, "STATE", state)
     monkeypatch.setattr(auto, "PENDING", data / "chain_pending.json", raising=False)
     monkeypatch.setattr(auto.bootstrap, "needed", lambda: False)
-    monkeypatch.setattr(auto.pwb, "handle_args", lambda *args: None)
+    monkeypatch.setattr(auto, "script_args", lambda: False)
     monkeypatch.setattr(auto.pwb, "info", lambda *args: None)
     calls = []
     monkeypatch.setattr(auto, "run_chain", lambda: calls.append("chain"))
@@ -194,7 +194,7 @@ def test_fbk_state_migrates_with_backfill(monkeypatch, tmp_path):
     monkeypatch.setattr(auto, "STATE", state)
     monkeypatch.setattr(auto, "PENDING", data / "chain_pending.json", raising=False)
     monkeypatch.setattr(auto.bootstrap, "needed", lambda: False)
-    monkeypatch.setattr(auto.pwb, "handle_args", lambda *args: None)
+    monkeypatch.setattr(auto, "script_args", lambda: False)
     monkeypatch.setattr(auto.pwb, "info", lambda *args: None)
     calls = []
     monkeypatch.setattr(auto, "run_chain", lambda: calls.append("chain"))
@@ -243,7 +243,7 @@ def test_bootstrap_seeds_latest_original_without_backfill(monkeypatch, tmp_path)
     calls = []
     monkeypatch.setattr(auto.bootstrap, "run", lambda: calls.append("bootstrap"))
     monkeypatch.setattr(auto, "run_chain", lambda: calls.append("chain"))
-    monkeypatch.setattr(auto.pwb, "handle_args", lambda *args: None)
+    monkeypatch.setattr(auto, "script_args", lambda: False)
     monkeypatch.setattr(auto.pwb, "info", lambda *args: None)
     monkeypatch.setattr(auto, "latest_original_id", lambda session: "900")
 
@@ -289,7 +289,7 @@ def test_bootstrap_seed_retries_while_state_is_missing(monkeypatch, tmp_path):
     monkeypatch.setattr(auto.bootstrap, "run", bootstrap_run)
     monkeypatch.setattr(auto, "latest_original_id", latest_original_id)
     monkeypatch.setattr(auto, "run_chain", lambda: calls.append("chain"))
-    monkeypatch.setattr(auto.pwb, "handle_args", lambda *args: None)
+    monkeypatch.setattr(auto, "script_args", lambda: False)
     monkeypatch.setattr(auto.pwb, "info", lambda *args: None)
 
     def fetch_quotes(session, *, stop_id=None, stop_before=None):
@@ -424,7 +424,7 @@ def test_concurrent_ingress_does_not_lose_tweets(monkeypatch, tmp_path):
     monkeypatch.setattr(auto, "STATE", state)
     monkeypatch.setattr(auto, "PENDING", pending, raising=False)
     monkeypatch.setattr(auto.bootstrap, "needed", lambda: False)
-    monkeypatch.setattr(auto.pwb, "handle_args", lambda *args: None)
+    monkeypatch.setattr(auto, "script_args", lambda: False)
     monkeypatch.setattr(auto.pwb, "info", lambda *args: None)
     monkeypatch.setattr(auto, "run_chain", lambda: None)
 
@@ -567,7 +567,7 @@ def _setup_auto_env(monkeypatch, tmp_path):
     monkeypatch.setattr(auto, "STATE", state)
     monkeypatch.setattr(auto, "PENDING", pending)
     monkeypatch.setattr(auto.bootstrap, "needed", lambda: False)
-    monkeypatch.setattr(auto.pwb, "handle_args", lambda *args: None)
+    monkeypatch.setattr(auto, "script_args", lambda: False)
     monkeypatch.setattr(auto.pwb, "info", lambda *args: None)
     monkeypatch.setattr(auto, "make_session", lambda: object())
     return data, state, pending, tweets
@@ -943,7 +943,7 @@ def test_auto_recovers_partial_months_before_storing_new_push(monkeypatch, tmp_p
     monkeypatch.setattr(auto, "STATE", data / "sync_state.json")
     monkeypatch.setattr(auto, "PENDING", pending)
     monkeypatch.setattr(auto.bootstrap, "needed", lambda: False)
-    monkeypatch.setattr(auto.pwb, "handle_args", lambda *args: None)
+    monkeypatch.setattr(auto, "script_args", lambda: False)
     monkeypatch.setattr(auto.pwb, "info", lambda *args: None)
     monkeypatch.setattr(auto, "make_session", lambda: object())
     monkeypatch.setattr(
@@ -974,3 +974,35 @@ def test_auto_recovers_partial_months_before_storing_new_push(monkeypatch, tmp_p
         == "202"
     )
     assert not pending.exists()
+
+
+def test_pending_marker_helpers_and_ingress_ids(monkeypatch, tmp_path):
+    pending = tmp_path / "chain_pending.json"
+    assert nq_state.pending_ids(pending) == set()
+    pending.touch()
+    assert nq_state.pending_ids(pending) == set()
+    nq_state.write_json(pending, {})
+    assert nq_state.pending_ids(pending) == set()
+    nq_state.mark_pending(pending, {"ids": ["300", "100", "300", 7, "abc"]})
+    assert nq_state.pending_ids(pending) == {"100", "300"}
+
+    # 自动入口先写携带新 ID 的标记，再落 tweets.json。
+    data = tmp_path / "auto_data"
+    data.mkdir()
+    (data / "tweets.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(auto, "DATA", data)
+    monkeypatch.setattr(auto, "PENDING", data / "chain_pending.json")
+    assert auto._store_new_quotes({"300": "日文", "100": "旧字"}) is True
+    marker = json.loads((data / "chain_pending.json").read_text(encoding="utf-8"))
+    assert marker["ids"] == ["100", "300"]
+
+    # 手工合流入库同样先写携带新 ID 的标记。
+    mdata = tmp_path / "merge_data"
+    mdata.mkdir()
+    mtw = mdata / "tweets.json"
+    mtw.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(merge, "DATA", mdata)
+    monkeypatch.setattr(merge, "PENDING", mdata / "chain_pending.json")
+    merge._store_new_tweets(mtw, {}, {"2105311705297846272": "手合"})
+    mmarker = json.loads((mdata / "chain_pending.json").read_text(encoding="utf-8"))
+    assert mmarker["ids"] == ["2105311705297846272"]
