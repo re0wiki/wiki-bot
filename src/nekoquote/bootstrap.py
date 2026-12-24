@@ -17,14 +17,16 @@ import json
 import shutil
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pywikibot
 
-from . import DATA
-from .lua_table import parse_table
+from . import DATA, build, receipts
+from .build import STATUS_RE
+from .lua_table import field_value, parse_table
 from .publication import MOVE_JOURNAL
-from .state import state_lock, write_json
+from .state import PENDING, pending_ids, state_lock, write_json
 
 BASE = DATA / "lua_base"
 COMPLETE = DATA / "lua_base.complete"
@@ -216,11 +218,321 @@ def _publish(base_stage: Path, live_stage: Path) -> None:
                 pass
 
 
+def _load_local_dict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(
+            f"重建前读取 {path.name} 失败，拒绝猜测本地增量：{exc}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise TypeError(f"{path.name} 顶层不是对象，拒绝重建基线")
+    return data
+
+
+def _known_base_ids(directory: Path) -> set[str]:
+    """重建时只依赖仍可解析的基线月表；损坏或缺失的月份不能作为证明。"""
+    ids: set[str] = set()
+    for path in directory.glob("*.lua"):
+        try:
+            entries = parse_table(path.read_text(encoding="utf-8"))
+        except OSError, TypeError, ValueError:
+            continue
+        for fields, _ in entries:
+            ids.update(STATUS_RE.findall(field_value(fields, "src")))
+    return ids
+
+
+def _row_tid(fields: list) -> str | None:
+    match = STATUS_RE.search(field_value(fields, "src"))
+    return match.group(1) if match else None
+
+
+def _is_local_raw_row(fields: list, raw_ids: set[str], base_ids: set[str]) -> bool:
+    tid = _row_tid(fields)
+    return bool(tid and tid in raw_ids and tid not in base_ids)
+
+
+def _auto_watermarked(data: Path) -> bool:
+    p = data / "sync_state.json"
+    if not p.is_file():
+        return False
+    try:
+        state = json.loads(p.read_text(encoding="utf-8"))
+    except OSError, UnicodeDecodeError, json.JSONDecodeError:
+        return False
+    wm = state.get("last_original_id") if isinstance(state, dict) else None
+    return isinstance(wm, str) and wm.isdigit()
+
+
+def _needs_incremental_identity(
+    fields: list,
+    tw: dict[str, Any],
+    zh: dict[str, Any],
+    p_ids: set[str],
+) -> bool:
+    """无自动水位的旧种子中，线上 raw 行仍承载未发补译、删除标记或在途身份。"""
+    tid = _row_tid(fields)
+    if not tid:
+        return False
+    if tid in p_ids:
+        return True
+    rec = zh.get(tid)
+    rec = rec if isinstance(rec, dict) else {}
+    online_t = field_value(fields, "t")
+    if (rec.get("zh") and not rec.get("zh_deleted") and not online_t) or (
+        rec.get("zh_deleted") and online_t
+    ):
+        return True
+    qid = tw.get(tid, {}).get("reply_to")
+    qrec = zh.get(qid) if isinstance(qid, str) else None
+    qrec = qrec if isinstance(qrec, dict) else {}
+    online_q = field_value(fields, "q")
+    return bool(
+        (qrec.get("qzh") and not qrec.get("qzh_deleted") and not online_q)
+        or (qrec.get("qzh_deleted") and online_q)
+    )
+
+
+def _check_backfill_provenance(
+    label: str,
+    confirmed_has: bool,
+    confirmed_known: bool,
+    intent_proven: bool,
+) -> None:
+    """拒绝把疑似人工清空补回；只在可证明未发或当前意图完整核实时保留补译。"""
+    if confirmed_has:
+        raise ValueError(
+            f"{label} 线上译文较已确认快照减少，疑似人工删除；"
+            "拒绝凭本地缓存补译复活，请先核对线上或运行 pull_wiki"
+        )
+    if confirmed_known or intent_proven:
+        return
+    raise ValueError(
+        f"{label} 本地有未上线补译但旧 live 快照不可覆盖，无法区分人工清空与待发补译；"
+        "已保留原状态，请核对线上并恢复快照或先人工确认后再重建"
+    )
+
+
+def _prepare_incremental_baseline(
+    data: Path,
+    base_stage: Path,
+    online_tables: dict[str, str],
+) -> int:
+    """重建 lua_base 时保留本地 raw 增量身份，并预演验证补译与署名不丢不错复活。
+
+    lua_live 始终写线上实际文本；已有自动水位的本地 raw 增量全部由 lua_base
+    剔除，继续由 tweets.json + zh.json 构建与补译；无自动水位的旧种子仍只在
+    承载补译、删除标记或在途身份时剔除。
+    """
+    from .verify_rt import live_losses
+
+    tw = _load_local_dict(data / "tweets.json")
+    zh = _load_local_dict(data / "zh.json")
+    raw_ids = {
+        tid
+        for tid, rec in tw.items()
+        if isinstance(rec, dict) and rec.get("author") == "nezumiironyanko"
+    }
+    base_ids = _known_base_ids(_targets()[0])
+    pending_path = data / PENDING.name
+    has_pending = pending_path.exists()
+    p_ids = pending_ids(pending_path)
+    auto_tracked = _auto_watermarked(data)
+
+    # 先写暂存基线，再按最终构建器预演结果核对。
+    for month, text in online_tables.items():
+        entries = parse_table(text)
+        kept = [
+            fields
+            for fields, _ in entries
+            if not (
+                _is_local_raw_row(fields, raw_ids, base_ids)
+                and (auto_tracked or _needs_incremental_identity(fields, tw, zh, p_ids))
+            )
+        ]
+        out = (
+            text
+            if len(kept) == len(entries)
+            else build.emit_table([{"fields": f} for f in kept])
+        )
+        (base_stage / f"{month}.lua").write_text(out, encoding="utf-8")
+
+    if not raw_ids:
+        return len(online_tables)
+
+    rcpts = receipts.load(data)
+    receipt_months = set(rcpts)
+    # 回执月份以已读回回执为准，覆盖同月 lua_live 旧快照。
+    live_rows: list[list] = []
+    if _targets()[1].is_dir():
+        for path in sorted((_targets()[1]).glob("*.lua")):
+            if path.stem in receipt_months:
+                continue
+            try:
+                entries = parse_table(path.read_text(encoding="utf-8"))
+            except OSError, TypeError, ValueError:
+                continue
+            live_rows.extend(fields for fields, _ in entries)
+    confirmed_rows: list[list] = []
+    for text in rcpts.values():
+        confirmed_rows.extend(fields for fields, _ in parse_table(text))
+
+    all_confirmed_rows = live_rows + confirmed_rows
+    confirmed_ids: set[str] = set()
+    confirmed_t_ids: set[str] = set()
+    confirmed_qids: set[str] = set()
+    for f in all_confirmed_rows:
+        tid = _row_tid(f)
+        if not tid:
+            continue
+        confirmed_ids.add(tid)
+        if field_value(f, "t"):
+            confirmed_t_ids.add(tid)
+        if field_value(f, "q") and tid in tw:
+            qid = tw[tid].get("reply_to")
+            if isinstance(qid, str):
+                confirmed_qids.add(qid)
+
+    online_rows: list[list] = []
+    online_by_id: dict[str, list[list]] = {}
+    for month, text in online_tables.items():
+        for fields, _ in parse_table(text):
+            online_rows.append(fields)
+            if tid := _row_tid(fields):
+                online_by_id.setdefault(tid, []).append(fields)
+
+    # 线上已有非空译文的字段不允许借 zh_deleted 在重建产物里消失。
+    zh_guard = {k: dict(v) for k, v in zh.items() if isinstance(v, dict)}
+    for fields in online_rows:
+        tid = _row_tid(fields)
+        if not tid or tid not in tw:
+            continue
+        rec_guard = zh_guard.get(tid)
+        if field_value(fields, "t") and rec_guard is not None:
+            rec_guard.pop("zh_deleted", None)
+        qid = tw[tid].get("reply_to")
+        if field_value(fields, "q") and isinstance(qid, str):
+            q_guard = zh_guard.get(qid)
+            if q_guard is not None:
+                q_guard.pop("qzh_deleted", None)
+
+    with TemporaryDirectory(prefix=".boot-check-", dir=data) as tmp:
+        check_root = Path(tmp)
+        shutil.copytree(base_stage, check_root / "lua_base")
+        for name, obj in (("tweets.json", tw), ("zh.json", zh)):
+            (check_root / name).write_text(
+                json.dumps(obj, ensure_ascii=False), encoding="utf-8"
+            )
+        ep_src = data / "ep_marks.json"
+        if ep_src.is_file():
+            shutil.copyfile(ep_src, check_root / "ep_marks.json")
+        build.main(check_root)
+        built_pairs_by_id: dict[str, list[tuple[str, list]]] = {}
+        built_rows: list[list] = []
+        for f in sorted((check_root / "lua").glob("*.lua")):
+            for fields, _ in parse_table(f.read_text(encoding="utf-8")):
+                built_rows.append(fields)
+                if row_tid := _row_tid(fields):
+                    built_pairs_by_id.setdefault(row_tid, []).append((f.stem, fields))
+    if losses := live_losses(online_rows, built_rows, zh_guard, tw):
+        raise ValueError(f"重建基线合并后无法保留线上月表内容：{losses[:3]}")
+
+    intents = receipts.load_intents(data)
+    intent_baselines = receipts.load_intent_baselines(data)
+    pending_doc_months = receipts.pending_docs(data)
+    intent_cache: dict[str, dict[str, list[list]]] = {}
+
+    def intent_baseline_intact(month: str) -> bool:
+        """确有当前 pending 与未完文档回执，且线上整表仍等于保存前已核基线。"""
+        if not has_pending or month not in pending_doc_months or month not in intents:
+            return False
+        baseline = intent_baselines.get(month)
+        online = online_tables.get(month)
+        return (
+            baseline is not None
+            and online is not None
+            and baseline.rstrip("\n") == online.rstrip("\n")
+        )
+
+    def intent_rows_for(month: str) -> dict[str, list[list]]:
+        if month not in intent_cache:
+            by_id: dict[str, list[list]] = {}
+            for row, _ in parse_table(intents[month]):
+                if row_tid := _row_tid(row):
+                    by_id.setdefault(row_tid, []).append(row)
+            intent_cache[month] = by_id
+        return intent_cache[month]
+
+    def intent_proves(
+        month: str, tid: str, field: str, value: str, src: str | None = None
+    ) -> bool:
+        return intent_baseline_intact(month) and any(
+            field_value(row, field) == value
+            and (src is None or field_value(row, "src") == src)
+            for row in intent_rows_for(month).get(tid, [])
+        )
+
+    for tid in sorted(raw_ids - base_ids):
+        pairs = built_pairs_by_id.get(tid, [])
+        if not pairs:
+            continue
+        online_list = online_by_id.get(tid, [])
+        if not online_list:
+            if tid in confirmed_ids or not (
+                (has_pending and tid in p_ids)
+                or any(
+                    intent_baseline_intact(m) and intent_rows_for(m).get(tid)
+                    for m, _ in pairs
+                )
+            ):
+                raise ValueError(
+                    f"线上月表缺少本地条目 {tid}，疑似人工删推；"
+                    "拒绝从本地缓存复活，请先核对线上或运行 pull_wiki"
+                )
+            continue
+
+        t_pairs = [(m, r) for m, r in pairs if field_value(r, "t")]
+        online_t = any(field_value(r, "t") for r in online_list)
+        if t_pairs and not online_t:
+            intent_ok = any(
+                intent_proves(m, tid, "t", field_value(r, "t"), field_value(r, "src"))
+                for m, r in t_pairs
+            )
+            _check_backfill_provenance(
+                f"{tid} zh",
+                tid in confirmed_t_ids,
+                tid in confirmed_ids,
+                intent_ok,
+            )
+        qid = tw.get(tid, {}).get("reply_to")
+        if isinstance(qid, str):
+            q_pairs = [(m, r) for m, r in pairs if field_value(r, "q")]
+            online_q = any(field_value(f, "q") for f in online_list)
+            if q_pairs and not online_q:
+                intent_ok = any(
+                    intent_proves(m, tid, "q", field_value(r, "q")) for m, r in q_pairs
+                )
+                _check_backfill_provenance(
+                    f"{qid} qzh",
+                    qid in confirmed_qids,
+                    tid in confirmed_ids,
+                    intent_ok,
+                )
+    return len(online_tables)
+
+
 def run() -> None:
     if (DATA / MOVE_JOURNAL).exists():
         raise ValueError("跨月迁移未完成，须先恢复原批次，不能将中间稿作为基线")
     DATA.mkdir(parents=True, exist_ok=True)
     _recover_or_cleanup()
+    # 提前校验本地源文件可读；在写暂存或发布前失败时保持原目录不动。
+    _load_local_dict(DATA / "tweets.json")
+    _load_local_dict(DATA / "zh.json")
+    receipts.load(DATA)
     base_stage = DATA / "lua_base.staging"
     live_stage = DATA / "lua_live.staging"
     for stage in (base_stage, live_stage):
@@ -228,32 +540,37 @@ def run() -> None:
             shutil.rmtree(stage)
         stage.mkdir(parents=True)
 
-    site = pywikibot.Site("zh", "re0")  # 只读，无需登录
-    now = datetime.now(UTC).astimezone(JST)
-    n = 0
-    for y in range(2010, now.year + 1):
-        for m in range(1, 13):
-            if (y, m) > (now.year, now.month):
-                break
-            name = f"{y}-{m:02d}"
-            p = pywikibot.Page(site, f"Module:NekoQuote/{name}")
-            if p.exists():
-                raw_text = p.text
-                if not isinstance(raw_text, str) or not raw_text.strip():
-                    raise ValueError(f"线上月表为空文本：{name}")
-                # MediaWiki 剥文件尾换行，构建器 emit 有——对齐到构建器约定，
-                # 保证 lua_live 与首建产物一致，并在写入暂存前严格解析。
-                text = raw_text if raw_text.endswith("\n") else raw_text + "\n"
-                parse_table(text)
-                (base_stage / f"{name}.lua").write_text(text, encoding="utf-8")
-                (live_stage / f"{name}.lua").write_text(text, encoding="utf-8")
-                n += 1
-    for name in ("tweets.json", "zh.json", "ep_marks.json"):
-        f = DATA / name
-        if not f.exists():
-            write_json(f, {})
-
-    _publish(base_stage, live_stage)
+    online_tables: dict[str, str] = {}
+    try:
+        site = pywikibot.Site("zh", "re0")  # 只读，无需登录
+        now = datetime.now(UTC).astimezone(JST)
+        for y in range(2010, now.year + 1):
+            for m in range(1, 13):
+                if (y, m) > (now.year, now.month):
+                    break
+                name = f"{y}-{m:02d}"
+                p = pywikibot.Page(site, f"Module:NekoQuote/{name}")
+                if p.exists():
+                    raw_text = p.text
+                    if not isinstance(raw_text, str) or not raw_text.strip():
+                        raise ValueError(f"线上月表为空文本：{name}")
+                    # MediaWiki 剥文件尾换行，构建器 emit 有——对齐到构建器约定，
+                    # 保证 lua_live 与首建产物一致，并在写入暂存前严格解析。
+                    text = raw_text if raw_text.endswith("\n") else raw_text + "\n"
+                    parse_table(text)
+                    online_tables[name] = text
+                    (live_stage / f"{name}.lua").write_text(text, encoding="utf-8")
+        n = _prepare_incremental_baseline(DATA, base_stage, online_tables)
+        for name in ("tweets.json", "zh.json", "ep_marks.json"):
+            f = DATA / name
+            if not f.exists():
+                write_json(f, {})
+        _publish(base_stage, live_stage)
+    except Exception:
+        for stage in (base_stage, live_stage):
+            if stage.exists():
+                shutil.rmtree(stage, ignore_errors=True)
+        raise
     print(f"bootstrap：从 wiki 重建 {n} 张月表基线 ✓")
 
 
