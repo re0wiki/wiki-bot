@@ -11,6 +11,7 @@ import shutil
 import sys
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import wikitextparser as wtp
@@ -23,6 +24,7 @@ from . import DATA, bootstrap, build, migrations, receipts, verify_rt
 from .lua_table import field_value, parse_table
 from .publication import publish
 from .pull_wiki import question_id, rule_only_tq_replay
+from .rule_recovery import apply_row_changes, only_tq_changes
 from .state import stage_lock, write_json
 
 
@@ -125,9 +127,7 @@ def _align_raw_translations(changes, base_keys, tw, zh) -> bool:
 
 
 def _align_rule_drift(data: Path, month: str, online: str, baseline: str) -> bool:
-    """仅合并从已确认快照可重放的译名差异。部署确认前不推进 lua_live。"""
-    if not rule_only_tq_replay(baseline, online):
-        return False
+    """合并调用方已独立回读且确认可整表重放的译名差异，不推进 lua_live。"""
     changes = {
         tuple(old): new
         for (old, _), (new, _) in zip(
@@ -171,13 +171,22 @@ def _align_rule_drift(data: Path, month: str, online: str, baseline: str) -> boo
 
 
 def _deploy_month(
-    site, month: str, confirmed: str | None = None, *, transfer: str | None = None
+    site,
+    month: str,
+    confirmed: str | None = None,
+    *,
+    transfer: str | None = None,
+    rule_base: str | None = None,
+    final_text: str | None = None,
 ) -> bool:
     live = DATA / "lua_live" / f"{month}.lua"
     title = f"Module:NekoQuote/{month}"
     p = pywikibot.Page(site, title)
     online = p.text
     p_exists = p.exists()
+    intents = receipts.load_intents(DATA)
+    pending_docs = receipts.pending_docs(DATA)
+    authorized_intent = intents.get(month) if month in pending_docs else None
     if not p_exists and (live.exists() or confirmed is not None):
         print(
             f"  {month} 线上月表已不存在但有部署基线（疑似人工删页）；不自动重建，中止",
@@ -185,48 +194,123 @@ def _deploy_month(
         )
         return False
     content = (DATA / "lua" / f"{month}.lua").read_text(encoding="utf-8")
+    local_content = content
+    # 线上已是迁移终稿或其纯规则归一（含二次中断后的归一回执现场）时，不再因
+    # 阶段循环把临时副本或未归一本地稿写回；直接走下方回读与回执确认。
+    final_online = (
+        final_text is not None
+        and p_exists
+        and (
+            same_wiki_text(online, final_text)
+            or rule_only_tq_replay(final_text, online)
+        )
+    )
+    if final_online:
+        content = online
     # 迁移已进入撤旧阶段时，不因最后一次回执丢失而倒退到中间稿。
     if (
-        transfer is not None
+        not final_online
+        and transfer is not None
         and not same_wiki_text(online, content)
         and (confirmed is None or not same_wiki_text(confirmed, content))
     ):
         content = transfer
+    needs_save = not same_wiki_text(online, content)
     if (
-        p_exists
-        and (live.exists() or confirmed is not None)
-        and not same_wiki_text(online, content)
+        not final_online
+        and needs_save
+        and p_exists
+        and (live.exists() or confirmed is not None or authorized_intent is not None)
     ):
-        # /doc 未确认时，已回读月表才是最新基线；不可把人工回退认成旧快照未变。
-        baseline = (
-            confirmed if confirmed is not None else live.read_text(encoding="utf-8")
-        )
-        if not same_wiki_text(online, baseline):
-            if transfer is not None:
+        live_text = live.read_text(encoding="utf-8") if live.exists() else None
+        base_ref = confirmed if confirmed is not None else live_text
+        unchanged_from_base = base_ref is not None and same_wiki_text(online, base_ref)
+        if transfer is not None:
+            # 跨月阶段稿：线上已是本阶段目标稿的整表规则重放时，保留线上归一稿
+            # 而不写回旧译名；成员完全相等的证据仅来自 rule_only_tq_replay。
+            if rule_only_tq_replay(content, online):
+                content = online
+                needs_save = False
+                print(
+                    f"  {month} 线上为本阶段稿的 fix:translation 归一结果，保留并继续确认",
+                    flush=True,
+                )
+            elif rule_base is not None and rule_only_tq_replay(rule_base, online):
+                # 中间副本稿已被归一且线上含待撤出的副本外条目：撤旧稿仍须并入归一。
+                changes = only_tq_changes(rule_base, online)
+                merged = (
+                    apply_row_changes(content, changes) if changes is not None else None
+                )
+                if merged is None:
+                    print(f"  {month} 跨月迁移归一合并失败，中止", flush=True)
+                    return False
+                content = merged
+                needs_save = not same_wiki_text(online, content)
+            elif unchanged_from_base:
+                # 正常迁移推进：线上仍是已确认回执或原基线，写本阶段目标稿。
+                pass
+            else:
                 print(f"  {month} 跨月迁移期间线上已变，请核对现场，中止", flush=True)
                 return False
-            if not _align_rule_drift(DATA, month, online, baseline):
+        elif not unchanged_from_base:
+            # 普通月：只把整表可重放且仅 t/q 变化的线上稿并入本地源数据。持久意图
+            # 仅证明曾提交的准确目标稿，不充当回执；本地另有改译时对齐会拒绝。
+            # 已有确切回执时只认回执自身的归一；持久意图存在时不拿本地后改稿冒充，
+            # 仅兼容无持久意图且有基线的旧 pending_docs 现场。
+            refs: list[str | None]
+            if confirmed is not None:
+                refs = [confirmed]
+            else:
+                refs = [authorized_intent, base_ref]
+                if (
+                    authorized_intent is None
+                    and month in pending_docs
+                    and base_ref is not None
+                ):
+                    refs.append(local_content)
+            aligned = False
+            for cand in dict.fromkeys(refs):
+                if cand is None or not rule_only_tq_replay(cand, online):
+                    continue
+                # 在持久化对本地译文和基线的改动前，再独立核实线上整表。
+                ok, back = _readback(site, title)
+                if not ok or not same_wiki_text(back, online):
+                    print(f"  {month} 归一稿回读时已变化，保留现场，中止", flush=True)
+                    return False
+                if _align_rule_drift(DATA, month, online, cand):
+                    content = (DATA / "lua" / f"{month}.lua").read_text(
+                        encoding="utf-8"
+                    )
+                    aligned = True
+                    print(f"  {month} 已合并 fix:translation 的 t/q 归一", flush=True)
+                    break
+            if not aligned:
                 print(
                     f"  {month} 线上内容与上次部署快照不一致；先运行 pull_wiki 合并，中止",
                     flush=True,
                 )
                 return False
-            content = (DATA / "lua" / f"{month}.lua").read_text(encoding="utf-8")
-            print(f"  {month} 已合并 fix:translation 的 t/q 归一", flush=True)
-    needs_save = not same_wiki_text(online, content)
+            needs_save = not same_wiki_text(online, content)
     if not needs_save:
         # 快照滞后导致的「假变更」：内容已与线上一致，省一次写请求；
         # /doc 仍需检查，覆盖上次月表成功而 /doc 失败的重试。
         print(f"  {month} ≡（与线上一致，仅快照滞后或已写入）", flush=True)
     else:
-        if p_exists and not live.exists() and confirmed is None:
+        if (
+            p_exists
+            and not live.exists()
+            and confirmed is None
+            and authorized_intent is None
+        ):
             print(
                 f"  {month} 线上页面已存在但无部署基线；人工核对后再部署，中止",
                 flush=True,
             )
             return False
-        # 意图先于请求持久化，即使已落账而月表回执缺失，pull 也不能漏掉 /doc。
+        # 意图先于请求持久化，即使已落账而月表回执缺失，pull 也不能漏掉 /doc；
+        # 同时记下本次送存的确切目标稿，供后续 fix:translation 插单时核验来源。
         receipts.require_doc(DATA, month)
+        receipts.record_intent(DATA, month, content)
         p.text = content
         t0 = time.perf_counter()
         try:
@@ -284,6 +368,90 @@ def _deploy_doc(site, month: str) -> bool:
     return True
 
 
+def _align_migrated_sources(
+    site, data: Path, plan: migrations.Plan
+) -> tuple[migrations.Plan, dict | None] | None:
+    """把已确认线上的纯 t/q 归一并入 zh.json/lua_base，并证明重建稿与线上逐字一致。
+
+    返回可一次原子提交的 ``(新计划, 新 zh.json)``；任何线上再变、署名/成员变化
+    或本地源数据独立改译导致无法对齐时都返回 None，不覆盖也不核销迁移记录。
+    """
+    online_texts: dict[str, str] = {}
+    recorded = receipts.load(data)
+    for month in plan.final:
+        ok, text = _readback(site, f"Module:NekoQuote/{month}")
+        # 收尾前独立重读必须仍等于本月部署时已核实的读回回执；不允许把窗口期内的
+        # 人工改文当成规则归一吸进本地源数据。
+        if not ok or month not in recorded or not same_wiki_text(text, recorded[month]):
+            return None
+        online_texts[month] = text.rstrip("\n")
+
+    if all(same_wiki_text(plan.final[m], online_texts[m]) for m in plan.final):
+        return plan, None
+
+    with tempfile.TemporaryDirectory(prefix=".move-align-", dir=data) as tmp:
+        stage = Path(tmp)
+        shutil.copytree(data / "lua_base", stage / "lua_base")
+        for file in ("tweets.json", "ep_marks.json"):
+            if (data / file).is_file():
+                shutil.copyfile(data / file, stage / file)
+        zh = json.loads((data / "zh.json").read_text(encoding="utf-8"))
+        tw = json.loads((stage / "tweets.json").read_text(encoding="utf-8"))
+
+        changes: dict[tuple, tuple] = {}
+        for month in plan.final:
+            part = only_tq_changes(plan.final[month], online_texts[month])
+            if part is None:
+                return None
+            for key, value in part.items():
+                if key in changes and changes[key] != value:
+                    return None
+                changes[key] = value
+
+        new_base: dict[str, str] = {}
+        base_keys: set[tuple] = set()
+        for month, text in plan.base.items():
+            rows = [fields for fields, _ in parse_table(text)]
+            base_keys.update(tuple(row) for row in rows)
+            new_base[month] = build.emit_table(
+                [{"fields": list(changes.get(tuple(row), row))} for row in rows]
+            )
+        for month, text in new_base.items():
+            (stage / "lua_base" / f"{month}.lua").write_text(text, encoding="utf-8")
+
+        if not _align_raw_translations(changes, base_keys, tw, zh):
+            return None
+        write_json(stage / "zh.json", zh)
+        build.main(stage)
+        rebuilt = {
+            month: (stage / "lua" / f"{month}.lua").read_text(encoding="utf-8")
+            for month in plan.final
+        }
+        if any(not same_wiki_text(rebuilt[m], online_texts[m]) for m in plan.final):
+            return None
+        before_rows = [
+            fields
+            for text in plan.before.values()
+            if text is not None
+            for fields, _ in parse_table(text)
+        ]
+        dst_rows = [
+            fields for text in rebuilt.values() for fields, _ in parse_table(text)
+        ]
+        # 非迁移月份不在 rebuilt 内，补入其余本地月表再核对已上线多重集。
+        move_months = set(plan.final)
+        dst_rows.extend(
+            fields
+            for path in (stage / "lua").glob("*.lua")
+            if path.stem not in move_months
+            for fields, _ in parse_table(path.read_text(encoding="utf-8"))
+        )
+        if verify_rt.live_losses(before_rows, dst_rows, zh, tw):
+            return None
+
+    return replace(plan, final=rebuilt, base=new_base), zh
+
+
 def _migrate(site, plan: migrations.Plan) -> bool:
     """先确认每个目标月，再撤下原月条目。回执保留到文档也已确认。"""
     if not migrations.path(DATA).exists():
@@ -296,20 +464,35 @@ def _migrate(site, plan: migrations.Plan) -> bool:
         plan.save(DATA)
     for month, text in plan.copies.items():
         if not _deploy_month(
-            site, month, receipts.load(DATA).get(month), transfer=text
+            site,
+            month,
+            receipts.load(DATA).get(month),
+            transfer=text,
+            rule_base=text,
+            final_text=plan.final.get(month),
         ):
             return False
     for month, text in plan.final.items():
         if plan.copies.get(month) == text:
             continue
         if not _deploy_month(
-            site, month, receipts.load(DATA).get(month), transfer=text
+            site,
+            month,
+            receipts.load(DATA).get(month),
+            transfer=text,
+            rule_base=plan.copies.get(month),
+            final_text=text,
         ):
             return False
     for month in plan.final:
         if not _deploy_doc(site, month):
             return False
-    plan.finish(DATA)
+    aligned = _align_migrated_sources(site, DATA, plan)
+    if aligned is None:
+        print("  跨月归一收尾核对未通过，保留迁移记录，中止", flush=True)
+        return False
+    final_plan, zh = aligned
+    final_plan.finish(DATA, zh=zh)
     for month in plan.final:
         receipts.discard(DATA, month)
     return True

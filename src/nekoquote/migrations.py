@@ -25,7 +25,7 @@ class Plan:
         # 两端均固定：进程重启后不得拿另一批稿解释暂时的重复条目。
         write_json(path(data), {"before": self.before, "final": self.final})
 
-    def finish(self, data: Path) -> None:
+    def finish(self, data: Path, *, zh: dict | None = None) -> None:
         """所有月表及文档确认后按新归属提交。raw 仍由原文库驱动。"""
         with TemporaryDirectory(prefix=".move-", dir=data) as tmp:
             stage = Path(tmp)
@@ -33,13 +33,17 @@ class Plan:
                 shutil.copytree(data / name, stage / name)
                 for month, text in texts.items():
                     (stage / name / f"{month}.lua").write_text(text, encoding="utf-8")
+            targets = ["lua_base", "lua_live", "lua_base.complete"]
+            if (data / "lua").is_dir():
+                shutil.copytree(data / "lua", stage / "lua")
+                for month, text in self.final.items():
+                    (stage / "lua" / f"{month}.lua").write_text(text, encoding="utf-8")
+                targets.append("lua")
+            if zh is not None:
+                write_json(stage / "zh.json", zh)
+                targets.append("zh.json")
             bootstrap.write_complete(stage / "lua_base", stage / "lua_base.complete")
-            publish(
-                data,
-                stage,
-                ("lua_base", "lua_live", "lua_base.complete"),
-                finish_move=True,
-            )
+            publish(data, stage, tuple(targets), finish_move=True)
 
 
 def path(data: Path) -> Path:
@@ -102,10 +106,23 @@ def prepare(data: Path, buckets, tables, snapshots) -> tuple[Plan | None, dict]:
     plan = _plan(buckets, before, tables)
     if not plan or saved != {"before": plan.before, "final": plan.final}:
         raise ValueError("跨月迁移未完成且输入已变，请先核对原批次")
+    from .pull_wiki import rule_only_tq_replay
+
     for month, original in plan.before.items():
-        allowed = {original, plan.final[month].rstrip("\n")}
+        stages = [plan.final[month].rstrip("\n")]
+        allowed = {original, *stages}
         if month in plan.copies:
-            allowed.add(plan.copies[month].rstrip("\n"))
-        if current.get(month) not in allowed:
-            raise ValueError(f"{month} 未确认的跨月迁移变动")
+            stage = plan.copies[month].rstrip("\n")
+            allowed.add(stage)
+            stages.append(stage)
+        value = current.get(month)
+        if value in allowed:
+            continue
+        # 已读回并落盘的阶段稿回执可能已被常驻 fix:translation 纯归一；只放行
+        # 整表等于阶段稿规则重放的文本，非纯规则/人工混入一律拒绝。
+        if value is not None and any(
+            rule_only_tq_replay(stage, value) for stage in stages
+        ):
+            continue
+        raise ValueError(f"{month} 未确认的跨月迁移变动")
     return plan, before

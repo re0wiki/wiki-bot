@@ -252,6 +252,8 @@ def _is_raw_incremental(
 def _stage_pages(stage, pages, zh, tw, confirmed=None, local_only=None):
     """只改临时基线及内存记录。不能把人工增改的正文记到旧模型名下。"""
     confirmed = confirmed or {}
+    intents = receipts.load_intents(DATA)
+    pending_docs = receipts.pending_docs(DATA)
     base = stage / "lua_base"
     original_ids = build.base_status_ids(stage)
     online_pages = {}
@@ -281,6 +283,13 @@ def _stage_pages(stage, pages, zh, tw, confirmed=None, local_only=None):
                     rule_month = live_text is not None and rule_only_tq_replay(
                         live_text, online
                     )
+                    if (
+                        not rule_month
+                        and month not in confirmed
+                        and month in pending_docs
+                        and month in intents
+                    ):
+                        rule_month = rule_only_tq_replay(intents[month], online)
                 if not rule_month:
                     raise ValueError(
                         f"{month} {tid} 人工新增或改写译文无法沿用模型署名，请核实来源"

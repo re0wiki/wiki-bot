@@ -41,13 +41,16 @@ def load(data: Path) -> dict[str, str]:
     p = path(data)
     if not p.exists():
         return {}
-    raw = json.loads(p.read_text(encoding="utf-8"))
+    return _parse_months(json.loads(p.read_text(encoding="utf-8")), "月表确认回执")
+
+
+def _parse_months(raw, label: str) -> dict[str, str]:
     if (
         not isinstance(raw, dict)
         or raw.get("version") != 1
         or not isinstance(raw.get("months"), dict)
     ):
-        raise ValueError("月表确认回执格式无效")
+        raise ValueError(f"{label}格式无效")
     months = raw["months"]
     for month, text in months.items():
         if (
@@ -55,8 +58,90 @@ def load(data: Path) -> dict[str, str]:
             or not MONTH_RE.fullmatch(month)
             or not isinstance(text, str)
         ):
-            raise ValueError("月表确认回执月份或正文无效")
+            raise ValueError(f"{label}月份或正文无效")
     return dict(months)
+
+
+def intent_path(data: Path) -> Path:
+    return Path(data) / "deploy_intents.json"
+
+
+def load_intents(data: Path) -> dict[str, str]:
+    """返回 ``{月份: 保存前持久化的目标稿}``；不是已读回回执。"""
+    months, _ = _read_intents(data)
+    return months
+
+
+def _read_intents(data: Path) -> tuple[dict[str, str], dict[str, str | None]]:
+    p = intent_path(data)
+    if not p.exists():
+        return {}, {}
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    months = _parse_months(raw, "月表部署意图")
+    raw_base = raw.get("baselines", {})
+    if not isinstance(raw_base, dict):
+        raise TypeError("月表部署意图基线证据无效")
+    baselines: dict[str, str | None] = {}
+    for month, base_text in raw_base.items():
+        if (
+            not isinstance(month, str)
+            or not MONTH_RE.fullmatch(month)
+            or (base_text is not None and not isinstance(base_text, str))
+        ):
+            raise ValueError("月表部署意图基线证据无效")
+        if month in months:
+            baselines[month] = base_text
+    return months, baselines
+
+
+def load_intent_baselines(data: Path) -> dict[str, str | None]:
+    """返回意图记录时该月事前已核基线（回执优先，否则 lua_live）；``None`` 表示原无此页。"""
+    _, baselines = _read_intents(data)
+    return baselines
+
+
+def _write_intents(
+    data: Path, months: dict[str, str], baselines: dict[str, str | None]
+) -> None:
+    payload: dict = {"version": 1, "months": months}
+    kept_base = {m: b for m, b in baselines.items() if m in months}
+    if kept_base:
+        payload["baselines"] = kept_base
+    write_json(intent_path(data), payload)
+
+
+def _confirmed_baseline(data: Path, month: str) -> str | None:
+    receipt_text = load(data).get(month)
+    if receipt_text is not None:
+        return receipt_text
+    live = Path(data) / "lua_live" / f"{month}.lua"
+    if live.is_file():
+        return live.read_text(encoding="utf-8")
+    return None
+
+
+def record_intent(data: Path, month: str, text: str) -> None:
+    if not isinstance(month, str) or not MONTH_RE.fullmatch(month):
+        raise ValueError("月表部署意图月份无效")
+    intents, baselines = _read_intents(data)
+    intents[month] = text
+    baselines[month] = _confirmed_baseline(data, month)
+    _write_intents(data, intents, baselines)
+
+
+def discard_intent(data: Path, month: str) -> None:
+    p = intent_path(data)
+    if not p.exists():
+        return
+    intents, baselines = _read_intents(data)
+    if month not in intents and month not in baselines:
+        return
+    intents.pop(month, None)
+    baselines.pop(month, None)
+    if intents:
+        _write_intents(data, intents, baselines)
+    else:
+        p.unlink()
 
 
 def record(data: Path, month: str, text: str) -> None:
@@ -79,3 +164,4 @@ def discard(data: Path, month: str) -> None:
     pending = pending_docs(data)
     if month in pending:
         write_json(data / "pending_docs.json", sorted(pending - {month}))
+    discard_intent(data, month)
