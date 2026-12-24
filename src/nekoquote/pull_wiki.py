@@ -297,14 +297,16 @@ def _stage_pages(stage, pages, zh, tw, confirmed=None, local_only=None):
     return online_pages, n_zh, n_tw, n_base
 
 
-def _snapshot_ids(directory: Path) -> set[str]:
-    ids: set[str] = set()
-    if not directory.is_dir():
-        return ids
-    for f in directory.glob("*.lua"):
-        for fields, _ in parse_table(f.read_text(encoding="utf-8")):
-            ids.update(STATUS_RE.findall(field_value(fields, "src")))
-    return ids
+def _snapshot_rows(directory: Path):
+    for path in directory.glob("*.lua"):
+        for fields, _ in parse_table(path.read_text(encoding="utf-8")):
+            yield fields
+
+
+def _status_ids(rows) -> set[str]:
+    return {
+        tid for fields in rows for tid in STATUS_RE.findall(field_value(fields, "src"))
+    }
 
 
 def _matches_raw_month(month, online, generated, zh, tw, confirmed) -> bool:
@@ -343,65 +345,36 @@ def _matches_raw_month(month, online, generated, zh, tw, confirmed) -> bool:
     return build.emit_table(cleaned) == generated
 
 
-def _replay(stage, pages):
-    zh = json.loads((DATA / "zh.json").read_text(encoding="utf-8"))
-    tw = json.loads((DATA / "tweets.json").read_text(encoding="utf-8"))
-    base_months = {p.stem for p in (DATA / "lua_base").glob("*.lua")}
-    shutil.copytree(DATA / "lua_base", stage / "lua_base")
-    if (DATA / "ep_marks.json").exists():
-        shutil.copyfile(DATA / "ep_marks.json", stage / "ep_marks.json")
-    confirmed_receipts = receipts.load(DATA)
-    local_only: set[tuple[str, str]] = set()
-    online, n_zh, n_tw, n_base = _stage_pages(
-        stage, pages, zh, tw, confirmed=confirmed_receipts, local_only=local_only
-    )
-    if not online:
-        raise ValueError("未取得月表")
+def _unpublished_ids(tw, online_rows, confirmed_receipts) -> set[str]:
+    """线上缺失的本地 raw 必须有待发记录，且不能已在快照或回执中出现。"""
     # 不能用本次刚吸收的 raw 项反证旧库完整；逐条以线上 src 为准。
-    # 仅豁免确证 pending 标记中列出、属本地长月 raw 且未进入已确认 lua_live 的未发 ID；
-    # 空标记/{} 或已在 lua_live 上线的条目一律不豁免。
     local = {tid for tid, rec in tw.items() if rec.get("author") == "nezumiironyanko"}
-    ids = {
-        tid
-        for text in online.values()
-        for fields, _ in parse_table(text)
-        for tid in STATUS_RE.findall(field_value(fields, "src"))
-    }
+    ids = _status_ids(online_rows)
     confirmed_pending = pending_ids(DATA / PENDING.name)
     candidates = confirmed_pending & local
-    live_ids = _snapshot_ids(DATA / "lua_live") if candidates else set()
+    live_ids = _status_ids(_snapshot_rows(DATA / "lua_live")) if candidates else set()
     for text in confirmed_receipts.values():
-        for fields, _ in parse_table(text):
-            live_ids.update(STATUS_RE.findall(field_value(fields, "src")))
+        live_ids.update(_status_ids(fields for fields, _ in parse_table(text)))
     unpub_missing = (candidates - live_ids) - ids
     if missing := local - ids - unpub_missing:
         raise ValueError(f"wiki 月表缺少本地 raw 条目：{sorted(missing)[:10]}")
+    return unpub_missing
 
-    online_t_tids: set[str] = set()
-    online_q_qids: set[str] = set()
-    online_rows: list[list] = []
-    for text in online.values():
-        for fields, _ in parse_table(text):
-            online_rows.append(fields)
-            tid_match = STATUS_RE.search(field_value(fields, "src"))
-            if field_value(fields, "t") and tid_match:
-                online_t_tids.add(tid_match.group(1))
-            qid = (
-                question_id(tid_match.group(1), tw)
-                if tid_match and tid_match.group(1) in tw
-                else None
-            )
-            if field_value(fields, "q") and qid:
-                online_q_qids.add(qid)
 
-    # 本地尚未上线过的补译不属于线上人工清空：先按不含这些补译的 zh 验证线上稿，
-    # 再用完整 zh/tw 重建，把补译和未发 pending 一并并入本地月表。
-    strip_fields = {
-        (owner, key)
-        for owner, key in local_only
-        if (key == "zh" and owner not in online_t_tids)
-        or (key == "qzh" and owner not in online_q_qids)
-    }
+def _replay_translations(zh, tw, online_rows, local_only):
+    """验证线上稿时暂不带入待发补译；跨条目共享的提问译文须检查所有月份。"""
+    published = set()
+    for fields in online_rows:
+        match = STATUS_RE.search(field_value(fields, "src"))
+        if not match:
+            continue
+        tid = match[1]
+        if field_value(fields, "t"):
+            published.add((tid, "zh"))
+        if field_value(fields, "q") and tid in tw and (qid := question_id(tid, tw)):
+            published.add((qid, "qzh"))
+
+    strip_fields = local_only - published
     zh_online = copy.deepcopy(zh)
     for owner, key in strip_fields:
         rec = zh_online.get(owner)
@@ -412,12 +385,12 @@ def _replay(stage, pages):
                 rec.pop("model", None)
             if not rec:
                 zh_online.pop(owner, None)
+    return zh_online, bool(strip_fields)
 
-    # 先验证已上线部分。只在确有未发条目或待发补译时才需要第二次构建。
-    published = {k: v for k, v in tw.items() if k not in unpub_missing}
-    write_json(stage / "zh.json", zh_online)
-    write_json(stage / "tweets.json", published)
-    build.main(stage)
+
+def _check_online_months(stage, online, zh_online, tw, confirmed_receipts) -> None:
+    """核对已上线部分逐月可重放，且不丢失已确认的月份。"""
+    base_months = {p.stem for p in (DATA / "lua_base").glob("*.lua")}
     generated = {
         p.stem: p.read_text(encoding="utf-8") for p in (stage / "lua").glob("*.lua")
     }
@@ -439,18 +412,40 @@ def _replay(stage, pages):
     if different or missing_live:
         raise ValueError(f"月份缺失或无法逐字重放：{sorted(different | missing_live)}")
 
+
+def _replay(stage, pages):
+    zh = json.loads((DATA / "zh.json").read_text(encoding="utf-8"))
+    tw = json.loads((DATA / "tweets.json").read_text(encoding="utf-8"))
+    shutil.copytree(DATA / "lua_base", stage / "lua_base")
+    if (DATA / "ep_marks.json").exists():
+        shutil.copyfile(DATA / "ep_marks.json", stage / "ep_marks.json")
+    confirmed_receipts = receipts.load(DATA)
+    local_only: set[tuple[str, str]] = set()
+    online, n_zh, n_tw, n_base = _stage_pages(
+        stage, pages, zh, tw, confirmed=confirmed_receipts, local_only=local_only
+    )
+    if not online:
+        raise ValueError("未取得月表")
+    online_rows = [
+        fields for text in online.values() for fields, _ in parse_table(text)
+    ]
+    unpub_missing = _unpublished_ids(tw, online_rows, confirmed_receipts)
+    zh_online, has_backfills = _replay_translations(zh, tw, online_rows, local_only)
+
+    # 先验证已上线部分。只在确有未发条目或待发补译时才需要第二次构建。
+    published = {k: v for k, v in tw.items() if k not in unpub_missing}
+    write_json(stage / "zh.json", zh_online)
+    write_json(stage / "tweets.json", published)
+    build.main(stage)
+    _check_online_months(stage, online, zh_online, tw, confirmed_receipts)
+
     write_json(stage / "zh.json", zh)
     write_json(stage / "tweets.json", tw)
-    if unpub_missing or strip_fields:
+    if unpub_missing or has_backfills:
         build.main(stage)
-        rebuilt = _snapshot_ids(stage / "lua")
-        if not unpub_missing <= rebuilt:
+        merged_rows = list(_snapshot_rows(stage / "lua"))
+        if not unpub_missing <= _status_ids(merged_rows):
             raise ValueError("待部署条目未能完整合并到月表")
-        merged_rows = [
-            fields
-            for p in (stage / "lua").glob("*.lua")
-            for fields, _ in parse_table(p.read_text(encoding="utf-8"))
-        ]
         if losses := live_losses(online_rows, merged_rows, zh, tw):
             raise ValueError(f"合并待发数据后线上内容未完整保留：{losses[:3]}")
 

@@ -1659,6 +1659,43 @@ def _verify_wip_edit(slug, meta, rev, *, stamp):
     return "收尾", "核验通过"
 
 
+def _pending_publish_action(slug, meta, revs):
+    """核对未决写入；再发未落账时返回 None，继续核验已确认的上一稿。"""
+    rev = revs[0]
+    base = meta["pending_publish"].get("base_revid")
+    if meta.get("published") and rev.get("revid") == meta["published"].get("revid"):
+        meta.pop("pending_publish")
+        save_json(WORK / f"{slug}.meta.json", meta)
+        return None
+    if rev.get("revid") == meta.get("zh_revid") or (
+        isinstance(base, int) and rev.get("revid") == base
+    ):
+        return "丢弃", "待确认写入未落账（仍为基线修订），按最新状态重备"
+    matched = _match_pending_publish(meta, revs)
+    if matched is None:
+        # 线上已偏离基线但近期修订未匹配未决稿：状态不明，不按最后一条摘要推断未发布。
+        return (
+            "隔离",
+            "存在未确认发布写入记录，线上修订未能确认本稿（可能写后又有编辑），保留现场",
+        )
+    raw = matched["slots"]["main"]["content"]
+    meta["published"] = {
+        "revid": matched["revid"],
+        "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+    }
+    meta.pop("pending_publish", None)
+    save_json(WORK / f"{slug}.meta.json", meta)
+    if matched["revid"] == rev["revid"]:
+        return _verify_wip_edit(slug, meta, rev, stamp=False)
+    return (
+        "隔离",
+        (
+            f"未决发布稿已确认落账（revid {matched['revid']}），但其后又有新修订"
+            f"（最新 revid {rev['revid']}），保留现场核对"
+        ),
+    )
+
+
 def _wip_action(slug, meta, page):
     """未发布的旧备料可丢弃；已发布或有未决写入的稿件无法核对则保留现场。"""
     published = bool(meta.get("published"))
@@ -1670,42 +1707,11 @@ def _wip_action(slug, meta, page):
     revs = page.get("revisions")
     if not revs:
         raise RuntimeError(f"wip 页面缺修订记录：{meta['title']}")
+    if pending:
+        action = _pending_publish_action(slug, meta, revs)
+        if action is not None:
+            return action
     rev = revs[0]
-    if pending:
-        base = meta["pending_publish"].get("base_revid")
-        if meta.get("published") and rev.get("revid") == meta["published"].get("revid"):
-            # 再发未落账：线上仍是已确认的上次发布稿，撤回未决标记后按常规已发布核验。
-            meta.pop("pending_publish", None)
-            save_json(WORK / f"{slug}.meta.json", meta)
-            pending = False
-        elif rev.get("revid") == meta.get("zh_revid") or (
-            isinstance(base, int) and rev.get("revid") == base
-        ):
-            return "丢弃", "待确认写入未落账（仍为基线修订），按最新状态重备"
-    if pending:
-        matched = _match_pending_publish(meta, revs)
-        if matched is not None:
-            raw = matched["slots"]["main"]["content"]
-            meta["published"] = {
-                "revid": matched["revid"],
-                "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
-            }
-            meta.pop("pending_publish", None)
-            save_json(WORK / f"{slug}.meta.json", meta)
-            if matched["revid"] == rev["revid"]:
-                return _verify_wip_edit(slug, meta, rev, stamp=False)
-            return (
-                "隔离",
-                (
-                    f"未决发布稿已确认落账（revid {matched['revid']}），但其后又有新修订"
-                    f"（最新 revid {rev['revid']}），保留现场核对"
-                ),
-            )
-        # 线上已偏离基线但近期修订未匹配未决稿：状态不明，不按最后一条摘要推断未发布。
-        return (
-            "隔离",
-            "存在未确认发布写入记录，线上修订未能确认本稿（可能写后又有编辑），保留现场",
-        )
     if rev["revid"] == meta["zh_revid"] and not published:
         return "丢弃", "agent 未编辑成，按最新状态重备"
     if rev.get("user") != BOT:

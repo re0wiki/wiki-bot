@@ -87,13 +87,45 @@ def _write_text_atomic(path: Path, text: str) -> None:
             os.unlink(tmp)
 
 
-def main(outdir: str | Path | None = None, *, site=None) -> dict:
-    from src.atomic_json import write_json
-    from src.wiki_read import page_text, read_namespace
+def _write_module_files(
+    target_dir: Path, modules: dict[str, str], old: dict[str, Path], created: list[Path]
+) -> dict[str, str]:
+    """复用相同内容，另存变更版；逐个登记新文件供清单提交失败时回滚。"""
+    filenames = snapshot_filenames(modules)
+    old_keys = {name.casefold() for name in old}
+    reserved = {name.casefold() for name in filenames.values()}
+    used = old_keys | reserved
+    for short, name in filenames.items():
+        text = modules[short]
+        # 不在原位覆盖：清单切换前即使进程消失，读者拿到的仍是完整旧批次。
+        # 变更版已有且内容相同则复用，避免相同输入反复换名。
+        stem = name[:-4]
+        version = f"{stem}-{_filename_suffix(text)}.lua"
+        if name in old and old[name].read_text(encoding="utf-8") == text:
+            continue
+        if (
+            version in old
+            and version.casefold() not in reserved
+            and old[version].read_text(encoding="utf-8") == text
+        ):
+            filenames[short] = version
+            reserved.add(version.casefold())
+            continue
+        if name.casefold() in old_keys:
+            suffix = 2
+            while version.casefold() in used:
+                version = f"{stem}-{suffix}.lua"
+                suffix += 1
+            name = filenames[short] = version
+            used.add(name.casefold())
+        path = target_dir / name
+        created.append(path)
+        _write_text_atomic(path, text)
+    return filenames
 
-    target_dir = Path(OUT_DIR if outdir is None else outdir)
-    if site is None:
-        site = pywikibot.Site("zh", "re0")
+
+def _read_modules(site) -> tuple[dict[str, str], list[str]]:
+    from src.wiki_read import page_text, read_namespace
 
     pages = read_namespace(site, NAMESPACE)
     modules: dict[str, str] = {}
@@ -106,43 +138,24 @@ def main(outdir: str | Path | None = None, *, site=None) -> dict:
             excluded_doc.append(short)
             continue
         modules[short] = text
+    return modules, excluded_doc
+
+
+def main(outdir: str | Path | None = None, *, site=None) -> dict:
+    from src.atomic_json import write_json
+
+    target_dir = Path(OUT_DIR if outdir is None else outdir)
+    if site is None:
+        site = pywikibot.Site("zh", "re0")
+    modules, excluded_doc = _read_modules(site)
 
     target_dir.mkdir(parents=True, exist_ok=True)
-    filenames = snapshot_filenames(modules)
     old = {p.name: p for p in target_dir.glob("*.lua") if p.is_file()}
-    old_keys = {name.casefold() for name in old}
-    reserved = {name.casefold() for name in filenames.values()}
-    used = old_keys | reserved
     manifest_path = target_dir / MANIFEST_NAME
     previous = manifest_path.read_bytes() if manifest_path.exists() else None
     created = []
     try:
-        for short, name in filenames.items():
-            text = modules[short]
-            # 不在原位覆盖：清单切换前即使进程消失，读者拿到的仍是完整旧批次。
-            # 变更版已有且内容相同则复用，避免相同输入反复换名。
-            stem = name[:-4]
-            version = f"{stem}-{_filename_suffix(text)}.lua"
-            if name in old and old[name].read_text(encoding="utf-8") == text:
-                continue
-            if (
-                version in old
-                and version.casefold() not in reserved
-                and old[version].read_text(encoding="utf-8") == text
-            ):
-                filenames[short] = version
-                reserved.add(version.casefold())
-                continue
-            if name.casefold() in old_keys:
-                suffix = 2
-                while version.casefold() in used:
-                    version = f"{stem}-{suffix}.lua"
-                    suffix += 1
-                name = filenames[short] = version
-                used.add(name.casefold())
-            path = target_dir / name
-            created.append(path)
-            _write_text_atomic(path, text)
+        filenames = _write_module_files(target_dir, modules, old, created)
         manifest = {
             "count": len(filenames),
             "modules": dict(sorted(filenames.items())),

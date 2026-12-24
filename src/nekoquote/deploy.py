@@ -99,6 +99,28 @@ def _changed_months() -> list[str]:
     return changed
 
 
+def _align_raw_translations(changes, base_keys, tw, zh) -> bool:
+    """只更新不在基线中的 raw 译文；不覆盖本地另改的值。"""
+    for key, fields in changes.items():
+        if key in base_keys or tuple(fields) in base_keys:
+            continue
+        match = build.STATUS_RE.search(field_value(fields, "src"))
+        if not match or match[1] not in tw:
+            return False
+        tid = match[1]
+        for name, owner, attr in (
+            ("t", tid, "zh"),
+            ("q", question_id(tid, tw), "qzh"),
+        ):
+            old, new = field_value(key, name), field_value(fields, name)
+            if old == new:
+                continue
+            if not owner or not new or zh.get(owner, {}).get(attr) not in (old, new):
+                return False
+            zh[owner][attr] = new
+    return True
+
+
 def _align_rule_drift(data: Path, month: str, online: str, baseline: str) -> bool:
     """仅合并从已确认快照可重放的译名差异。部署确认前不推进 lua_live。"""
     if not rule_only_tq_replay(baseline, online):
@@ -132,27 +154,8 @@ def _align_rule_drift(data: Path, month: str, online: str, baseline: str) -> boo
         if base_keys.intersection(changes):
             updated = [{"fields": changes.get(tuple(row), row)} for row in base_entries]
             base.write_text(build.emit_table(updated), encoding="utf-8")
-        for key, fields in changes.items():
-            if key in base_keys or tuple(fields) in base_keys:
-                continue
-            match = build.STATUS_RE.search(field_value(fields, "src"))
-            if not match or match[1] not in tw:
-                return False
-            tid = match[1]
-            for name, owner, attr in (
-                ("t", tid, "zh"),
-                ("q", question_id(tid, tw), "qzh"),
-            ):
-                old, new = field_value(key, name), field_value(fields, name)
-                if old == new:
-                    continue
-                if (
-                    not owner
-                    or not new
-                    or zh.get(owner, {}).get(attr) not in (old, new)
-                ):
-                    return False  # 不覆盖本地另改的译文
-                zh[owner][attr] = new
+        if not _align_raw_translations(changes, base_keys, tw, zh):
+            return False
         write_json(stage / "zh.json", zh)
         build.main(stage)
         if verify_rt.main(stage):

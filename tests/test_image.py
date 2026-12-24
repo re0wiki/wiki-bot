@@ -597,6 +597,46 @@ class FakeWikiSite:
     def add_youtube_video(self, name, video_id, ts="2026-01-01T00:00:00Z"):
         self.add_image(name, YT["mime"], ts=ts, video_id=video_id)
 
+    def _file_info_page(self, bare):
+        if bare not in self.images:
+            return {"title": f"File:{bare}", "missing": True}
+        info = self.images[bare]
+        ts = info.get("ts", info.get("timestamp"))
+        raw = self.files.get(bare)
+        if isinstance(raw, tuple):
+            raw = raw[0]
+        if not isinstance(raw, bytes):
+            raw = f"{bare}:{ts}".encode()
+        sha1 = hashlib.sha1(raw, usedforsecurity=False).hexdigest()
+        return {
+            "title": f"File:{bare}",
+            "imageinfo": [{"timestamp": ts, "sha1": sha1}],
+        }
+
+    def _imageinfo(self, kwargs):
+        iiprop = kwargs.get("iiprop", "")
+        file_info = "sha1" in iiprop or "timestamp" in iiprop
+        if file_info:
+            self.imageinfo_queries.append(kwargs)
+            if self.imageinfo_error is not None:
+                raise self.imageinfo_error
+        pages = []
+        for full in kwargs.get("titles", "").split("|"):
+            if not full:
+                continue
+            bare = full.split(":", 1)[1]
+            if file_info:
+                pages.append(self._file_info_page(bare))
+                continue
+            val = self.video_ids.get(bare)
+            if isinstance(val, dict):
+                pages.append(val)
+            elif isinstance(val, str):
+                pages.append(video_info_page(bare, val))
+            else:
+                pages.append({"title": f"File:{bare}", "missing": True})
+        return {"query": {"pages": pages}}
+
     def simple_request(self, **kwargs):
         site = self
 
@@ -619,47 +659,7 @@ class FakeWikiSite:
                     token = site.csrf_tokens[idx]
                     return {"query": {"tokens": {"csrftoken": token}}}
                 if kwargs.get("prop") == "imageinfo":
-                    iiprop = kwargs.get("iiprop", "")
-                    if "sha1" in iiprop or "timestamp" in iiprop:
-                        site.imageinfo_queries.append(kwargs)
-                        if site.imageinfo_error is not None:
-                            raise site.imageinfo_error
-                    pages = []
-                    for full in kwargs.get("titles", "").split("|"):
-                        if not full:
-                            continue
-                        bare = full.split(":", 1)[1]
-                        if "sha1" in iiprop or "timestamp" in iiprop:
-                            if bare not in site.images:
-                                pages.append({"title": f"File:{bare}", "missing": True})
-                                continue
-                            info = site.images[bare]
-                            ts = info.get("ts", info.get("timestamp"))
-                            raw = site.files.get(bare)
-                            if isinstance(raw, tuple):
-                                raw = raw[0]
-                            sha1 = (
-                                hashlib.sha1(raw, usedforsecurity=False).hexdigest()
-                                if isinstance(raw, bytes)
-                                else hashlib.sha1(
-                                    f"{bare}:{ts}".encode(), usedforsecurity=False
-                                ).hexdigest()
-                            )
-                            pages.append(
-                                {
-                                    "title": f"File:{bare}",
-                                    "imageinfo": [{"timestamp": ts, "sha1": sha1}],
-                                }
-                            )
-                            continue
-                        val = site.video_ids.get(bare, None)
-                        if isinstance(val, dict):
-                            pages.append(val)
-                        elif isinstance(val, str):
-                            pages.append(video_info_page(bare, val))
-                        else:
-                            pages.append({"title": f"File:{bare}", "missing": True})
-                    return {"query": {"pages": pages}}
+                    return site._imageinfo(kwargs)
                 raise AssertionError(f"unexpected simple_request: {kwargs}")
 
         return _Request()

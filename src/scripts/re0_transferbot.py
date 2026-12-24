@@ -169,6 +169,64 @@ def _resolve_zh_target(zh, title: str):
     return page
 
 
+def _create_redirects(zh, titles: list[str], covered: dict[str, str]) -> None:
+    for title in titles:
+        target = covered[title]
+        page = _resolve_zh_target(zh, title)
+        if page is None:
+            continue
+        if config.simulate:
+            pwb.info(f"将建重定向 {title} -> {target}")
+            continue
+        page.text = f"#REDIRECT [[{target}]]"
+        if save_new_page(page, build_redirect_summary(title, target)):
+            pwb.info(f"已建重定向 {title} -> {target}")
+
+
+def _copy_pages(en, zh, titles: list[str], zh_titles: set[str], cov: Coverage) -> None:
+    # en 重定向经 redirects=1 解析到终态，按终态标题建页并去重
+    done_en: set[str] = set()
+    for i in range(0, len(titles), 50):
+        batch = titles[i : i + 50]
+        pages = query_pages(
+            en,
+            batch,
+            prop="revisions",
+            rvprop="ids|content",
+            rvslots="main",
+            redirects="1",
+        )
+        for req in batch:
+            p = pages.get(req)
+            if p is None or "missing" in p:
+                pwb.warning(f"en 页 {req} 不存在（比对间隙被删？），跳过")
+                continue
+            final_title = p["title"]
+            if p["ns"] != 0:
+                pwb.warning(f"en 终态页 {final_title} 不在主空间，跳过 {req}")
+                continue
+            final_key = normalize(final_title)
+            if final_key != normalize(req):
+                pwb.info(f"en {req} 已重定向到终态 {final_title}")
+            if final_key in cov.covered or final_key in cov.conflicts:
+                pwb.warning(f"en 终态页 {final_title} 已被认领，跳过 {req}")
+                continue
+            if final_key in zh_titles or final_key in done_en:
+                pwb.warning(f"en 终态页 {final_title} 已在 zh 或本轮处理，跳过 {req}")
+                continue
+            page = _resolve_zh_target(zh, final_title)
+            if page is None:
+                continue
+            text = build_text(page_text(p), final_title)
+            done_en.add(final_key)
+            if config.simulate:
+                pwb.info(f"将搬运 {final_title}")
+                continue
+            page.text = text
+            if save_new_page(page, build_summary(final_title)):
+                pwb.info(f"已搬运 {final_title}")
+
+
 def main() -> None:
     script_args()
     en = pwb.Site("en", "re0")
@@ -179,74 +237,23 @@ def main() -> None:
     zh_titles = {normalize(p.title()) for p in zh.allpages(namespace=0)}
     missing = sorted(en_titles - zh_titles)
     pwb.info(f"en {len(en_titles)} 页，zh {len(zh_titles)} 页，缺失 {len(missing)} 页")
-    if missing:
-        # zh [[en:X]] 覆盖图：缺失标题里已被覆盖的改建重定向，不搬内容
-        cov = collect_covered(zh, en)
-        # 先按 zh 解析剔除跨站/非主空间目标，避免把 interwiki 标题送进 zh 查询或建页。
-        candidates = [t for t in missing if _resolve_zh_target(zh, t) is not None]
-        still_missing = recheck_missing(zh, candidates)
-        to_redirect = [t for t in still_missing if t in cov.covered]
-        to_copy = [
-            t for t in still_missing if t not in cov.covered and t not in cov.conflicts
-        ]
-        pwb.info(
-            f"搬运 {len(to_copy)} 页，建重定向 {len(to_redirect)} 页，"
-            f"争用跳过 {len([t for t in still_missing if t in cov.conflicts])} 页"
-        )
-        for title in to_redirect:
-            target = cov.covered[title]
-            page = _resolve_zh_target(zh, title)
-            if page is None:
-                continue
-            if config.simulate:
-                pwb.info(f"将建重定向 {title} -> {target}")
-                continue
-            page.text = f"#REDIRECT [[{target}]]"
-            if save_new_page(page, build_redirect_summary(title, target)):
-                pwb.info(f"已建重定向 {title} -> {target}")
-        # en 重定向经 redirects=1 解析到终态，按终态标题建页并去重
-        done_en: set[str] = set()
-        for i in range(0, len(to_copy), 50):
-            batch = to_copy[i : i + 50]
-            pages = query_pages(
-                en,
-                batch,
-                prop="revisions",
-                rvprop="ids|content",
-                rvslots="main",
-                redirects="1",
-            )
-            for req in batch:
-                p = pages.get(req)
-                if p is None or "missing" in p:
-                    pwb.warning(f"en 页 {req} 不存在（比对间隙被删？），跳过")
-                    continue
-                final_title = p["title"]
-                if p["ns"] != 0:
-                    pwb.warning(f"en 终态页 {final_title} 不在主空间，跳过 {req}")
-                    continue
-                final_key = normalize(final_title)
-                if final_key != normalize(req):
-                    pwb.info(f"en {req} 已重定向到终态 {final_title}")
-                if final_key in cov.covered or final_key in cov.conflicts:
-                    pwb.warning(f"en 终态页 {final_title} 已被认领，跳过 {req}")
-                    continue
-                if final_key in zh_titles or final_key in done_en:
-                    pwb.warning(
-                        f"en 终态页 {final_title} 已在 zh 或本轮处理，跳过 {req}"
-                    )
-                    continue
-                page = _resolve_zh_target(zh, final_title)
-                if page is None:
-                    continue
-                text = build_text(page_text(p), final_title)
-                done_en.add(final_key)
-                if config.simulate:
-                    pwb.info(f"将搬运 {final_title}")
-                    continue
-                page.text = text
-                if save_new_page(page, build_summary(final_title)):
-                    pwb.info(f"已搬运 {final_title}")
+    if not missing:
+        return
+    # zh [[en:X]] 覆盖图：缺失标题里已被覆盖的改建重定向，不搬内容
+    cov = collect_covered(zh, en)
+    # 先按 zh 解析剔除跨站/非主空间目标，避免把 interwiki 标题送进 zh 查询或建页。
+    candidates = [t for t in missing if _resolve_zh_target(zh, t) is not None]
+    still_missing = recheck_missing(zh, candidates)
+    to_redirect = [t for t in still_missing if t in cov.covered]
+    to_copy = [
+        t for t in still_missing if t not in cov.covered and t not in cov.conflicts
+    ]
+    pwb.info(
+        f"搬运 {len(to_copy)} 页，建重定向 {len(to_redirect)} 页，"
+        f"争用跳过 {len([t for t in still_missing if t in cov.conflicts])} 页"
+    )
+    _create_redirects(zh, to_redirect, cov.covered)
+    _copy_pages(en, zh, to_copy, zh_titles, cov)
 
 
 if __name__ == "__main__":
