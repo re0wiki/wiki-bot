@@ -46,6 +46,7 @@ p.save(summary="编辑摘要", bot=False, minor=False)  # 手动编辑
 - **pywikibot ≥9.4 起 `save()` 默认 `bot=True, minor=True`**（None 选项已移除）——手动编辑不显式传 `bot=False, minor=False` 就会被标成 bot 小编辑，且 bot/minor 标记事后无法摘除（只能等滚出 recentchanges）。
 - 验证 bot flag 要查 `list=recentchanges`（rcprop=flags）；`usercontribs` 的 ucprop=flags **不返回 bot 键**（即使编辑带 bot flag），会漏报。
 - 用 `bot=` 代替已弃用的 `botflag=`。批量保存按需处理 `pywikibot.exceptions.PageSaveRelatedError`（含 `EditConflictError`）；失败项必须可追踪，先核实当前修订再决定是否重试。
+- `main.py` 正式子任务与独立 LLM 发布、修正、打标共用 `src/wiki_write.py` 的写锁，覆盖同一检出，不覆盖其他检出或绕过调度器的脚本。LLM 新修订回读还核对父修订；不符时核查被覆盖的中间版本，不能当成已回滚。
 - **baserevid 冲突验证必须用不同账号的修订**：MediaWiki 会抑制同一账号的自我编辑冲突（2026-10-26 沙盒实证：同账号持旧 baserevid 仍可保存；改用最近编辑者为另一账号的 Sandbox 后，旧 baserevid + basetimestamp 正确返回 `EditConflictError`）。构造反例时先核对 `latest_revision.user`，不能用 bot 自己连续两次编辑充当并发用户。
 
 ## 生成器（pagegenerators）
@@ -117,6 +118,8 @@ site.expand_text("{{NUMBEROFPAGES}}", title="任意页名")
 
 Fandom 外部视频是 `mime=video/youtube` 的无扩展名伪文件页，文件实体只有缩略图，播放走 YouTube embed，不能当普通图片上传。`src/scripts/re0_image.py` 的 `fetch_video_ids`、`fresh_csrf`、`import_videos` 是现有实现。它使用 Special:NewFiles「添加视频」调用的内部端点 `wikia.php`（`Fandom\Video\IngestionController` 的 `uploadVideo`），不是公开 API。不要把直接调用导入函数当成模拟操作。
 
+同名视频也查 ID。同 ID 跳过，异 ID 或非视频占名记为冲突；不覆盖、不因标题冲突强投 `-2`。
+
 `fetch_video_ids(site, titles)` 返回 `(ids, errors)`；`import_videos` 按 `videoId` 去重并返回失败数。en 个别元数据缺失不阻止其他项，zh 清单有缺口时暂停新投递。POST 前先记入 `.cache/re0_image_pending_videos.json`；独立回读确认同 ID 后核销，明确失败才允许另次投递。超时、进程中断或结果不明时，先核对 zh 文件清单与 `imageinfo`，未确认前不删记录、不重投。图片和视频正式投递前均核对目标站和实际登录身份。图片传递绑定的 `(FilePage, 独占路径)`，不用净化后的文件名重新定位原图。
 
 实测要点（2026-09-11）：
@@ -143,8 +146,11 @@ Fandom 外部视频是 `mime=video/youtube` 的无扩展名伪文件页，文件
   时 images 可能返回旧版。实现见 `re0_image.download_original()`。
 - 保留 SHA-1 校验。CDN 可能剥掉 JPG 的 18 字节 JFIF APP0；按合法 JFIF 候选
   恢复后必须仍与 API 原始 SHA-1 完全一致才接受，未知候选继续失败，不放宽校验。
-- PNG 原图上传失败时，经 Pillow 无损重编码后重试（Cloudflare 可能对压缩字节
-  误报）。只处理 IHDR 位深为 8 的静态 PNG，重新解码核对 RGBA 像素及
+- 上传用显式 `File:` 加裸名构造目标，保留文件名内的冒号。核实实际站点、文件空间及规范名，
+  上传前用最新 `imageinfo` 对照 zh 清单版本；原图和兜底图分别独立回读核对各自的 SHA-1。
+  响应丢失但原图已落库时直接核销；结果不明、限流或目标已变时不盲目重发。
+- 原图明确被拒（含非 JSON 403）且回读确认线上仍未变时，才用 Pillow 无损重编码兜底。
+  只处理 IHDR 位深为 8 的静态 PNG，重新解码核对 RGBA 像素及
   sRGB/gAMA/DPI；其他位深与 APNG 响亮失败。输出使用同目录独占临时文件，
   原文件及同名候选均不被覆盖，但 zh 重编码文件的压缩字节与 SHA-1 可与 en
   不同。见 `re0_image.upload_one()`。
@@ -178,6 +184,8 @@ Fandom 外部视频是 `mime=video/youtube` 的无扩展名伪文件页，文件
 - **批量编辑**：先取原文与 revid，离线生成候选、逐页审查并确认授权，再以 `bot=True` 保存。既有页绑定已读基线并注意同账号冲突例外，新页使用 `createonly=True`；遇冲突重读重算，不能直接覆盖。
 
 ## 译名批次对账
+
+模拟移动也按规范目标标题预报同批碰撞。正文中产出模板的译名不能进入内链目标或模板名，显示文字、参数值与纯文本译名仍可归一。月表 `jt`/`jq` 的单双引号和长括号字符串（含行内字段）须保持原文，`t`/`q` 归一后按 **nekoquote-incremental** 核对重放。
 
 `move` 跳过冲突不会阻止 `fix:translation` 改链。新标准名复用另一角色的旧名时，按日文原名核对本页、子页和短名重定向的最终指向，确认正文不会串人。对照 `MediaWiki:Conversiontable/zh-hant` 的键和值，检查新增重键和仍指向旧角色的转换；带上下文限制的别名不一定能更新裸键。
 

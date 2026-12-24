@@ -35,3 +35,14 @@ def offline_connections(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
     monkeypatch.setattr(socket.socket, "connect", local_connect)
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,::1")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def isolated_write_lock(tmp_path_factory):
+    """离线写入替身不能抢占正在运行的正式任务的锁。"""
+    from src import wiki_write
+
+    with pytest.MonkeyPatch.context() as mp:
+        path = tmp_path_factory.mktemp("locks") / "writer.lock"
+        mp.setattr(wiki_write, "LOCK_PATH", path)
+        yield path

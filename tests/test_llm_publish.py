@@ -64,6 +64,8 @@ class FakeWiki:
     ):
         self.content = content
         self.revid = revid
+        self.parentid = revid - 1
+        self.history = None
         self.saved = []
         self.comment = "LLM: revid 100（模型：test；更新）"
         self.strict_base = strict_base
@@ -91,8 +93,11 @@ class FakeWiki:
         assert params["prop"] == "revisions"
         if not self.exists:
             return {"query": {"pages": [{"missing": True}]}}
+        if self.history is not None and str(params.get("rvlimit", "1")) != "1":
+            return {"query": {"pages": [{"revisions": self.history[:20]}]}}
         rev = {
             "revid": self.revid,
+            "parentid": self.parentid,
             "user": lt.BOT,
             "comment": self.comment,
             "timestamp": "2026-01-01T00:00:00Z",
@@ -125,6 +130,7 @@ class FakeWiki:
                     wiki.exists = True
                 if wiki.strict_base and kwargs.get("baserevid") != wiki.revid:
                     raise EditConflictError(0)
+                wiki.parentid = wiki.revid
                 wiki.revid += 1
                 wiki.content = (
                     self.text.rstrip("\n") if wiki.trim_newline else self.text

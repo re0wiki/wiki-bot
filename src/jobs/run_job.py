@@ -1,7 +1,10 @@
 import logging
 import os
 import sys
+from contextlib import nullcontext
 from subprocess import run
+
+from src.wiki_write import wiki_write_lock
 
 logger = logging.getLogger(__name__)
 
@@ -44,14 +47,16 @@ def run_job(job: list[str], simulate=False, capture_output=False) -> str | None:
     logger.info("=" * 16 + "start" + "=" * 16)
     logger.info(cmd)
     try:
-        res = run(
-            cmd,
-            capture_output=capture_output,
-            env=CHILD_ENV,
-            encoding="utf-8",
-            errors="replace",
-            check=True,
-        )
+        # 子进程可能预载旧修订，须从取数到最后一笔保存都与独立 LLM 写入互斥。
+        with nullcontext() if simulate else wiki_write_lock():
+            res = run(
+                cmd,
+                capture_output=capture_output,
+                env=CHILD_ENV,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+            )
     finally:
         logger.info(cmd)
         logger.info("=" * 16 + "end" + "=" * 16)

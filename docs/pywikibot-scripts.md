@@ -11,8 +11,9 @@ uv run python pwb/pwb.py <script> [生成器] [脚本选项] [-simulate]
 - 写入边界与测试页范围见 `AGENTS.md`「读写 wiki」。默认目标是 zh，其他语言站只匿名读；跨站脚本另核写入目标，不能只看 `-lang:`。先用 `-simulate` 审查将要操作的页面与 diff。它拦截当前进程的 pywikibot 写请求，不保证裸请求或独立子进程无副作用。
 - `main.py` 是主仓入口，不是 pwb 脚本。任务和参数见 `src/jobs/jobs.py`、`src/jobs/run_job.py`：模拟追加 `-simulate`；正式 `interwiki` 追加 `-auto -force`，其他任务追加 `-always`。后两者是脚本选项，不是所有脚本都支持的全局开关。
 - 自定义 `re0_*` 脚本在脚本名后也接受 `-s` / `--simulate`；不支持的参数、目标站或账号会报错退出。自带脚本的模拟参数用 `-simulate`，不要套用短选项。
-- `redirect-br` 保留 `-delete`：沿移动日志找到同命名空间的现存目标就修复；只有目标和移动链尽头均不存在，且复核源页修订与目标未变，才自动删除失效重定向。查不到可靠结果、遇环、跨命名空间或修复失败均不转删除。删除接口不能像编辑一样绑定修订号。
-- `interwiki` 正式运行中断时将待处理标题写入 `data/interwiki-dumps/` 并非零退出。核查失败原因和断点后用 `-localonly -restore` 恢复；常规调度不会自动消费断点，模拟不改断点文件。
+- `redirect-do` 拉直以普通页面为终点的多重重定向。`redirect-br` 保留 `-delete`：沿移动日志与现存跳转查找同站同命名空间的有效终点并修复；只在移动链上始终是缺页、链尾无移动记录，且复核源修订与目标未变时自动删除。环、跨界、现存重定向指向缺页、结果不明或修复失败均不转删。删除接口不能像编辑一样绑定修订号。
+- `interwiki` 正式运行保留异步写入，退出前等待保存结果。中断或失败把待处理和未确认的源标题写入 `data/interwiki-dumps/` 并非零退出。核查失败原因、实际页面与断点后用 `-localonly -restore` 恢复；常规调度不会自动消费断点，模拟不改断点文件。
+- `main.py` 以单个正式子任务为边界，与独立 LLM 发布、修正和打标共用 `.cache/wiki-write.lock`。同一检出内，预载、写入及异步保存结束后才允许另一方写入。锁不覆盖模拟、轮间休眠、其他检出或直接调用的 pwb 脚本；不要并行手动编辑相同目标。
 - 任务名不是脚本名。`transferbot`、`category`、`fixing-redirects` 分别跑 `re0_transferbot`、`re0_category`、`re0_fixing_redirects`。自带 `transferbot` 不接收 `-always`，默认跳过已存在的目标页，`-overwrite` 才允许覆盖。自定义入口按缺页及 en 链接覆盖情况建正文或重定向，使用 create-only。
 
 ## 常见任务选用
