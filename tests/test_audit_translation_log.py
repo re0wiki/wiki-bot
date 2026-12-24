@@ -431,3 +431,131 @@ def test_structural_and_lua_guards_reconcile_real_bot_diff(
     path = tmp_path / "dry.log"
     path.write_text(job(diff, 1), encoding="utf-8")
     audit.main([str(path)])
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("jt = [=[库鲁刚", "jt = [=[库尔干"),
+        ("jt = [==[库鲁刚", "jt = [==[库尔干"),
+        ("jq = [[库鲁刚", "jq = [[库尔干"),
+        ("jq = '库鲁刚\\", "jq = '库尔干\\"),
+        ("jq = '库鲁刚", "jq = '库尔干"),
+        ('jt = "库鲁刚\\', 'jt = "库尔干\\'),
+        ("{ jt = [=[库鲁刚", "{ jt = [=[库尔干"),
+        ("local a = { jq = '库鲁刚\\", "local a = { jq = '库尔干\\"),
+        (
+            'jt = [==[库鲁刚]=], t = "库鲁刚"',
+            'jt = [==[库尔干]=], t = "库尔干"',
+        ),
+    ],
+)
+def test_unclosed_lua_field_in_visible_log_needs_manual_review(
+    audit, tmp_path, capsys, old, new
+):
+    log = job(page("Module:X", old, new))
+    report = audit.summarize(audit.parse_log(log, applied=False))
+    assert report["manual_review"]
+    assert report["replacements"] == 0
+    assert report["line_pairs"] == 0
+
+    path = tmp_path / "dry.log"
+    path.write_text(log, encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        audit.main([str(path)])
+    assert exc.value.code != 0
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "by_target"),
+    [
+        (
+            "jq = '库鲁刚', t = \"库鲁刚\"",
+            "jq = '库鲁刚', t = \"库尔干\"",
+            {"库尔干": 1},
+        ),
+        (
+            'jt = [==[库鲁刚]==], q = "库鲁刚"',
+            'jt = [==[库鲁刚]==], q = "库尔干"',
+            {"库尔干": 1},
+        ),
+        (
+            "myjt = [=[库鲁刚, obj.jq = '库鲁刚",
+            "myjt = [=[库尔干, obj.jq = '库尔干",
+            {"库尔干": 2},
+        ),
+        ("t = [=[库鲁刚", "t = [=[库尔干", {"库尔干": 1}),
+        (
+            r"jq = '库鲁刚\'x', t = '库鲁刚'",
+            r"jq = '库鲁刚\'x', t = '库尔干'",
+            {"库尔干": 1},
+        ),
+    ],
+)
+def test_closed_lua_fields_and_non_fields_pass(
+    audit, tmp_path, capsys, old, new, by_target
+):
+    path = tmp_path / "dry.log"
+    path.write_text(job(page("Module:X", old, new)), encoding="utf-8")
+    audit.main([str(path)])
+    report = json.loads(capsys.readouterr().out)
+    assert report["manual_review"] == []
+    assert report["by_target"] == by_target
+
+
+def _two_line_hunk(title, old_lines, new_lines):
+    body = f"Working on {title!r}\n@@ -1,2 +1,2 @@ ***\n"
+    body += "".join(f"- {line} ***\n" for line in old_lines)
+    body += "".join(f"+ {line} ***\n" for line in new_lines)
+    return body
+
+
+def test_complete_multiline_lua_context_is_replayed(audit, tmp_path, capsys):
+    ok = _two_line_hunk(
+        "Module:X",
+        ["jt = [=[库鲁刚", '续行]=], t = "贝阿托莉丝"'],
+        ["jt = [=[库鲁刚", '续行]=], t = "碧翠丝"'],
+    )
+    report = audit.summarize(audit.parse_log(job(ok), applied=False))
+    assert report["manual_review"] == []
+    assert report["by_target"] == {"碧翠丝": 1}
+
+    bad = _two_line_hunk(
+        "Module:X",
+        ["jt = [=[库鲁刚", "续行]=]"],
+        ["jt = [=[库尔干", "续行]=]"],
+    )
+    with pytest.raises(ValueError, match="Module:X"):
+        audit.summarize(audit.parse_log(job(bad), applied=False))
+    path = tmp_path / "dry.log"
+    path.write_text(job(bad), encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        audit.main([str(path)])
+    assert exc.value.code != 0
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    "second_header",
+    ["@@ -8 +8 @@ ***", "@@ -5,3 +5,3 @@ ***", "@@ -7 +7 @@ ***"],
+)
+def test_repeated_or_overlapping_preview_hunks_not_swallowed(audit, second_header):
+    body = (
+        "Working on '甲'\n"
+        "@@ -8 +8 @@ ***\n- 大灾 ***\n+ 大灾难 ***\n"
+        f"{second_header}\n- 大灾 ***\n+ 大灾难 ***\n"
+    )
+    with pytest.raises(ValueError, match="预览|重叠|回退"):
+        audit.parse_log(job(body), applied=False)
+
+
+def test_distinct_forward_hunks_still_accepted(audit):
+    body = (
+        "Working on '甲'\n"
+        "@@ -8 +8 @@ ***\n- 大灾 ***\n+ 大灾难 ***\n"
+        "@@ -12 +12 @@ ***\n- 邊境伯 ***\n+ 边境伯爵 ***\n"
+    )
+    report = audit.summarize(audit.parse_log(job(body), applied=False))
+    assert report["manual_review"] == []
+    assert report["line_pairs"] == 2

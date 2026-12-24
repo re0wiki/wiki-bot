@@ -16,6 +16,7 @@ import translations
 from src.jobs.starts import MEDIAWIKI_JS
 from src.jobs.starts import starts_base as generator_base
 from src.jobs.starts import starts_more as generator_more
+from src.media_protection import overlaps_filename
 from src.translation_protection import LUA_JA_FIELD_EXCEPTION, in_structural_target
 
 # 伪命名空间登记前缀（唯一权威清单）：主空间文章页靠标题前缀分类，
@@ -46,6 +47,28 @@ user_fixes = {}
 # region misc
 nbsp = "\xa0"
 
+
+class _FilenameProtectedSub:
+    """匹配落在共享媒体文件名保护区时原样跳过；保留原替换文本供编辑摘要格式化。"""
+
+    def __init__(self, replacement):
+        self._replacement = replacement
+
+    def __call__(self, m):
+        if overlaps_filename(m.string, m.start(), m.end()):
+            return m.group(0)
+        if callable(self._replacement):
+            return self._replacement(m)
+        return m.expand(self._replacement)
+
+    def __str__(self) -> str:
+        return str(self._replacement)
+
+
+def _protect_filenames(pairs):
+    return [(old, _FilenameProtectedSub(new)) for old, new in pairs]
+
+
 mid_dots_code = [
     721,
     903,
@@ -74,25 +97,27 @@ mid_dot = "\xb7"
 
 user_fixes["misc"] = base | {
     "generator": generator_base,
-    "replacements": [
-        (nbsp, " "),
-        (mid_dots, mid_dot),
-        ("－－", "——"),
-        (r"<!---->|￼", ""),
-        ("其[他它她]", "其他"),  # 用字归一（非译名，不属 translation fix）
-        ("“", "「"),
-        ("”", "」"),
-        (r"(?<!==)\s*\n==", r"\n\n=="),
-        (r"==\n\s*", r"==\n"),
-        (r"\n{3,}", r"\n\n"),
-        ("</br>", "<br>"),
-        (r"'''(\{\{R\|.*?\}\})'''", r"\1"),
-        # en:Template:Topnote 本体就是 ''{{{1}}}''（纯斜体页首注），转换零信息损失
-        (r"\{\{Topnote\|([^{}]*)\}\}", r"''\1''"),
-        # 依据 GB/T 7714-2025：引文标注置于句号之前。
-        # 连续多个引文一并前移，以终结编辑者在此细节上的反复争执。
-        (r"。((?:<ref\b[^>]*?/>|<ref\b[^>]*?>[\s\S]*?</ref>)+)", r"\1。"),
-    ],
+    "replacements": _protect_filenames(
+        [
+            (nbsp, " "),
+            (mid_dots, mid_dot),
+            ("－－", "——"),
+            (r"<!---->|￼", ""),
+            ("其[他它她]", "其他"),  # 用字归一（非译名，不属 translation fix）
+            ("“", "「"),
+            ("”", "」"),
+            (r"(?<!==)\s*\n==", r"\n\n=="),
+            (r"==\n\s*", r"==\n"),
+            (r"\n{3,}", r"\n\n"),
+            ("</br>", "<br>"),
+            (r"'''(\{\{R\|.*?\}\})'''", r"\1"),
+            # en:Template:Topnote 本体就是 ''{{{1}}}''（纯斜体页首注），转换零信息损失
+            (r"\{\{Topnote\|([^{}]*)\}\}", r"''\1''"),
+            # 依据 GB/T 7714-2025：引文标注置于句号之前。
+            # 连续多个引文一并前移，以终结编辑者在此细节上的反复争执。
+            (r"。((?:<ref\b[^>]*?/>|<ref\b[^>]*?>[\s\S]*?</ref>)+)", r"\1。"),
+        ]
+    ),
 }
 
 # endregion
@@ -141,24 +166,27 @@ def normalize_date_value(value: str) -> str:
 
 user_fixes["date"] = base | {
     "generator": generator_base,
-    "exceptions": {
+    "exceptions": base["exceptions"]
+    | {
         # gallery 块的裸文件名与 [[File:...]] 链接内的日期不是散文，不转换
         # （否则文件名与 wiki 上的实际文件错位，图片变红链）
         "inside-tags": ["keep", "interwiki", "gallery", "file"],
     },
-    "replacements": [
-        (
-            rf"{month}\s*(\d+)\s*[，,]\s*(\d+)",
-            # avoid late binding of i
-            partial(match_to_yyyymmdd, i + 1),
-        )
-        for i, month in enumerate(MONTHS)
-    ]
-    + [
-        # Month YYYY（无日）→ YYYY-MM；排在全日规则后，全日已先行归一
-        (rf"{month}\s+(\d{{4}})", partial(match_to_yyyymm, i + 1))
-        for i, month in enumerate(MONTHS)
-    ],
+    "replacements": _protect_filenames(
+        [
+            (
+                rf"{month}\s*(\d+)\s*[，,]\s*(\d+)",
+                # avoid late binding of i
+                partial(match_to_yyyymmdd, i + 1),
+            )
+            for i, month in enumerate(MONTHS)
+        ]
+        + [
+            # Month YYYY（无日）→ YYYY-MM；排在全日规则后，全日已先行归一
+            (rf"{month}\s+(\d{{4}})", partial(match_to_yyyymm, i + 1))
+            for i, month in enumerate(MONTHS)
+        ]
+    ),
 }
 # endregion
 
@@ -208,7 +236,8 @@ user_fixes["anti-ve"] = {
     "exceptions": {
         # wikitable（含嵌套）与 HTML <table> 由 _outside_nested_tables 保护。
         # 不用 textlib 的 table 正则，避免注释里的假 {| 跨到真实 |} 罩住表外文本。
-        "inside-tags": ["keep", "interwiki", "template"],
+        # gallery 内 <br> 属图注单行排版，展开成空行会拆散条目，保持行结构不动。
+        "inside-tags": ["keep", "interwiki", "template", "gallery"],
     },
     "generator": generator_base,
     "replacements": [
@@ -331,16 +360,11 @@ def split_crammed_params(m: re.Match) -> str:
     return head + ("\n" + "\n".join(out) if out else "") + tail_nl + "}}"
 
 
-# 参数值片段：内层 [[...]] / {{...}}（含嵌套）作为整体消耗，内层管道与内层 }} 不触发
-# 参数边界；顶层遇换行、|（同行下一参数）或 }}（外层闭合）即止。\x0d 即 CR，兼容 CRLF。
-_PARAM_VALUE = (
-    r"(?:"
-    r"(?P<ptblk>\{(?:[^{}\[\]\x0d\n]|(?P>ptblk))*+\}"
-    r"|\[(?:[^\[\]{}\x0d\n]|(?P>ptblk))*+\])"
-    r"|(?!\}\})[^\x0d\n|]"
-    r")*+"
-)
-_PARAM_LINE_TAIL = r"(?:\x0d?\n|(?=\}\})|(?=\|)|(?=\Z))"
+def _target_param_removal():
+    from src.template_cleanup import PARAM_PATTERN, remove_para_param
+
+    return PARAM_PATTERN, remove_para_param
+
 
 user_fixes["para"] = base | {
     "generator": generator_more,
@@ -439,27 +463,11 @@ user_fixes["para"] = base | {
         ]
     ]
     + [
-        # Infobox character 的 name_ja_romaji 已废弃（2026-08-11 起罗马字全部由
-        # Kana2Romaji 自动生成）：删除该模板内的残留行（含上面刚由 Romaji 归一的行，
-        # 即 transferbot 新搬运页带入的 en 手写值也会被清掉）。作用域用 (?!\{\{)
-        # 限定在 character 信息框内（不跨 {{ 与 }}），不波及其他信息框合法的同名字段。
-        # 值内嵌套模板/链接整体消耗；贴在外层 }} 前时匹配止于 }} 之前，不吞闭合。
-        (
-            r"(?m)(\{\{[ \t]*Infobox character\b(?:(?!\{\{|\}\})[\s\S])*?)"
-            r"^[ \t]*\|[ \t]*name_ja_romaji[ \t]*=" + _PARAM_VALUE + _PARAM_LINE_TAIL,
-            r"\g<1>",
-        ),
-        # previous/next 参数删除：en 搬运残留，系列跳转由 Tab/* 承担，信息框一律
-        # 不保留（见 docs/templates.md）；常驻以防 transferbot 复发（nocase 覆盖
-        # Previous/Next 大小写变体）。
-        # = 两侧用 [ \t]* 不用 \s*（\s 吃换行会把下一行吞成值）；普通行连同自身
-        # 换行符删除，贴外层 }} 或同行后续参数时止于边界前，EOF/CRLF/空值均只删目标参数。
-        (
-            r"(?m)^[ \t]*\|[ \t]*(?:previous|next)[ \t]*="
-            + _PARAM_VALUE
-            + _PARAM_LINE_TAIL,
-            "",
-        ),
+        # 结构删参（src/template_cleanup.py）：在 active_text 活动源码上识别所属信息框
+        # 与顶层参数区间，按原文区间删除 previous/next（信息框内）及 name_ja_romaji
+        # （仅 Infobox character，含上方 Romaji 刚归一来的行）。多行嵌套模板/链接值
+        # 整体删除；未闭合或片段上下文不足、非顶层/非所属模板、nowiki/注释/keep 内均留原样。
+        _target_param_removal(),
         # 多语言堆积参数拆分（放列表最后，在上方参数名归一之后跑）：
         # en 把各语言塞在单行参数里（值 (语言)<br>值 (语言)…），
         # zh 用 per-语言参数家族（pages_*/date_*/isbn_*，Module:Infobox book）。
@@ -518,16 +526,21 @@ user_fixes["gallery"] = base | {
 }
 # endregion
 
+
 # region navbox
+def _target_navbox_removal():
+    from src.template_cleanup import NAVBOX_PATTERN, remove_navbox_match
+
+    return NAVBOX_PATTERN, remove_navbox_match
+
+
 # 本站不维护 Navbox 系模板（角色/系列导航集中于 MediaWiki:Wiki-navigation 与
 # Tab/*），en 搬运带入的 *Navbox*/*Navigation* 转置一律删除——zh 模板命名空间
 # 实测零 Navbox 系模板（docs/templates.md 盘点），误判由构造排除。清空后遗留的
 # 空标题由 cosmetic_changes 的 removeEmptySections 收敛（同周期后续任务）。
 user_fixes["navbox"] = base | {
     "generator": generator_base,
-    "replacements": [
-        (r"(?m)^\{\{[^{}\n]*(?:Navbox|Navigation)[^{}\n]*\}\}\n?", ""),
-    ],
+    "replacements": [_target_navbox_removal()],
 }
 # endregion
 
@@ -737,6 +750,9 @@ class _AltSub:
 
     def __call__(self, m):
         target = self._targets[m.lastgroup]
+        # 媒体文件名保护区内的命中跳过（文件名身份不改写，也不计摘要）。
+        if overlaps_filename(m.string, m.start(), m.end()):
+            return m.group()
         # 模板型目标不改写普通内链目标或模板名；跳过的命中不计入摘要词对。
         if m.lastgroup in self._template_groups and in_structural_target(
             m.string, m.start(), m.end()
@@ -764,7 +780,9 @@ class _TemplateTargetSub:
         self._pairs = set()
 
     def __call__(self, m):
-        if in_structural_target(m.string, m.start(), m.end()):
+        if overlaps_filename(m.string, m.start(), m.end()) or in_structural_target(
+            m.string, m.start(), m.end()
+        ):
             return m.group()
         value = m.expand(self._target)
         if value != m.group():
@@ -781,7 +799,7 @@ _alt_sub = _AltSub(_alt_targets)
 
 translation_manual = [  # 手动添加的替换组（模板替换；译名规则全部在 translations.py）
     (
-        (
+        p2st(
             "(?<!禁书与谜之)(?<!术语:)(?<!人工)(?<!自然)(?<!契约)(?<![大邪微准])"
             "精[灵靈]"
             "(?!骑士|[术使])"
@@ -797,6 +815,8 @@ user_fixes["translation"] = base | {
     # 实质别名一律归一到官方简中标准名；仅繁简差异的写法由 _AltSub 判等不改写
     "exceptions": base["exceptions"]
     | {
+        # nowiki 示例内的字面模板/花括号不参与译名替换；外部正文结构索引已按 active_text 遮罩。
+        "inside-tags": ["keep", "interwiki", "nowiki"],
         "inside": [
             # NekoQuote 月表的日文原文字段（jt/jq 的短字符串及任意等号长括号字符串）
             # 不归一；保护区止于本字符串真实闭合定界符，中文 t/q 照常转换。
@@ -835,7 +855,7 @@ user_fixes["translation"] = base | {
                 r")*+\]\]"
             ),
             (
-                r"\{\{[ \t]*Category redirect[ \t]*\|"
+                r"\{\{\s*Category[ _]redirect\s*\|"
                 r"(?:"
                 r"(?P<crblk>\{(?:[^{}\[\]\x0d\n]|(?P>crblk))*+\}"
                 r"|\[(?:[^\[\]{}\x0d\n]|(?P>crblk))*+\])"

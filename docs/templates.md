@@ -30,7 +30,8 @@
 ## 技术约定（实测）
 
 - **参数名用小写蛇形英文**（如 `name_ja`、`date_ja`、`also_known_as`）。en/es 搬运旧名由 `fix:para` 归一，模板不长期保留旧名 fallback。官方繁中译名无条件记入 `name_zh_tw`，不要求与通用名不同。battle/event 的 `date` 是事件时间，不能与发售日 `date_ja` 合并。game 的 `subtitle` 与 `name_en`（英译）不同；旧 `Name_en` 不可加入忽略大小写的改名表，否则会误改 `name_en`。
-- **信息框不声明 previous/next**（含 bd）。系列跳转用 `Tab/*`，`fix:para` 清除匹配的行首参数。与 `name_ja_romaji` 一样，删除范围包含值内的链接和嵌套模板，遇同行下一参数或外层 `}}` 即停；整行删除兼容 CRLF 和文件末尾无换行。覆盖、活链接中的自身条目和拆分对应须分别验证，流程见 **series-nav-sync**。
+- **信息框不声明 previous/next**（含 bd）。系列跳转用 `Tab/*`，`fix:para` 只清除信息框的直接行首参数，`name_ja_romaji` 只在 `Infobox character` 清除。按活动源码核对完整值，连同值内多行链接和嵌套模板删除，遇同行下一参数或外层 `}}` 即停；整行删除兼容 CRLF 和文件末尾无换行。覆盖、活链接中的自身条目和拆分对应须分别验证，流程见 **series-nav-sync**。
+- `fix:navbox` 只按页级模板调用的名称清理导航，不根据参数、注释或示例里的关键词判断。删参或删模板的范围不明确时，保留原文人工核对。
 - **书目参数按语言分列**：`Infobox book` 使用 `pages_*` / `date_*` / `isbn_*`。`fix:para` 按源码形态而非模板名判断：在可匹配的模板中，`*_ja` 的 `<br>` 分段必须都带已知语言括注，归一后含 `ja` 且语言不重复。已有目标参数时保留人工值；日期段可转成 ISO 格式。`JP`/`Japenese`/`Potuguese` 等写法由 `user-fixes.py` 的 `CRAM_LANGS` 归并；该表与 `Module:Infobox book` 的 `languages` 要同步维护。
 - **参数改名**：先按大小写区分旧名与合法同名字段，再检查 `nocase` 的实际命中、嵌套表格、空值、同行闭合和不在任务范围的调用。`fix:para` 用 `generator_more`，不含 User 等空间；其标签例外为 `keep` 和 `interwiki`，并不默认跳过 `<pre>` 或 `<nowiki>`。
   1. 取样本页渲染基线，必要时给模板准备临时「新名 source + `<default>{{{旧名|}}}</default>`」过渡；模板改动也需获准。

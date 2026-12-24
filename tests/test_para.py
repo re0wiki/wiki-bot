@@ -431,3 +431,113 @@ def test_fake_table_open_in_comment_does_not_leak_depth_after_table():
         "|}\n"
         "{{Infobox character\n| novel = 表外\n}}\n"
     )
+
+
+# ------------------------------------------------------------ R02 结构删参回归
+
+
+@pytest.mark.parametrize("apply", [apply_para, apply_para_exceptions])
+def test_multiline_nested_value_removed_whole_and_only_target(apply):
+    src = (
+        "{{Infobox anime\n| name = X\n"
+        "| next = {{Link\n| target = B\n}}\n"
+        "| cover = X\n}}\n"
+    )
+    want = "{{Infobox anime\n| name = X\n| cover = X\n}}\n"
+    out = apply(src)
+    assert out == want
+    assert apply(out) == out
+
+
+@pytest.mark.parametrize("apply", [apply_para, apply_para_exceptions])
+def test_previous_multiline_nested_link_pipe_removed(apply):
+    src = (
+        "{{Infobox book\n"
+        "| previous = {{Prev\n| link = {{Wrap|[[小说:1卷|第一卷]]}}\n}}\n"
+        "| cover = Y\n}}\n"
+    )
+    assert apply(src) == "{{Infobox book\n| cover = Y\n}}\n"
+
+
+def test_romaji_multiline_after_nested_template_removed_only_in_character():
+    src = (
+        "{{Infobox character\n| name = {{R|A|B}}\n"
+        "| name_ja_romaji = {{Foo\n| x = 1\n}}\n| alias = Z\n}}\n"
+    )
+    want = "{{Infobox character\n| name = {{R|A|B}}\n| alias = Z\n}}\n"
+    assert apply_para(src) == want
+    anime = src.replace("Infobox character", "Infobox anime")
+    assert apply_para(anime) == anime
+
+
+@pytest.mark.parametrize("apply", [apply_para, apply_para_exceptions])
+def test_disabled_and_keep_regions_preserved(apply):
+    nowiki_src = (
+        "<nowiki>\n| next = 原样示例\n</nowiki>\n{{Infobox anime\n| next = [[B]]\n}}\n"
+    )
+    assert apply(nowiki_src) == (
+        "<nowiki>\n| next = 原样示例\n</nowiki>\n{{Infobox anime\n}}\n"
+    )
+    comment_src = (
+        "<!--\n| previous = 注释示例\n-->\n{{Infobox anime\n| previous = [[A]]\n}}\n"
+    )
+    assert (
+        apply(comment_src) == "<!--\n| previous = 注释示例\n-->\n{{Infobox anime\n}}\n"
+    )
+    keep_src = (
+        "{{Infobox anime\n<!--as-is-->\n| next = 保留\n<!--/as-is-->\n"
+        "| previous = 删除\n}}\n"
+    )
+    assert apply(keep_src) == (
+        "{{Infobox anime\n<!--as-is-->\n| next = 保留\n<!--/as-is-->\n}}\n"
+    )
+
+
+@pytest.mark.parametrize("apply", [apply_para, apply_para_exceptions])
+def test_uncertain_or_non_owning_params_left_untouched(apply):
+    for src in (
+        "| next = B\n}}\n",  # 片段缺外层模板上下文，无法确认所属模板
+        "{{Infobox anime\n| next = {{Link\n| target = B\n| cover = X\n",  # 内层未闭合
+        "{{Note\n| next = 内部\n}}\n",  # 非信息框模板自有参数
+        "{{Infobox anime\n| foot = {{Sub\n| next = 内\n}}\n| cover = X\n}}\n",  # 内层参数非顶层
+    ):
+        assert apply(src) == src
+
+
+def test_nested_same_name_in_non_target_param_kept():
+    src = "{{Infobox anime\n| desc = {{Sub\n| next = 内\n}}\n| next = 外\n}}\n"
+    want = "{{Infobox anime\n| desc = {{Sub\n| next = 内\n}}\n}}\n"
+    assert apply_para(src) == want
+
+
+def test_romaji_empty_and_disabled_and_nested_param_cases():
+    # 空值正例（换行与贴尾 }} 两种）
+    assert apply_para(
+        "{{Infobox character\n| name_ja_romaji = \n| alias = A\n}}\n"
+    ) == ("{{Infobox character\n| alias = A\n}}\n")
+    assert apply_para("{{Infobox character\n| name_ja_romaji =}}\n") == (
+        "{{Infobox character\n}}\n"
+    )
+    # 内层模板自有 name_ja_romaji（非 character 顶层参数）不删
+    nested = (
+        "{{Infobox character\n| sub = {{Infobox character\n| name_ja_romaji = 内\n}}\n"
+        "| name_ja_romaji = 外\n}}\n"
+    )
+    # 外层与子框都有同名参数：两者的所属模板都是 Infobox character，均删各自顶层行；
+    # 对照子框为普通模板时只删外层：
+    sub_plain = (
+        "{{Infobox character\n| sub = {{Note\n| name_ja_romaji = 内\n}}\n"
+        "| name_ja_romaji = 外\n}}\n"
+    )
+    assert apply_para(sub_plain) == (
+        "{{Infobox character\n| sub = {{Note\n| name_ja_romaji = 内\n}}\n}}\n"
+    )
+    assert (
+        apply_para(nested)
+        == "{{Infobox character\n| sub = {{Infobox character\n}}\n}}\n"
+    )
+    # 禁用标签内 name_ja_romaji 保留
+    for tag in ("nowiki", "pre"):
+        src = f"{{{{Infobox character\n<{tag}>\n| name_ja_romaji = 原样\n</{tag}>\n}}\n"
+        assert apply_para(src) == src
+        assert apply_para_exceptions(src) == src

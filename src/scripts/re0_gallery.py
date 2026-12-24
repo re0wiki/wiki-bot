@@ -2,12 +2,12 @@
 
 只处理主空间（ns0）非重定向页（分类成员中的文件/模板/分类页与重定向跳过；
 普通 ns0 由生成器分类范围与源码 en 链接准入，不要求固定 /图库 后缀）。
-从 en 导入的图库图注在比较前用真实 fix:translation 规则回放归一，文件名、
-图库外源码与规则内保护（如 <!--as-is-->）均不改，避免与 fix:translation 互改。
+从 en 导入的图库图注在比较前用真实 fix:translation 与 fix:misc 规则回放归一
+（不改变图库行结构），文件名、图库外源码与规则内保护（如 <!--as-is-->）均不改，
+避免与后续 replace/cosmetic 互改。
 """
 
 import sys
-from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
@@ -17,7 +17,7 @@ import wikitextparser as wtp
 
 import pywikibot as pwb
 from pywikibot import config
-from pywikibot.cosmetic_changes import CosmeticChangesToolkit
+from pywikibot.cosmetic_changes import CANCEL, CosmeticChangesToolkit
 from pywikibot.exceptions import EditConflictError
 from pywikibot.pagegenerators import GeneratorFactory
 
@@ -27,7 +27,9 @@ from src.wiki_cli import script_args, zh_site
 from src.wiki_read import page_text, query_pages
 from src.wiki_text import active_text, en_title
 
-GALLERY_REGEX = re.compile(r"<gallery[^>]*>.*?</gallery>", re.DOTALL)
+GALLERY_REGEX = re.compile(
+    r"<gallery\b(?:\s[^>]*)?(?<!/)>.*?</gallery\s*>", re.DOTALL | re.IGNORECASE
+)
 # 只匹配字面 <tabber> 块（内层嵌套走 {{#tag:tabber}} 解析函数，不会误截）。
 TABBER_REGEX = re.compile(r"<tabber>.*?</tabber>", re.DOTALL)
 
@@ -128,30 +130,24 @@ def merge_galleries(zh_raw_text: str, en_raw_text: str) -> MergeResult:
 
 
 @lru_cache(maxsize=1)
-def _translation_replay():
-    """复用真实 fix:translation 规则（构建一次，计数 Counter 不随页数重建累积）。"""
-    return _build_replay(Counter())
+def _caption_rules():
+    return _build_replay(), _build_replay(name="misc")
 
 
 def normalize_gallery_captions(text: str) -> str:
-    """对外层 <gallery> 各行 | 后的受管图注套 fix:translation 回放，文件名不动。"""
-    replay = _translation_replay()
+    """按整页上下文回放，只取回放后的图库块。as-is 可跨越图库边界。"""
+    original = _outer_spans(text, GALLERY_REGEX)
+    if not original:
+        return text
+    translation, misc = _caption_rules()
+    normalized = misc(translation(text))
+    if normalized == text:
+        return text
+    after = _outer_spans(normalized, GALLERY_REGEX)
     out, cur = [], 0
-    for s, e in _outer_spans(text, GALLERY_REGEX):
-        lines = text[s:e].split("\n")
-        for i, line in enumerate(lines):
-            prefix = ""
-            body = line
-            if body.lstrip().lower().startswith("<gallery"):
-                gt = body.find(">")
-                if gt == -1:
-                    continue
-                prefix, body = body[: gt + 1], body[gt + 1 :]
-            head, sep, caption = body.partition("|")
-            if sep:
-                lines[i] = prefix + head + sep + replay(caption)
+    for (s, e), (ns, ne) in zip(original, after, strict=True):
         out.append(text[cur:s])
-        out.append("\n".join(lines))
+        out.append(normalized[ns:ne])
         cur = e
     out.append(text[cur:])
     return "".join(out)
@@ -200,14 +196,16 @@ class GalleryBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
                 "%s: %s", self.current_page.title(), result.message
             )
 
-        # Cosmetic changes.
-        zh_text = CosmeticChangesToolkit(self.current_page).change(
-            normalize_gallery_captions(result.text)
-        )
+        # Cosmetic changes（与专职 cosmetic -ignore:method 对齐，单个坏 ISBN 不中断本页）。
+        zh_text = CosmeticChangesToolkit(
+            self.current_page, ignore=CANCEL.METHOD
+        ).change(result.text)
         if isinstance(zh_text, bool):
             return pwb.logging.error(
                 "Cosmetic failed for %s.", self.current_page.title()
             )
+        # 图注规范化放在 cosmetic 之后，与下游 translation/misc 顺序一致且幂等。
+        zh_text = normalize_gallery_captions(zh_text)
 
         # Check if text changed.
         if zh_text == zh_raw_text:

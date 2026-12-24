@@ -111,6 +111,7 @@ def test_rejected_page_does_not_leak_into_next_summary(monkeypatch):
         ("translation", "贝阿托莉丝"),
         ("heading", "== Synopsis =="),
         ("para", "| Name = X"),
+        ("date", "January 2026"),
     ],
 )
 def test_fixes_skip_mediawiki_js_but_process_messages(monkeypatch, fix, text):

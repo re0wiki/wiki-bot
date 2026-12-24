@@ -21,7 +21,8 @@ COMMAND = re.compile(LOG + r"(\[.*\])$")
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 KANA = re.compile(r"[぀-ヿｦ-ﾝ]")
 KEEP_MARK = re.compile(r"<!--\s*/?as-is\s*-->")
-JQ_FIELD = re.compile(r"[ \t]*(?:jq|jt)[ \t]*=", re.IGNORECASE)
+LUA_JA_ASSIGN = re.compile(r"(?<![A-Za-z0-9_.])(?:jq|jt)[ \t]*=[ \t]*", re.IGNORECASE)
+LUA_LONG_OPEN = re.compile(r"\[(=*)\[")
 
 
 @dataclass
@@ -88,8 +89,13 @@ def parse_log(log: str, *, applied: bool) -> Pages:
                     prev = hunks[-1]
                     gap_old = i1 - (prev.start + prev.span)
                     gap_new = j1 - (prev.new_start + prev.new_span)
+                    if gap_old < 1 or gap_new < 1:
+                        raise ValueError(
+                            f"{current} 差异段行号回退或重叠：交互多次预览证据不清，"
+                            f"不自动丢弃旧 hunk，请用非交互干跑日志核对：{line}"
+                        )
                     # 两个 super hunk 之间必为非空等行块，old/new 间隔长度一致。
-                    if gap_old < 1 or gap_old != gap_new:
+                    if gap_old != gap_new:
                         raise ValueError(f"{current} 差异段间隔范围不对应：{line}")
                 hunks.append(
                     Hunk(
@@ -183,19 +189,47 @@ def _load_replace_module():
 def _protection_local(text: str) -> bool:
     """可见文本的保护标记成对闭合，不延伸到段外或不可见上下文。
 
-    含未闭合的跨行 <!--as-is--> 时，单行回放无法判断段首是否处于 keep 保护内：
-    既可能误拒合法日志，也可能把被保护词的改写当作规则允许而假通过。
+    含未闭合的跨行 <!--as-is--> 或未在可见文本内闭合的 jt/jq 字段时，单行回放
+    无法判断真实保护区间：既可能误拒合法日志，也可能把被保护词的改写当作规则
+    允许而假通过。字段边界与闭合定界和 LUA_JA_FIELD_EXCEPTION 保持一致。
     """
     keep = textlib.get_regexes(["keep"])[0]
     spans = [m.span() for m in keep.finditer(text)]
     for mark in KEEP_MARK.finditer(text):
         if not any(s <= mark.start() and mark.end() <= e for s, e in spans):
             return False
-    for line in text.split("\n"):
-        if JQ_FIELD.match(line):
-            unescaped = line.replace("\\\\", "").replace('\\"', "")
-            if unescaped.count('"') % 2:
+    pos = 0
+    while m := LUA_JA_ASSIGN.search(text, pos):
+        i = pos = m.end()
+        if i >= len(text):
+            return True
+        if text[i] in "'\"":
+            quote, j, closed = text[i], i + 1, False
+            while j < len(text):
+                ch = text[j]
+                if ch == "\\":
+                    if j + 1 >= len(text):
+                        break  # 行尾反斜杠后的换行/续行内容不可见
+                    j += 2
+                    continue
+                if ch in "\r\n":
+                    break
+                if ch == quote:
+                    closed, pos = True, j + 1
+                    break
+                j += 1
+            if not closed:
                 return False
+        elif text[i] == "[":
+            m_lb = LUA_LONG_OPEN.match(text, i)
+            if m_lb is None:
+                pos = i + 1
+            else:
+                closer = "]" + m_lb.group(1) + "]"
+                end = text.find(closer, m_lb.end())
+                if end < 0:
+                    return False
+                pos = end + len(closer)
     return True
 
 
@@ -211,16 +245,15 @@ def counted(replacement, counts):
     return record
 
 
-def _build_replay(counts):
+def _build_replay(counts=None, *, name="translation"):
     # fixes 导入仓库根的 user-fixes.py；用不带 API 通信的 BaseSite 解析跨语言保护区。
     site = BaseSite("zh", "re0")
     builder = _load_replace_module()
-    rules, _ = builder._build_fix_set(
-        "translation", deepcopy(fixes.fixes["translation"]), None
-    )
+    rules, _ = builder._build_fix_set(name, deepcopy(fixes.fixes[name]), None)
     for rule in rules:
         rule.compile(False, 0)
-        rule.new = counted(rule.new, counts)
+        if counts is not None:
+            rule.new = counted(rule.new, counts)
 
     def apply_rules(text: str) -> str:
         result = text

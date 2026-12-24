@@ -9,6 +9,7 @@ from repo_loader import load_module
 from src.tools.audit_translation_log import _build_replay
 
 g = load_module("re0_gallery", "src/scripts/re0_gallery.py")
+lt = load_module("llm_translate", "src/tools/llm_translate.py")
 
 
 def test_counts_match_replaces_galleries_and_restores_templates():
@@ -215,6 +216,7 @@ class _FakeZhPage:
         self._ns = ns
         self._redirect = redirect
         self.text = text
+        self.site = lt._zh_site()
         self.latest_revision = SimpleNamespace(revid=revid)
         self.latest_revision_id = revid
         self.saves = []
@@ -268,7 +270,7 @@ def _run_treat(monkeypatch, page, en_text, simulate=False, en_missing=False):
     monkeypatch.setattr(
         g,
         "CosmeticChangesToolkit",
-        lambda p: SimpleNamespace(change=lambda text: text),
+        lambda p, **kw: SimpleNamespace(change=lambda text: text),
     )
     monkeypatch.setattr(
         g.GalleryBot,
@@ -347,7 +349,7 @@ def _run_with_real_translation(monkeypatch, page, en_text):
     monkeypatch.setattr(
         g,
         "CosmeticChangesToolkit",
-        lambda p: SimpleNamespace(change=lambda text: text),
+        lambda p, **kw: SimpleNamespace(change=lambda text: text),
     )
     results = []
     for _ in range(3):
@@ -447,3 +449,367 @@ def test_gallery_already_normalized_caption_zero_writes(monkeypatch):
 
 
 # endregion
+
+
+# region R03 / R10 / R17 全链路离线收敛与 ISBN 容错
+def _apply_replace_step(monkeypatch, fix_name, text):
+    """走真实 ReplaceRobot.treat/apply_replacements（含 inside 与 callable 规则）。"""
+    from unittest.mock import Mock
+
+    from test_fork_maintenance import replace_bot
+
+    bot = replace_bot(monkeypatch, fix_name, always=True)
+    state = {"text": text}
+    calls = []
+
+    def fake_user_put(page, old, new, **kwargs):
+        calls.append((old, new))
+        state["text"] = new
+        return True
+
+    monkeypatch.setattr(bot, "userPut", fake_user_put)
+    bot.treat(Mock(title=Mock(return_value="角色:测试"), text=text))
+    return state["text"], len(calls)
+
+
+def _downstream_steps(monkeypatch, text):
+    """按 jobs.py 相对顺序跑 date、cosmetic、anti-ve、translation、misc。"""
+    import pywikibot as pwb
+    from pywikibot.cosmetic_changes import CANCEL, CosmeticChangesToolkit
+
+    out, date_writes = _apply_replace_step(monkeypatch, "date", text)
+    page = pwb.Page(lt._zh_site(), "角色:测试")
+    cos_out = CosmeticChangesToolkit(page, ignore=CANCEL.METHOD).change(out)
+    assert not isinstance(cos_out, bool)
+    cos_writes = int(cos_out != out)
+    out = cos_out
+    steps = [("date", date_writes), ("cosmetic", cos_writes)]
+    for name in ("anti-ve", "translation", "misc"):
+        out, n = _apply_replace_step(monkeypatch, name, out)
+        steps.append((name, n))
+    return out, steps
+
+
+def _run_real_gallery(monkeypatch, page, en_text):
+    """不替换 CosmeticChangesToolkit，跑真实图库合并、图注规范化与容错 cosmetic。"""
+    from pywikibot.site import BaseSite
+
+    monkeypatch.setattr(g.pwb.config, "simulate", False)
+    en_site = BaseSite("en", "re0")
+    monkeypatch.setattr(g.pwb, "Site", lambda *a, **k: en_site)
+    monkeypatch.setattr(
+        g,
+        "query_pages",
+        lambda site, titles, **params: {
+            t: {
+                "title": t,
+                "revisions": [{"revid": 1, "slots": {"main": {"content": en_text}}}],
+            }
+            for t in titles
+        },
+    )
+    monkeypatch.setattr(
+        g,
+        "page_text",
+        lambda p: p["revisions"][0]["slots"]["main"]["content"],
+    )
+    before = len(page.saves)
+    g.GalleryBot.treat_page(SimpleNamespace(current_page=page))
+    return len(page.saves) - before
+
+
+@pytest.mark.parametrize(
+    "gallery_body,expect_in_text",
+    [
+        ("普通.png|贝阿托莉丝", "普通.png|碧翠丝"),
+        ("File:无扩展名贝阿托莉丝|贝阿托莉丝", "File:无扩展名贝阿托莉丝|碧翠丝"),
+        ("无扩展名贝阿托莉丝|贝阿托莉丝", "无扩展名贝阿托莉丝|碧翠丝"),
+        ("アル・テスト.png|说明 ・", "アル・テスト.png|说明 ·"),
+        ("test.png|上<br>下", "test.png|上<br>下"),
+        ("test.png|“说明”", "test.png|「说明」"),
+        ("无扩展名贝阿托莉丝", "无扩展名贝阿托莉丝"),
+    ],
+)
+def test_gallery_three_round_convergence_with_real_fixes_and_cosmetic(
+    monkeypatch, gallery_body, expect_in_text
+):
+    zh = (
+        "{{Infobox book| cover = Monthly Comic Alive July 2026 Cover.png\n"
+        "| image = 贝阿托莉丝.png}}\n"
+        f"<gallery>\n{gallery_body}\n</gallery>\n"
+        "[[File:アル・テスト.png|thumb|贝阿托莉丝]]\n"
+        "正文贝阿托莉丝与 July 2026、其她引号“说明”。<br>\n"
+        "[[en:Example/Gallery]]\n"
+    )
+    page = _FakeZhPage(zh)
+    en = f"<gallery>\n{gallery_body}\n</gallery>\n"
+
+    r1_gal = _run_real_gallery(monkeypatch, page, en)
+    r1_after, r1_steps = _downstream_steps(monkeypatch, page.text)
+    page.text = r1_after
+
+    # 第一轮：图库保存一次；后续步骤只改图库外正文正例，不改文件名或图库结构
+    assert r1_gal == 1
+    assert expect_in_text in r1_after
+    assert "アル・テスト.png" in r1_after
+    assert "| cover = Monthly Comic Alive July 2026 Cover.png" in r1_after
+    assert "| image = 贝阿托莉丝.png" in r1_after
+    assert "[[File:アル・テスト.png|thumb|碧翠丝]]" in r1_after
+    assert dict(r1_steps)["translation"] == 1
+    assert dict(r1_steps)["date"] == 1
+    assert dict(r1_steps)["anti-ve"] == 1
+    assert "正文碧翠丝与 2026-07" in r1_after
+
+    for _ in range(2):
+        gal_writes = _run_real_gallery(monkeypatch, page, en)
+        final_text, steps = _downstream_steps(monkeypatch, page.text)
+        assert gal_writes == 0
+        assert all(n == 0 for _, n in steps), steps
+        assert final_text == page.text
+
+
+def test_gallery_inline_single_line_and_multiline_as_is_converge(monkeypatch):
+    gal = (
+        "<gallery>贝阿托莉丝.png|贝阿托莉丝</gallery>\n"
+        "<gallery>\n"
+        "a.png|<!--as-is-->贝阿托莉丝\n"
+        "b.png|贝阿托莉丝\n"
+        "c.png|贝阿托莉丝<!--/as-is--> 贝阿托莉丝\n"
+        "</gallery>\n"
+    )
+    zh = gal + "[[en:Example/Gallery]]\n"
+    page = _FakeZhPage(zh)
+    r1_gal = _run_real_gallery(monkeypatch, page, gal)
+    r1_after, r1_steps = _downstream_steps(monkeypatch, page.text)
+    page.text = r1_after
+    assert r1_gal == 1
+    assert all(n == 0 for _, n in r1_steps), r1_steps
+    assert "<gallery>贝阿托莉丝.png|碧翠丝</gallery>" in r1_after
+    assert (
+        "a.png|<!--as-is-->贝阿托莉丝\nb.png|贝阿托莉丝\nc.png|贝阿托莉丝<!--/as-is--> 碧翠丝"
+        in r1_after
+    )
+
+    for _ in range(2):
+        assert _run_real_gallery(monkeypatch, page, gal) == 0
+        final_text, steps = _downstream_steps(monkeypatch, page.text)
+        assert all(n == 0 for _, n in steps), steps
+        assert final_text == page.text
+
+
+def test_gallery_sync_new_image_and_edited_caption_and_unlink_exit(monkeypatch):
+    zh = "<gallery>\nOld.png|旧图注\n</gallery>\n[[en:Example/Gallery]]\n"
+    en1 = "<gallery>\nOld.png|贝阿托莉丝\n</gallery>"
+    page = _FakeZhPage(zh)
+    assert _run_real_gallery(monkeypatch, page, en1) == 1
+    assert "Old.png|碧翠丝" in page.text
+
+    en2 = "<gallery>\nOld.png|改后贝阿托莉丝\nNewFile.png|库鲁刚\n</gallery>"
+    assert _run_real_gallery(monkeypatch, page, en2) == 1
+    assert "NewFile.png|库尔干" in page.text and "Old.png|改后碧翠丝" in page.text
+    assert _run_real_gallery(monkeypatch, page, en2) == 0
+
+    page.text = page.text.replace("[[en:Example/Gallery]]", "")
+    en3 = "<gallery>\nCompletelyNew.png|贝阿托莉丝\n</gallery>"
+    assert _run_real_gallery(monkeypatch, page, en3) == 0
+    assert "CompletelyNew.png" not in page.text
+
+
+def _run_formal_replace_editpage(monkeypatch, job_name, page_texts):
+    """以正式任务参数跑 replace CLI + Page.save，仅在最末端 site.editpage 截获载荷。"""
+    from unittest.mock import Mock
+
+    from test_fork_redirect import Wiki, install_site
+
+    import pywikibot as pwb
+    from pywikibot import config
+    from pywikibot.site import Namespace
+    from src.jobs.jobs import jobs
+    from src.jobs.run_job import build_cmd
+    from src.tools.audit_translation_log import _load_replace_module
+
+    class Site(Wiki):
+        @staticmethod
+        def _build_namespaces():
+            return Namespace.builtin_namespaces() | {
+                828: Namespace(828, "Module", case="first-letter")
+            }
+
+        def interwiki(self, prefix):
+            raise KeyError(prefix)
+
+        def editpage(self, page, **kwargs):
+            title = page.title()
+            self.saves.append((title, page.text))
+            rev = self.pages[title][0] + 1 if title in self.pages else 1
+            self.pages[title] = (rev, page.text)
+            return True
+
+    site = Site()
+    install_site(site, monkeypatch)
+    monkeypatch.setattr(site, "login", Mock(), raising=False)
+    monkeypatch.setattr(site, "allpages", lambda **kw: iter(()), raising=False)
+    monkeypatch.setattr(site, "mediawiki_message", lambda key: ", ", raising=False)
+    monkeypatch.setattr(pwb.Page, "has_permission", lambda page: True, raising=False)
+    monkeypatch.setattr(config, "cosmetic_changes", False)
+    site.pages = {t: (1, txt) for t, txt in page_texts.items()}
+    site.saves.clear()
+
+    mod = _load_replace_module()
+    monkeypatch.setattr(
+        mod,
+        "_build_generator",
+        lambda *a, **k: (pwb.Page(site, t) for t in page_texts),
+    )
+    job = next(j for j in jobs if j.name == job_name)
+    cmd = build_cmd(job.cmd)
+    assert cmd[2] == "replace" and "-always" in cmd
+    mod.main(*cmd[3:])
+    return site.saves
+
+
+@pytest.mark.parametrize(
+    "fix_name", ["fix:translation", "fix:misc", "fix:anti-ve", "fix:date"]
+)
+def test_formal_replace_editpage_payloads_leave_media_untouched(monkeypatch, fix_name):
+    zh = "<gallery>old.png</gallery>\n[[en:Example/Gallery]]\n"
+    en = (
+        "<gallery>\n"
+        "File:无扩展名贝阿托莉丝|贝阿托莉丝\n"
+        "アル・テスト.png|上<br>下 “说明”\n"
+        "</gallery>\n"
+        "[[File:アル・テスト.png|thumb|贝阿托莉丝]]\n"
+    )
+    page = _FakeZhPage(zh)
+    assert _run_real_gallery(monkeypatch, page, en) == 1
+    baseline = page.text
+    saves = _run_formal_replace_editpage(
+        monkeypatch, fix_name, {"角色:甲/图库": baseline}
+    )
+    assert saves == [], (fix_name, saves)
+
+    # 正面对照：同一正式入口对散文真实写入 editpage，证明拦截有效
+    positive = {
+        "fix:translation": (
+            "正文贝阿托莉丝与精靈。",
+            "正文碧翠丝与{{Seirei or Elf}}。",
+        ),
+        "fix:misc": ("散文・与“引号”。", "散文·与「引号」。"),
+        "fix:anti-ve": ("甲<br>乙", "甲\n\n乙"),
+        "fix:date": ("发售 July 2026", "发售 2026-07"),
+    }[fix_name]
+    pos_saves = _run_formal_replace_editpage(
+        monkeypatch, fix_name, {"普通条目": positive[0]}
+    )
+    assert [t for t, _ in pos_saves] == ["普通条目"]
+    assert pos_saves[0][1] == positive[1]
+
+    # 同一页面兼有图库与正文触发词时，截获的 editpage 载荷只改图库外正文
+    mixed = baseline + "\n图外贝阿托莉丝 ・ “引号” July 2026 换<br>行\n"
+    gal_block = baseline.split("<gallery>", 1)[1].split("</gallery>", 1)[0]
+    mixed_saves = _run_formal_replace_editpage(monkeypatch, fix_name, {"混合页": mixed})
+    assert len(mixed_saves) == 1
+    payload = mixed_saves[0][1]
+    assert payload.split("<gallery>", 1)[1].split("</gallery>", 1)[0] == gal_block
+    outside = payload.split("</gallery>", 1)[1]
+    expected_outside = {
+        "fix:translation": "图外碧翠丝",
+        "fix:misc": "·",
+        "fix:anti-ve": "换\n\n行",
+        "fix:date": "2026-07",
+    }[fix_name]
+    assert expected_outside in outside
+
+
+def test_gallery_invalid_isbn_does_not_block_save_or_next_page(monkeypatch):
+    import pywikibot.exceptions as exc
+
+    page1 = _FakeZhPage(
+        "<gallery>old1.png</gallery>\nISBN 123-4\n[[en:A/Gallery]]\n",
+        title="甲/图库",
+    )
+    page2 = _FakeZhPage(
+        "<gallery>old2.png</gallery>\n[[en:B/Gallery]]\n", title="乙/图库"
+    )
+    en_by_title = {
+        "A/Gallery": "<gallery>\nnew1.png\n</gallery>",
+        "B/Gallery": "<gallery>\nnew2.png\n</gallery>",
+    }
+    monkeypatch.setattr(g.pwb.config, "simulate", False)
+    from pywikibot.site import BaseSite
+
+    monkeypatch.setattr(g.pwb, "Site", lambda *a, **k: BaseSite("en", "re0"))
+    monkeypatch.setattr(
+        g,
+        "query_pages",
+        lambda site, titles, **params: {
+            t: {
+                "title": t,
+                "revisions": [
+                    {"revid": 1, "slots": {"main": {"content": en_by_title[t]}}}
+                ],
+            }
+            for t in titles
+        },
+    )
+    monkeypatch.setattr(
+        g, "page_text", lambda p: p["revisions"][0]["slots"]["main"]["content"]
+    )
+
+    g.GalleryBot.treat_page(SimpleNamespace(current_page=page1))
+    assert (
+        len(page1.saves) == 1
+        and "new1.png" in page1.text
+        and "ISBN 123-4" in page1.text
+    )
+
+    g.GalleryBot.treat_page(SimpleNamespace(current_page=page1))
+    assert len(page1.saves) == 1  # 第二轮固定 en 源不再触发图库保存
+
+    g.GalleryBot.treat_page(SimpleNamespace(current_page=page2))
+    assert len(page2.saves) == 1 and "new2.png" in page2.text
+
+    # 取数系统错误仍上抛
+    def fail_query(*a, **k):
+        raise exc.ServerError("outage")
+
+    monkeypatch.setattr(g, "query_pages", fail_query)
+    with pytest.raises(exc.ServerError, match="outage"):
+        g.GalleryBot.treat_page(
+            SimpleNamespace(current_page=_FakeZhPage("<gallery>x</gallery>\n[[en:Y]]"))
+        )
+
+    # 保存系统错误（非 EditConflictError）仍上抛
+    monkeypatch.setattr(
+        g,
+        "query_pages",
+        lambda *a, **k: {
+            "Y": {
+                "revisions": [
+                    {
+                        "revid": 1,
+                        "slots": {"main": {"content": "<gallery>new</gallery>"}},
+                    }
+                ]
+            }
+        },
+    )
+    bad_save_page = _FakeZhPage("<gallery>old</gallery>\n[[en:Y]]")
+
+    def fail_save(**kwargs):
+        raise exc.ServerError("save outage")
+
+    monkeypatch.setattr(bad_save_page, "save", fail_save)
+    with pytest.raises(exc.ServerError, match="save outage"):
+        g.GalleryBot.treat_page(SimpleNamespace(current_page=bad_save_page))
+
+
+def test_caption_normalization_respects_protection_across_gallery_boundary():
+    text = (
+        "贝阿托莉丝<!--as-is-->\n<gallery>\n"
+        "Test.png|贝阿托莉丝 <!--/as-is-->贝阿托莉丝\n</gallery>\n"
+        "“不改图库外”"
+    )
+    expected = text.replace("<!--/as-is-->贝阿托莉丝", "<!--/as-is-->碧翠丝")
+    assert g.normalize_gallery_captions(text) == expected
+    assert g.normalize_gallery_captions(expected) == expected
