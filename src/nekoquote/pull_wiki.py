@@ -5,35 +5,27 @@
 完整重放并逐月核对后发布源数据、构建产物、部署快照和基线清单。
 """
 
+import copy
 import json
 import re
 import shutil
 import sys
-from collections import Counter
-from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pywikibot
 from pywikibot import pagegenerators
 
-from . import DATA, bootstrap, build
+from . import DATA, bootstrap, build, receipts
 from .build import STATUS_RE, parse_table, strip_tco
 from .lua_table import field_value
 from .publication import publish
 from .state import PENDING, pending_ids, state_lock, write_json
+from .verify_rt import live_losses, translation_rules
 
 MONTH_RE = re.compile(r"^NekoQuote/(\d{4}-\d{2})$")
 MENTION_RE = re.compile(r"^(@\w+\s*)+")
 BR_RE = re.compile(r"\s*\r?\n\s*")
-
-
-@lru_cache(maxsize=1)
-def translation_rules():
-    """常驻 fix:translation 的真实确定性重放器（懒加载并缓存）。"""
-    from src.tools.audit_translation_log import _build_replay
-
-    return _build_replay(Counter())
 
 
 def _same_text(left: str, right: str) -> bool:
@@ -180,16 +172,45 @@ def field_changed(month, tid, name, target, present) -> bool:
     return True
 
 
-def writeback_entry(month: str, fields: list, zh: dict, tw: dict) -> tuple[int, int]:
-    """单条目字段回写（非 lua_base 月份）。返回 (zh.json 改动数, tweets.json 改动数)。"""
+def writeback_entry(
+    month: str,
+    fields: list,
+    zh: dict,
+    tw: dict,
+    live_names: set[str] | None = None,
+    local_only: set[tuple[str, str]] | None = None,
+) -> tuple[int, int]:
+    """单条目字段回写（非 lua_base 月份）。返回 (zh.json 改动数, tweets.json 改动数)。
+
+    传入 ``live_names``（上次确认上线时非空的字段名集合）时按三方比较：线上缺行
+    且上次上线也没有该字段，不视为人工删除，保留本地尚未部署的补译。
+    """
     m = STATUS_RE.search(field_value(fields, "src"))
     if not m or m.group(1) not in tw:
         return 0, 0
     tid = m.group(1)
+    qid = question_id(tid, tw)
     present = {name: (quote, raw) for name, quote, raw in fields}
-    targets, created = build_targets(tid, question_id(tid, tw), present, zh, tw)
+    targets, created = build_targets(tid, qid, present, zh, tw)
     n_zh = n_tw = 0
     for name, target in targets.items():
+        if live_names is not None and name not in present and name not in live_names:
+            # 只有可构建（正文署名齐全）或提问的本地补译才作为待发补译保留；
+            # 无署名的残缺 zh 记录仍走原清理逻辑，避免并入时因缺 provider/model 失败。
+            rec = target[0]
+            pending_backfill = (
+                target[1] == "zh"
+                and rec.get("zh")
+                and rec.get("provider")
+                and rec.get("model")
+                and not rec.get("zh_deleted")
+            ) or (target[1] == "qzh" and rec.get("qzh"))
+            if target[2] is not None or pending_backfill:
+                if local_only is not None and target[2] is None:
+                    owner = tid if name == "t" else qid
+                    if owner:
+                        local_only.add((owner, target[1]))
+                continue
         if not field_changed(month, tid, name, target, present):
             continue
         if target[2] is None:
@@ -202,29 +223,40 @@ def writeback_entry(month: str, fields: list, zh: dict, tw: dict) -> tuple[int, 
     return n_zh, n_tw
 
 
-def _stage_pages(stage, pages, zh, tw):
+def _live_field_names(text: str | None) -> dict[str, set[str]]:
+    if not text:
+        return {}
+    try:
+        entries = parse_table(text)
+    except ValueError:
+        return {}
+    result: dict[str, set[str]] = {}
+    for fields, _ in entries:
+        match = STATUS_RE.search(field_value(fields, "src"))
+        if match:
+            result[match.group(1)] = {
+                name for name, _, _ in fields if field_value(fields, name)
+            }
+    return result
+
+
+def _stage_pages(stage, pages, zh, tw, confirmed=None, local_only=None):
     """只改临时基线及内存记录。不能把人工增改的正文记到旧模型名下。"""
+    confirmed = confirmed or {}
     base = stage / "lua_base"
     original_ids = build.base_status_ids(stage)
     online_pages = {}
     n_zh = n_tw = n_base = 0
-    rule_cache: dict[str, bool] = {}
-
-    def is_rule_month(month: str, online_text: str) -> bool:
-        if month not in rule_cache:
-            live_file = DATA / "lua_live" / f"{month}.lua"
-            rule_cache[month] = bool(
-                live_file.is_file()
-                and rule_only_tq_replay(
-                    live_file.read_text(encoding="utf-8"), online_text
-                )
-            )
-        return rule_cache[month]
-
     preloaded = pagegenerators.PreloadingGenerator(pages.values())
     for month, page in zip(pages, preloaded, strict=True):
         online = page.text.rstrip("\n") + "\n"
         entries = parse_table(online)
+        live_text = confirmed.get(month)
+        live_file = DATA / "lua_live" / f"{month}.lua"
+        if live_text is None and live_file.is_file():
+            live_text = live_file.read_text(encoding="utf-8")
+        live_names = _live_field_names(live_text)
+        rule_month = None
         baseline = base / f"{month}.lua"
         if baseline.exists():
             old = parse_table(baseline.read_text(encoding="utf-8"))
@@ -239,15 +271,23 @@ def _stage_pages(stage, pages, zh, tw):
             translated = field_value(fields, "t")
             # 整表 == 已确认 live 的真实规则重放且仅 t/q 变化时，归一差异由下方
             # writeback 写回 zh.json（沿用 provider/model），稍后仍须逐字重放核对。
-            if (
-                translated
-                and translated != zh.get(tid, {}).get("zh")
-                and not is_rule_month(month, online)
-            ):
-                raise ValueError(
-                    f"{month} {tid} 人工新增或改写译文无法沿用模型署名，请核实来源"
-                )
-            changed_zh, changed_tw = writeback_entry(month, fields, zh, tw)
+            if translated and translated != zh.get(tid, {}).get("zh"):
+                if rule_month is None:
+                    rule_month = live_text is not None and rule_only_tq_replay(
+                        live_text, online
+                    )
+                if not rule_month:
+                    raise ValueError(
+                        f"{month} {tid} 人工新增或改写译文无法沿用模型署名，请核实来源"
+                    )
+            changed_zh, changed_tw = writeback_entry(
+                month,
+                fields,
+                zh,
+                tw,
+                live_names=live_names.get(tid, set()),
+                local_only=local_only,
+            )
             n_zh += changed_zh
             n_tw += changed_tw
         if refresh_base(month, online, base):
@@ -267,18 +307,19 @@ def _snapshot_ids(directory: Path) -> set[str]:
     return ids
 
 
-def _matches_raw_month(month, online, generated, zh, tw) -> bool:
+def _matches_raw_month(month, online, generated, zh, tw, confirmed) -> bool:
     """只规范化已清空的译文字段和可从旧快照确认的原署名；其余字节必须相同。"""
     entries = parse_table(online)
     if online != build.emit_table([{"fields": fields} for fields, _ in entries]):
         return False
     live = DATA / "lua_live" / f"{month}.lua"
-    sources = set()
-    if live.is_file():
-        sources = {
-            field_value(fields, "src")
-            for fields, _ in parse_table(live.read_text(encoding="utf-8"))
-        }
+    if confirmed is None and live.is_file():
+        confirmed = live.read_text(encoding="utf-8")
+    sources = (
+        {field_value(fields, "src") for fields, _ in parse_table(confirmed)}
+        if confirmed is not None
+        else set()
+    )
     cleaned = []
     for fields, _ in entries:
         src = field_value(fields, "src")
@@ -309,7 +350,11 @@ def _replay(stage, pages):
     shutil.copytree(DATA / "lua_base", stage / "lua_base")
     if (DATA / "ep_marks.json").exists():
         shutil.copyfile(DATA / "ep_marks.json", stage / "ep_marks.json")
-    online, n_zh, n_tw, n_base = _stage_pages(stage, pages, zh, tw)
+    confirmed_receipts = receipts.load(DATA)
+    local_only: set[tuple[str, str]] = set()
+    online, n_zh, n_tw, n_base = _stage_pages(
+        stage, pages, zh, tw, confirmed=confirmed_receipts, local_only=local_only
+    )
     if not online:
         raise ValueError("未取得月表")
     # 不能用本次刚吸收的 raw 项反证旧库完整；逐条以线上 src 为准。
@@ -325,12 +370,52 @@ def _replay(stage, pages):
     confirmed_pending = pending_ids(DATA / PENDING.name)
     candidates = confirmed_pending & local
     live_ids = _snapshot_ids(DATA / "lua_live") if candidates else set()
+    for text in confirmed_receipts.values():
+        for fields, _ in parse_table(text):
+            live_ids.update(STATUS_RE.findall(field_value(fields, "src")))
     unpub_missing = (candidates - live_ids) - ids
     if missing := local - ids - unpub_missing:
         raise ValueError(f"wiki 月表缺少本地 raw 条目：{sorted(missing)[:10]}")
-    write_json(stage / "zh.json", zh)
-    # 先验证已上线部分。只在确有未发条目时才需要第二次构建。
+
+    online_t_tids: set[str] = set()
+    online_q_qids: set[str] = set()
+    online_rows: list[list] = []
+    for text in online.values():
+        for fields, _ in parse_table(text):
+            online_rows.append(fields)
+            tid_match = STATUS_RE.search(field_value(fields, "src"))
+            if field_value(fields, "t") and tid_match:
+                online_t_tids.add(tid_match.group(1))
+            qid = (
+                question_id(tid_match.group(1), tw)
+                if tid_match and tid_match.group(1) in tw
+                else None
+            )
+            if field_value(fields, "q") and qid:
+                online_q_qids.add(qid)
+
+    # 本地尚未上线过的补译不属于线上人工清空：先按不含这些补译的 zh 验证线上稿，
+    # 再用完整 zh/tw 重建，把补译和未发 pending 一并并入本地月表。
+    strip_fields = {
+        (owner, key)
+        for owner, key in local_only
+        if (key == "zh" and owner not in online_t_tids)
+        or (key == "qzh" and owner not in online_q_qids)
+    }
+    zh_online = copy.deepcopy(zh)
+    for owner, key in strip_fields:
+        rec = zh_online.get(owner)
+        if rec:
+            rec.pop(key, None)
+            if key == "zh":
+                rec.pop("provider", None)
+                rec.pop("model", None)
+            if not rec:
+                zh_online.pop(owner, None)
+
+    # 先验证已上线部分。只在确有未发条目或待发补译时才需要第二次构建。
     published = {k: v for k, v in tw.items() if k not in unpub_missing}
+    write_json(stage / "zh.json", zh_online)
     write_json(stage / "tweets.json", published)
     build.main(stage)
     generated = {
@@ -341,37 +426,53 @@ def _replay(stage, pages):
         if online[month] == generated[month]:
             continue
         if month in base_months or not _matches_raw_month(
-            month, online[month], generated[month], zh, tw
+            month,
+            online[month],
+            generated[month],
+            zh_online,
+            tw,
+            confirmed_receipts.get(month),
         ):
             different.add(month)
     missing_live = {p.stem for p in (DATA / "lua_live").glob("*.lua")} - online.keys()
+    missing_live.update(confirmed_receipts.keys() - online.keys())
     if different or missing_live:
         raise ValueError(f"月份缺失或无法逐字重放：{sorted(different | missing_live)}")
-    if unpub_missing:
-        write_json(stage / "tweets.json", tw)
+
+    write_json(stage / "zh.json", zh)
+    write_json(stage / "tweets.json", tw)
+    if unpub_missing or strip_fields:
         build.main(stage)
         rebuilt = _snapshot_ids(stage / "lua")
         if not unpub_missing <= rebuilt:
             raise ValueError("待部署条目未能完整合并到月表")
+        merged_rows = [
+            fields
+            for p in (stage / "lua").glob("*.lua")
+            for fields, _ in parse_table(p.read_text(encoding="utf-8"))
+        ]
+        if losses := live_losses(online_rows, merged_rows, zh, tw):
+            raise ValueError(f"合并待发数据后线上内容未完整保留：{losses[:3]}")
 
     live_stage = stage / "lua_live"
     live_stage.mkdir()
     for month, text in online.items():
         (live_stage / f"{month}.lua").write_text(text, encoding="utf-8")
     bootstrap.write_complete(stage / "lua_base", stage / "lua_base.complete")
-    publish(
-        DATA,
-        stage,
-        (
-            "lua_base",
-            "zh.json",
-            "tweets.json",
-            "lua",
-            "main.lua",
-            "lua_live",
-            "lua_base.complete",
-        ),
+    targets = (
+        "lua_base",
+        "zh.json",
+        "tweets.json",
+        "lua",
+        "main.lua",
+        "lua_live",
+        "lua_base.complete",
     )
+    if confirmed_receipts:
+        # 先验证并一起切换，避免中断留下与 lua_live 冲突的旧回执。
+        receipts.update(stage, {m: online[m].rstrip("\n") for m in confirmed_receipts})
+        targets += (receipts.path(stage).name,)
+    publish(DATA, stage, targets)
     print(
         f"重放核对 {len(online)} 张，基线刷新 {n_base} 张，zh.json 回写 {n_zh} 处，tweets.json 回写 {n_tw} 处"
     )

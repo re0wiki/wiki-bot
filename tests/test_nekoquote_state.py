@@ -49,7 +49,7 @@ def test_simulation_isolates_sync_and_preserves_next_run(
     def snapshot():
         return {p: p.read_bytes() if p.is_file() else None for p in data.rglob("*")}
 
-    def fetch(session, *, stop_id, stop_before):
+    def fetch(session, *, stop_id, stop_before, **_kwargs):
         calls.append((stop_id, stop_before))
         return ({"200": "新推"} if case == "new" else {}), "200"
 
@@ -126,7 +126,7 @@ def test_auto_retries_pending_chain_before_advancing(monkeypatch, tmp_path):
     monkeypatch.setattr(auto, "script_args", lambda: False)
     monkeypatch.setattr(auto.pwb, "info", lambda *args: None)
 
-    def fetch_quotes(session, *, stop_id=None, stop_before=None):
+    def fetch_quotes(session, *, stop_id=None, stop_before=None, **_kwargs):
         assert stop_id == "100"
         assert stop_before is None
         return {"200": "日文"}, "200"
@@ -171,7 +171,7 @@ def test_fetch_failure_preserves_state(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(auto, "run_chain", lambda: calls.append("chain"))
 
-    def fetch_quotes(session, *, stop_id=None, stop_before=None):
+    def fetch_quotes(session, *, stop_id=None, stop_before=None, **_kwargs):
         raise RuntimeError("injected network failure")
 
     monkeypatch.setattr(auto, "fetch_quotes", fetch_quotes)
@@ -201,7 +201,7 @@ def test_fbk_state_migrates_with_backfill(monkeypatch, tmp_path):
 
     fetch_calls = []
 
-    def fetch_quotes(session, *, stop_id=None, stop_before=None):
+    def fetch_quotes(session, *, stop_id=None, stop_before=None, **_kwargs):
         fetch_calls.append((stop_id, stop_before))
         if len(fetch_calls) == 1:
             assert stop_id is None
@@ -247,7 +247,7 @@ def test_bootstrap_seeds_latest_original_without_backfill(monkeypatch, tmp_path)
     monkeypatch.setattr(auto.pwb, "info", lambda *args: None)
     monkeypatch.setattr(auto, "latest_original_id", lambda session: "900")
 
-    def fetch_quotes(session, *, stop_id=None, stop_before=None):
+    def fetch_quotes(session, *, stop_id=None, stop_before=None, **_kwargs):
         assert stop_id == "900"
         assert stop_before is None
         return {}, "900"
@@ -292,7 +292,7 @@ def test_bootstrap_seed_retries_while_state_is_missing(monkeypatch, tmp_path):
     monkeypatch.setattr(auto, "script_args", lambda: False)
     monkeypatch.setattr(auto.pwb, "info", lambda *args: None)
 
-    def fetch_quotes(session, *, stop_id=None, stop_before=None):
+    def fetch_quotes(session, *, stop_id=None, stop_before=None, **_kwargs):
         assert stop_id == "900"
         assert stop_before is None
         return {}, "900"
@@ -428,7 +428,7 @@ def test_concurrent_ingress_does_not_lose_tweets(monkeypatch, tmp_path):
     monkeypatch.setattr(auto.pwb, "info", lambda *args: None)
     monkeypatch.setattr(auto, "run_chain", lambda: None)
 
-    def fetch_quotes(session, *, stop_id=None, stop_before=None):
+    def fetch_quotes(session, *, stop_id=None, stop_before=None, **_kwargs):
         tid = "201" if threading.current_thread().name == "worker-a" else "202"
         return {tid: "日文"}, tid
 
@@ -583,7 +583,7 @@ def test_auto_recovers_legacy_empty_pending_before_new_batch(monkeypatch, tmp_pa
     monkeypatch.setattr(
         auto,
         "fetch_quotes",
-        lambda s, *, stop_id, stop_before: ({"300": "新推"}, "300"),
+        lambda s, *, stop_id, stop_before, **_kwargs: ({"300": "新推"}, "300"),
     )
     seen = []
     outcome = {"fail": True}
@@ -750,8 +750,8 @@ def test_auto_empty_text_original_and_null_cursor_do_not_advance_watermark(
     monkeypatch.setattr(
         auto,
         "fetch_quotes",
-        lambda s, *, stop_id, stop_before: fxtwitter.fetch_quotes(
-            s, stop_id=stop_id, stop_before=stop_before
+        lambda s, *, stop_id, stop_before, **_kwargs: fxtwitter.fetch_quotes(
+            s, stop_id=stop_id, stop_before=stop_before, **_kwargs
         ),
     )
 
@@ -909,7 +909,7 @@ def test_auto_legacy_null_last_original_id_migrates_without_crash(
     nq_state.write_json(state, {"source": auto.SOURCE, "last_original_id": None})
     seen = []
 
-    def fake_fetch(session, *, stop_id, stop_before):
+    def fake_fetch(session, *, stop_id, stop_before, **_kwargs):
         seen.append((stop_id, stop_before))
         return {}, None
 
@@ -949,7 +949,7 @@ def test_auto_recovers_partial_months_before_storing_new_push(monkeypatch, tmp_p
     monkeypatch.setattr(
         auto,
         "fetch_quotes",
-        lambda s, *, stop_id, stop_before: ({"202": "同月新推"}, "202"),
+        lambda s, *, stop_id, stop_before, **_kwargs: ({"202": "同月新推"}, "202"),
     )
 
     def fake_chain():
@@ -1006,3 +1006,271 @@ def test_pending_marker_helpers_and_ingress_ids(monkeypatch, tmp_path):
     merge._store_new_tweets(mtw, {}, {"2105311705297846272": "手合"})
     mmarker = json.loads((mdata / "chain_pending.json").read_text(encoding="utf-8"))
     assert mmarker["ids"] == ["2105311705297846272"]
+
+
+def _tl_item(tid, text="正文"):
+    return {
+        "type": "status",
+        "id": str(tid),
+        "text": text,
+        "created_timestamp": int(tid),
+        "author": {"screen_name": "nezumiironyanko"},
+        "reposted_by": None,
+    }
+
+
+class _TimelineSession:
+    def __init__(self):
+        self.routes = {}
+        self.calls = []
+
+    def set_pages(self, *pages):
+        self.routes = {}
+        cursor = None
+        for i, items in enumerate(pages):
+            nxt = f"c{i}" if i + 1 < len(pages) else None
+            self.routes[cursor] = {
+                "code": 200,
+                "results": list(items),
+                "cursor": {"bottom": nxt},
+            }
+            cursor = nxt
+
+    def get(self, url, *, params, timeout):
+        self.calls.append(params.copy())
+        payload = self.routes.get(
+            params.get("cursor"),
+            {"code": 200, "results": [], "cursor": {"bottom": None}},
+        )
+        return SimpleNamespace(
+            status_code=200,
+            raise_for_status=lambda: None,
+            json=lambda: payload,
+        )
+
+
+def _read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_auto_middle_empty_gap_tracked_and_recovered_without_extra_chain(
+    monkeypatch, tmp_path
+):
+    _data, state, pending, tweets = _setup_auto_env(monkeypatch, tmp_path)
+    session = _TimelineSession()
+    monkeypatch.setattr(auto, "make_session", lambda: session)
+    chains = []
+    monkeypatch.setattr(auto, "run_chain", lambda: chains.append("chain"))
+
+    # 水位 100；300 有文、200 暂时空文：300 入库并推进水位，200 记入待核空文。
+    session.set_pages([_tl_item(300, "新"), _tl_item(200, ""), _tl_item(100, "边界")])
+    auto.main()
+    assert set(_read_json(tweets)) == {"300"}
+    assert _read_json(state)["last_original_id"] == "300"
+    assert _read_json(state)["empty_ids"] == ["200"]
+    assert chains == ["chain"]
+    assert not pending.exists()
+    assert len(session.calls) == 1
+
+    # 次轮 200 仍空：不重复跑全链（无新增零翻译），已见过的空文不额外翻页。
+    session.calls.clear()
+    auto.main()
+    assert set(_read_json(tweets)) == {"300"}
+    assert _read_json(state)["last_original_id"] == "300"
+    assert _read_json(state)["empty_ids"] == ["200"]
+    assert chains == ["chain"]
+    assert not pending.exists()
+    assert len(session.calls) == 1
+
+    # 200 补到正文且同时来新推 400：两者一起正常入库部署并清除空文标记。
+    session.calls.clear()
+    session.set_pages(
+        [
+            _tl_item(400, "更新"),
+            _tl_item(300, "新"),
+            _tl_item(200, "补文"),
+            _tl_item(100, "边界"),
+        ]
+    )
+    auto.main()
+    stored = _read_json(tweets)
+    assert set(stored) == {"200", "300", "400"}
+    assert stored["200"]["text"] == "补文"
+    assert stored["400"]["text"] == "更新"
+    assert stored["200"]["src"] == auto.SOURCE
+    assert _read_json(state) == {
+        "source": auto.SOURCE,
+        "last_original_id": "400",
+    }
+    assert chains == ["chain", "chain"]
+    assert not pending.exists()
+    assert len(session.calls) == 1
+
+
+def test_auto_permanent_media_gap_never_blocks_new_or_scans_forever(
+    monkeypatch, tmp_path
+):
+    _data, state, pending, tweets = _setup_auto_env(monkeypatch, tmp_path)
+    session = _TimelineSession()
+    monkeypatch.setattr(auto, "make_session", lambda: session)
+    chains = []
+    monkeypatch.setattr(auto, "run_chain", lambda: chains.append("chain"))
+
+    session.set_pages([_tl_item(300, "新"), _tl_item(200, ""), _tl_item(100, "边界")])
+    auto.main()
+    assert _read_json(state)["empty_ids"] == ["200"]
+
+    # 永久媒体空文 200 仍在：后续正常新推照常入库推进，不被 200 卡住。
+    session.set_pages(
+        [
+            _tl_item(401, "四"),
+            _tl_item(300, "新"),
+            _tl_item(200, ""),
+            _tl_item(100, "边界"),
+        ]
+    )
+    auto.main()
+    assert set(_read_json(tweets)) == {"300", "401"}
+    assert _read_json(state)["last_original_id"] == "401"
+    assert _read_json(state)["empty_ids"] == ["200"]
+    assert len(chains) == 2
+
+    # 200 被作者删除而从时间线消失：复查有界且不报错，水位和正常链不受影响。
+    session.calls.clear()
+    session.set_pages(
+        [
+            _tl_item(402, "五"),
+            _tl_item(401, "四"),
+            _tl_item(300, "新"),
+            _tl_item(100, "边界"),
+        ],
+        [_tl_item(250, "旧"), _tl_item(90, "更早")],
+    )
+    auto.main()
+    assert set(_read_json(tweets)) == {"300", "401", "402"}
+    assert _read_json(state)["last_original_id"] == "402"
+    assert not pending.exists()
+    assert len(chains) == 3
+    assert len(session.calls) == 2
+
+    # 无新推时 200 仍未再现：不再触发全链，也不刷翻译。
+    session.set_pages([_tl_item(402, "五"), _tl_item(401, "四"), _tl_item(300, "新")])
+    auto.main()
+    assert len(chains) == 3
+    assert set(_read_json(tweets)) == {"300", "401", "402"}
+    assert not pending.exists()
+
+
+def test_auto_middle_gap_chain_failure_preserves_watermark_and_recovers(
+    monkeypatch, tmp_path
+):
+    _data, state, pending, tweets = _setup_auto_env(monkeypatch, tmp_path)
+    initial_state = _read_json(state)
+    session = _TimelineSession()
+    monkeypatch.setattr(auto, "make_session", lambda: session)
+    session.set_pages([_tl_item(300, "新"), _tl_item(200, ""), _tl_item(100, "边界")])
+    outcome = {"fail": True}
+    chains = []
+
+    def fake_chain():
+        keys = sorted(_read_json(tweets))
+        chains.append(keys)
+        if outcome["fail"]:
+            raise SystemExit("injected chain failure")
+
+    monkeypatch.setattr(auto, "run_chain", fake_chain)
+    with pytest.raises(SystemExit, match="injected chain failure"):
+        auto.main()
+
+    # 全链失败：水位与状态文件原样保留，pending 保留，不越过未确认项。
+    assert _read_json(state) == initial_state
+    assert pending.exists()
+    assert set(_read_json(tweets)) == {"300"}
+
+    outcome["fail"] = False
+    session.set_pages(
+        [_tl_item(300, "新"), _tl_item(200, "补文"), _tl_item(100, "边界")]
+    )
+    auto.main()
+    assert set(_read_json(tweets)) == {"200", "300"}
+    assert _read_json(state) == {
+        "source": auto.SOURCE,
+        "last_original_id": "300",
+    }
+    assert not pending.exists()
+
+
+def test_auto_check_ids_across_pages_keeps_exact_boundary(monkeypatch, tmp_path):
+    _data, state, _pending, tweets = _setup_auto_env(monkeypatch, tmp_path)
+    nq_state.write_json(
+        state,
+        {"source": auto.SOURCE, "last_original_id": "300", "empty_ids": ["200"]},
+    )
+    nq_state.write_json(tweets, {"300": {"text": "新", "author": "nezumiironyanko"}})
+    session = _TimelineSession()
+    monkeypatch.setattr(auto, "make_session", lambda: session)
+    chains = []
+    monkeypatch.setattr(auto, "run_chain", lambda: chains.append("chain"))
+
+    # 页内乱序 + 跨页才遇到旧空文 200 与水位 300；边界页处理完即停，不抓第 3 页。
+    session.set_pages(
+        [_tl_item(350, "乱序"), _tl_item(400, "新400"), _tl_item(380, "乱序")],
+        [
+            _tl_item(200, "补200"),
+            _tl_item(150, "界下旧推"),
+            _tl_item(300, "水位"),
+            _tl_item(250, "界下旧推"),
+        ],
+        [_tl_item(50, "不应抓取")],
+    )
+    auto.main()
+    assert set(_read_json(tweets)) == {"200", "300", "350", "380", "400"}
+    assert _read_json(tweets)["200"]["text"] == "补200"
+    assert _read_json(state) == {
+        "source": auto.SOURCE,
+        "last_original_id": "400",
+    }
+    assert chains == ["chain"]
+    assert len(session.calls) == 2
+    assert session.calls[1]["cursor"] == "c0"
+
+
+@pytest.mark.parametrize("raw_gaps", [None, "200", {}, [123, "abc"]])
+def test_auto_malformed_empty_ids_state_compatible(monkeypatch, tmp_path, raw_gaps):
+    _data, state, _pending, _tweets = _setup_auto_env(monkeypatch, tmp_path)
+    nq_state.write_json(
+        state,
+        {
+            "source": auto.SOURCE,
+            "last_original_id": "100",
+            "empty_ids": raw_gaps,
+        },
+    )
+    session = _TimelineSession()
+    monkeypatch.setattr(auto, "make_session", lambda: session)
+    session.set_pages([_tl_item(300, "新"), _tl_item(100, "边界")])
+    chains = []
+    monkeypatch.setattr(auto, "run_chain", lambda: chains.append("chain"))
+
+    auto.main()
+
+    assert chains == ["chain"]
+    assert _read_json(state) == {
+        "source": auto.SOURCE,
+        "last_original_id": "300",
+    }
+
+
+@pytest.mark.parametrize("empty_first", [True, False])
+def test_complete_duplicate_closes_gap(monkeypatch, tmp_path, empty_first):
+    _, state, _, tweets = _setup_auto_env(monkeypatch, tmp_path)
+    session = _TimelineSession()
+    monkeypatch.setattr(auto, "make_session", lambda: session)
+    monkeypatch.setattr(auto, "run_chain", lambda: None)
+    duplicate = [_tl_item(200, ""), _tl_item(200, "实际正文")]
+    if not empty_first:
+        duplicate.reverse()
+    session.set_pages([_tl_item(300, "新"), *duplicate, _tl_item(100, "边界")])
+    auto.main()
+    assert _read_json(tweets)["200"]["text"] == "实际正文"
+    assert "empty_ids" not in _read_json(state)

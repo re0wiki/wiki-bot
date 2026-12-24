@@ -1,7 +1,8 @@
 """部署：变更月表 + /doc 检查 + 主模块同步（对 lua_live 快照三方比对）。
 
-每个月表与其 /doc 均确认落盘并经独立 Page 实例回读一致后，才原子更新该月
-lua_live 快照；任一步失败保留旧快照，不重写人工差异、不复活已删月表。
+月表独立回读确认后先写持久回执；该月 /doc 也确认后才推进 lua_live 并清回执。
+因此 /doc 失败、进程重启、pull 推进快照或规则归一都不会漏补 /doc。直接调用
+``main()`` 也执行基线与 verify_rt 前置校验，避免已上线增量在写入前丢失。
 """
 
 import json
@@ -15,7 +16,7 @@ from pathlib import Path
 import pywikibot
 from pywikibot.exceptions import EditConflictError
 
-from . import DATA, bootstrap, build, verify_rt
+from . import DATA, bootstrap, build, receipts, verify_rt
 from .lua_table import field_value, parse_table
 from .publication import publish
 from .pull_wiki import question_id, rule_only_tq_replay
@@ -163,21 +164,28 @@ def _align_rule_drift(data: Path, month: str, online: str, baseline: str) -> boo
     return True
 
 
-def _deploy_month(site, month: str) -> bool:
+def _deploy_month(site, month: str, confirmed: str | None = None) -> bool:
     live = DATA / "lua_live" / f"{month}.lua"
     title = f"Module:NekoQuote/{month}"
     p = pywikibot.Page(site, title)
     online = p.text
     p_exists = p.exists()
-    if not p_exists and live.exists():
+    if not p_exists and (live.exists() or confirmed is not None):
         print(
             f"  {month} 线上月表已不存在但有部署基线（疑似人工删页）；不自动重建，中止",
             flush=True,
         )
         return False
     content = (DATA / "lua" / f"{month}.lua").read_text(encoding="utf-8")
-    if p_exists and live.exists() and not same_wiki_text(online, content):
-        baseline = live.read_text(encoding="utf-8")
+    if (
+        p_exists
+        and (live.exists() or confirmed is not None)
+        and not same_wiki_text(online, content)
+    ):
+        # /doc 未确认时，已回读月表才是最新基线；不可把人工回退认成旧快照未变。
+        baseline = (
+            confirmed if confirmed is not None else live.read_text(encoding="utf-8")
+        )
         if not same_wiki_text(online, baseline):
             if not _align_rule_drift(DATA, month, online, baseline):
                 print(
@@ -193,7 +201,7 @@ def _deploy_month(site, month: str) -> bool:
         # /doc 仍需检查，覆盖上次月表成功而 /doc 失败的重试。
         print(f"  {month} ≡（与线上一致，仅快照滞后或已写入）", flush=True)
     else:
-        if p_exists and not live.exists():
+        if p_exists and not live.exists() and confirmed is None:
             print(
                 f"  {month} 线上页面已存在但无部署基线；人工核对后再部署，中止",
                 flush=True,
@@ -211,6 +219,8 @@ def _deploy_month(site, month: str) -> bool:
     if not ok or not same_wiki_text(back, content):
         print(f"  {month} 独立回读与目标月表不一致；未确认部署，中止", flush=True)
         return False
+    # 月表已读回：先记持久回执再补 /doc；/doc 失败也不丢这份线上证明。
+    receipts.record(DATA, month, back)
     return True
 
 
@@ -241,6 +251,14 @@ def _deploy_doc(site, month: str) -> bool:
 
 
 def main() -> int:
+    with stage_lock(DATA):
+        if bootstrap.needed() or verify_rt.main():
+            print("语录基线或部署快照校验失败，拒绝部署", flush=True)
+            return 1
+        return _deploy_all()
+
+
+def _deploy_all() -> int:
     site = pywikibot.Site("zh", "re0")
     site.login()
     if site.user() != "IchiSanNi":
@@ -254,20 +272,23 @@ def main() -> int:
     processed = set()
     while True:
         changed = _changed_months()
-        print(f"变更月表 {len(changed)} 张（vs 上次部署）")
-        if not changed:
+        pending_receipts = receipts.load(DATA)
+        months = sorted(set(changed) | set(pending_receipts))
+        print(f"变更月表 {len(months)} 张（vs 上次部署/待补 doc 回执）")
+        if not months:
             break
-        for month in changed:
+        for month in months:
             proposal = month, (DATA / "lua" / f"{month}.lua").read_bytes()
             if proposal in processed:
                 print(f"{month} 出现重复部署稿；中止", flush=True)
                 return 1
             processed.add(proposal)
-            if not _deploy_month(site, month):
+            if not _deploy_month(site, month, pending_receipts.get(month)):
                 return 1
             if not _deploy_doc(site, month):
                 return 1
             _record_live(month)
+            receipts.discard(DATA, month)
     print("完成")
     return 0
 
@@ -276,7 +297,4 @@ if __name__ == "__main__":
     import argparse
 
     argparse.ArgumentParser(description=__doc__).parse_args()
-    with stage_lock(DATA):
-        if bootstrap.needed() or verify_rt.main():
-            raise SystemExit("语录基线或重放校验失败，拒绝部署")
-        sys.exit(main())
+    sys.exit(main())

@@ -1,5 +1,7 @@
 """FxTwitter v2 时间线采集：长月原创（含 Note Tweet 长文）。"""
 
+from collections.abc import Collection
+
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -7,6 +9,8 @@ from urllib3.util.retry import Retry
 API_ORIGIN = "https://api.fxtwitter.com"
 TIMELINE_URL = f"{API_ORIGIN}/2/profile/nezumiironyanko/statuses"
 AUTHOR = "nezumiironyanko"
+# 抵达水位后继续复查旧空文的最大额外页数，避免已删除或深埋空文拖成全时间线扫描。
+MAX_CHECK_PAGES = 5
 
 
 def make_session() -> requests.Session:
@@ -86,40 +90,66 @@ def _collect_page(
     newest: str | None,
     stop_id: str | None,
     stop_before: int | None,
-) -> tuple[str | None, bool]:
+    check_ids: set[str],
+    empty_ids: set[str] | None,
+) -> tuple[str | None, bool, set[str]]:
     stopped = False
+    seen_check: set[str] = set()
     for item in results:
         if not _is_original(item):
             continue
         tid = item["id"]
         if _reached_boundary(item, stop_id, stop_before):
             stopped = True
+        text = (item.get("text") or "").strip()
+        if tid in check_ids:
+            seen_check.add(tid)
+            if text:
+                quotes.setdefault(tid, text)
         if _at_or_before_boundary(item, stop_id, stop_before):
             continue
-        text = (item.get("text") or "").strip()
         if not text:
-            # 空正文未入库，不能让 newest 越过它推进水位导致后续漏扫。
+            # 空文本身不推进水位；被其他有文推越过的 ID 交由调用者保留。
+            if empty_ids is not None:
+                empty_ids.add(tid)
             continue
         quotes.setdefault(tid, text)
         if newest is None or int(tid) > int(newest):
             newest = tid
-    return newest, stopped
+    return newest, stopped, seen_check
 
 
 def fetch_quotes(
-    session, *, stop_id: str | None = None, stop_before: int | None = None
+    session,
+    *,
+    stop_id: str | None = None,
+    stop_before: int | None = None,
+    check_ids: Collection[str] | None = None,
+    empty_ids: set[str] | None = None,
 ) -> tuple[dict[str, str], str | None]:
     """抓取时间线中的原创，返回 {推 id: 正文} 与见过的最新原创 id。
 
     有界扫描须抵达 stop_id / stop_before；边界页处理完才停止，未抵达则报错。
+    check_ids 为水位下仍需复查的历史空文 id：补到正文也收入 quotes；抵达边界后
+    最多再翻 MAX_CHECK_PAGES 页查找未再见到的 id，未找到不报错。empty_ids 传入
+    集合时收集本次在边界以上遇到的空正文原创 id。
     """
     quotes: dict[str, str] = {}
     newest: str | None = None
     stopped = False
+    check = {str(tid) for tid in check_ids or ()}
+    seen_check: set[str] = set()
+    extra_pages = 0
     for results in _pages(session):
-        newest, stopped = _collect_page(results, quotes, newest, stop_id, stop_before)
+        newest, stopped_page, seen_page = _collect_page(
+            results, quotes, newest, stop_id, stop_before, check, empty_ids
+        )
+        stopped = stopped or stopped_page
+        seen_check |= seen_page
         if stopped:
-            break
+            if not check or check <= seen_check or extra_pages >= MAX_CHECK_PAGES:
+                break
+            extra_pages += 1
     if (stop_id is not None or stop_before is not None) and not stopped:
         raise RuntimeError("FxTwitter 时间线遍历结束，未抵达指定边界")
     return quotes, newest
