@@ -46,6 +46,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from pywikibot.exceptions import EditConflictError, NoCreateError
+from pywikibot.site import Namespace, NamespacesDict
 from src import atomic_json, wiki_http, wiki_text
 from src.wiki_write import wiki_write_lock
 
@@ -430,12 +431,13 @@ def split_categories(text: str) -> tuple[str, list[tuple[str, str]]]:
     pos = 0
     masked = active_text(text)
     for link in wikitextparser.parse(text).wikilinks:
-        ns, sep, name = link.target.partition(":")
+        target = re.sub(r"<!--.*?-->", "", link.target, flags=re.DOTALL)
+        ns, sep, name = target.partition(":")
         if not sep or ns.strip().casefold() not in {"category", "分类", "分類"}:
             continue  # [[:Category:X]] 是普通内链
         start, end = link.span
-        if masked[start:end] != text[start:end]:
-            continue  # 位于注释/nowiki 等失效区间内的链接不视为分类声明
+        if masked[start : start + 2] != "[[" or masked[end - 2 : end] != "]]":
+            continue  # 链接开闭括号位于注释/nowiki 等失效区间才不激活；内部注释不影响归类
         line_end = text.find("\n", end)
         if line_end == -1:
             line_end = len(text)
@@ -798,26 +800,39 @@ def convert_template_names(text):
     return text
 
 
+_TITLE_NAMESPACES = NamespacesDict(Namespace.builtin_namespaces())
+
+
+def _site_title_key(title):
+    """按离线站点的内置命名空间判断首字母，保留链接类型和原始锚点。"""
+    base, marker, anchor = title.partition("#")
+    bare = base.removeprefix(":")
+    prefix, sep, rest = bare.partition(":")
+    ns = _TITLE_NAMESPACES.lookup_name(prefix) if prefix and sep else None
+    # 「角色:」和「Re:」均属主空间标题的一部分，冒号后不是标题首字母。
+    name = wiki_text.normalize(rest if ns is not None else bare)
+    return base.startswith(":"), ns.id if ns is not None else 0, name, marker + anchor
+
+
 def convert_links(text, mapping):
     """en 内链目标 → zh 最终目标（resolve_links 的映射）；显示文字留给 agent 翻译。
 
-    首字母大小写回退：前置 cosmetic 的 cleanUpLinks 会把 [[Meteor|meteor]]
-    折叠成 [[meteor]]（MediaWiki 首字母大小写等价、管道冗余），而映射键是
-    en 原标题的大小写，直接查找会漏。
+    站点标题身份查找（空格/下划线归一、首字母大小写等价，命名空间与锚点各自保持）：
+    前置 cosmetic 的 cleanUpLinks 会把 [[Meteor|meteor]] 折叠成 [[meteor]]、把
+    [[Test_Page|Caption]] 写成 [[Test Page|Caption]]，而映射键是 en 原标题拼写，
+    按站点标题身份回查映射；有映射一律转换到终态。
     只替换各层链接自己的目标区间，图注/显示文字里的内链同样遍历且不被截断。
     """
+    by_key = {}
+    for k, v in mapping.items():
+        by_key.setdefault(_site_title_key(k), v)
 
     def lookup(target):
-        hit = mapping.get(target)
-        if hit is None and target:
-            for variant in (
-                target[0].upper() + target[1:],
-                target[0].lower() + target[1:],
-            ):
-                hit = mapping.get(variant)
-                if hit is not None:
-                    break
-        return hit
+        if not target:
+            return None
+        if target in mapping:
+            return mapping[target]
+        return by_key.get(_site_title_key(target))
 
     edits = []
     for t_start, t_end, has_pipe, target, nested_in_target in _wikilink_parts(text):
@@ -2295,8 +2310,15 @@ def _verify_link_baselines(old_body, new_body, conv, meta):
             | set(meta["unresolved_links"])
         ),
     }
+    allowed_keys = {
+        kind: {_site_title_key(u) for u in urls} for kind, urls in allowed.items()
+    }
     new_links = _link_targets(new_body)
-    bad = sorted(t for t in new_links if t not in allowed[_classify_link(t)])
+    bad = sorted(
+        t
+        for t in new_links
+        if _site_title_key(t) not in allowed_keys[_classify_link(t)]
+    )
     if bad:
         sys.exit("内链校验失败: " + ", ".join(bad))
 
@@ -2327,9 +2349,10 @@ def verify_edit(slug, meta, rev=None):
     - 最新编辑是本账号的管线内容发布，摘要和唯一标记都指向备料 en 版本；
     - 去除同步标记、分类与真正页首框架后仍有正文（Quote/Infobox 计为内容）；
     - 页首模板块除 To do 翻译类标注清理外逐行不变，语言链接尾块逐字不变；
-    - 正文内链目标（按 页面/文件/分类/语言链接 分类）与模板调用
-      不超出 link_map ∪ 未解析名 ∪ conv 骨架 ∪ zh 现文的白名单
-      （模板另含 nouns.txt 注入专名的模板值——Elf = {{Elf}} 类按令使用）；
+    - 正文内链目标按站点标题身份（_site_title_key：空格/下划线与首字母大小写等价，
+      命名空间与锚点独立）在 link_map 终态值、未解析名与 zh 已有目标（文件另含 conv 骨架
+      出现的）白名单内核验；
+    - 模板调用不超出 conv 骨架 ∪ zh 现文 ∪ nouns.txt 注入专名模板值的白名单；
     - 分类行与 zh 基线一致，机翻待校对恰一条（人类校对后手动摘除）。
     """
     if rev is None:

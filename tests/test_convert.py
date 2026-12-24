@@ -44,6 +44,30 @@ def test_convert_links_case_fallback():
     assert lt.convert_links("[[mystery]]", mapping) == "[[mystery]]"
 
 
+def test_convert_links_underscore_space_identity_keeps_namespace_and_anchor():
+    mapping = {
+        "Test_Page": "角色:目标",
+        "Minor Characters#Aheem Lavril": "角色:次要角色#Aheem",
+    }
+    assert lt.convert_links("[[Test Page|Caption]]", mapping) == "[[角色:目标|Caption]]"
+    assert (
+        lt.convert_links("[[test page|Caption]]", mapping)
+        == "[[test page|Caption]]"  # 非首字母 Page 大小写不同，不算同一标题
+    )
+    assert (
+        lt.convert_links("[[minor Characters#Aheem Lavril|A]]", mapping)
+        == "[[角色:次要角色#Aheem|A]]"
+    )
+    assert (
+        lt.convert_links("[[minor characters#Aheem Lavril|A]]", mapping)
+        == "[[minor characters#Aheem Lavril|A]]"  # 非首字母 C 大小写不同
+    )
+    assert (
+        lt.convert_links("[[Minor Characters#Other Anchor|A]]", mapping)
+        == "[[Minor Characters#Other Anchor|A]]"
+    )
+
+
 def test_resolve_links_normalized_redirect_chain_and_cycle(monkeypatch):
     response = {
         "query": {
