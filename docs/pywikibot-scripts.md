@@ -50,7 +50,7 @@ uv run python pwb/pwb.py <script> [生成器] [脚本选项] [-simulate]
 | `-newpages:x` / `-recentchanges:x` | 最新 x 个新页面 / 最近改动 |
 | `-random:x` / `-randomredirect:x` | 随机页面 / 随机重定向 |
 | `-lonelypages:x` / `-unusedfiles:x` / `-uncat` | 孤立页 / 未使用文件 / 未分类页 |
-| `-wantedpages:x` | 登记为缺失的目标；本站含模板存在性探测，实际显示红链用 `src/tools/redlinks_audit.py` |
+| `-wantedpages:x` | 登记为缺失的目标；本站含模板存在性探测，实际显示红链用 `src/tools/redlinks_audit.py`（ns 0/4/10/14 的非重定向页；失败轮只写 `.partial` 报告） |
 | `-usercontribs:用户名` | 某用户编辑过的页面 |
 | `-withoutinterwiki` | 缺跨语言链接的页 |
 

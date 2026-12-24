@@ -1,8 +1,13 @@
 """src/scripts/re0_move.py 的纯函数测试（不触碰 wiki）。"""
 
 import re
+from types import SimpleNamespace
+from unittest.mock import Mock
 
+import pytest
 from repo_loader import load_module
+
+from src.wiki_read import resolve_title
 
 mv = load_module("re0_move", "src/scripts/re0_move.py")
 
@@ -92,10 +97,68 @@ def test_manga_chapter_and_parts():
 def test_manga_part3_plus_not_moved():
     """Part 3+ 无 zh 先例，留人工。"""
     assert mv.resolve_move("Manga Arc 4 Chapter 70 Part 3") == (None, None)
+    assert mv.resolve_move("Manga Arc 4 Chapter 70 Part 3/Synopsis") == (None, None)
+
+
+def test_title_boundaries_and_expansion():
+    assert mv.resolve_move("Re:Zero Light Novel Volume 1.5") == (None, None)
+    assert mv.resolve_move("Manga Arc 4 Chapter 70a") == (None, None)
+    assert mv.resolve_move("王族诱拐案、" * 13)[1]
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_move_requires_completed_traversal_and_all_categories(monkeypatch, complete):
+    site = Mock()
+    monkeypatch.setattr(mv.pwb, "Site", Mock(return_value=site))
+    page = Mock()
+    page.title.return_value = "A"
+    bot = SimpleNamespace(
+        generator_completed=complete, pending=[(page, "A")], _do_move=Mock()
+    )
+    site.simple_request.return_value.submit.side_effect = [
+        {
+            "query": {
+                "pages": [
+                    {"title": "A", "categories": [{"title": "Category:Characters"}]}
+                ]
+            },
+            "continue": {"clcontinue": "cursor", "continue": "||"},
+        },
+        {
+            "query": {
+                "pages": [
+                    {
+                        "title": "A",
+                        "categories": [{"title": "Category:Disambiguations"}],
+                    }
+                ]
+            }
+        },
+    ]
+    mv.MoveBot.teardown(bot)
+    bot._do_move.assert_not_called()
+    assert site.simple_request.call_count == (2 if complete else 0)
 
 
 def test_manga_volume():
     assert mv.resolve_move("Manga Arc 4 Volume 14") == ("漫画:第4章第14卷", None)
+
+
+@pytest.mark.parametrize("revisions", [1, 2])
+def test_only_single_revision_redirect_can_be_replaced(monkeypatch, revisions):
+    site = object()
+    page = Mock(title=lambda: "源", namespace=lambda: 0)
+    target = Mock(site=site, namespace=lambda: 0)
+    target.exists.return_value = True
+    target.isRedirectPage.return_value = True
+    target.getRedirectTarget.return_value = page
+    target.revisions.return_value = iter(range(revisions))
+    monkeypatch.setattr(mv.pwb, "Page", Mock(return_value=target))
+    monkeypatch.setattr(mv.pwb.config, "simulate", False)
+    bot = SimpleNamespace(site=site, moved_sources=[])
+    mv.MoveBot._do_move(bot, page, "目标", "测试")
+    assert page.move.call_count == int(revisions == 1)
+    assert bot.moved_sources == (["源"] if revisions == 1 else [])
 
 
 def test_subpage_suffix():
@@ -232,17 +295,18 @@ def test_classify_unmapped_returns_none():
 
 # region _resolve_api_title（API normalized/redirects 链解析）
 def test_resolve_api_title_plain():
-    assert mv._resolve_api_title("A", {}, {}) == "A"
+    assert resolve_title("A", {}, {}) == "A"
 
 
 def test_resolve_api_title_normalized_and_redirect_chain():
     norm = {"demi-human": "Demi-human"}
     red = {"Demi-human": "Demi-Human", "Demi-Human": "Half-Human"}
-    assert mv._resolve_api_title("demi-human", norm, red) == "Half-Human"
+    assert resolve_title("demi-human", norm, red) == "Half-Human"
 
 
 def test_resolve_api_title_redirect_loop_terminates():
-    assert mv._resolve_api_title("A", {}, {"A": "B", "B": "A"}) in {"A", "B"}
+    with pytest.raises(ValueError, match="成环"):
+        resolve_title("A", {}, {"A": "B", "B": "A"})
 
 
 # endregion

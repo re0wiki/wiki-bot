@@ -435,3 +435,92 @@ def test_all_entry_names_stable_under_full_rule_chain():
     """所有条目名（含 fuzzy=False）在完整规则链下幂等。"""
     bad = [(e.std, normalize(e.std)) for e in ENTRIES if normalize(e.std) != e.std]
     assert not bad, f"以下条目名会被规则链二次改写: {bad}"
+
+
+@pytest.mark.parametrize(
+    ("text", "want"),
+    [
+        (
+            "| name_ja = 库鲁刚\n| name = 贝阿托莉丝\n",
+            "| name_ja = 库鲁刚\n| name = 碧翠丝\n",
+        ),
+        (
+            (
+                "{{Infobox character|name_ja = [[库鲁刚|贝阿托莉丝]]{{Foo|库鲁刚|a=b}}"
+                " | name = 贝阿托莉丝 | caption = 库鲁刚}}"
+            ),
+            (
+                "{{Infobox character|name_ja = [[库鲁刚|贝阿托莉丝]]{{Foo|库鲁刚|a=b}}"
+                " | name = 碧翠丝 | caption = 库尔干}}"
+            ),
+        ),
+        (
+            r"{{Infobox|name_ja={{Foo|[[库鲁刚|贝阿托莉丝]]|x=1}}|name=贝阿托莉丝}}",
+            r"{{Infobox|name_ja={{Foo|[[库鲁刚|贝阿托莉丝]]|x=1}}|name=碧翠丝}}",
+        ),
+        (
+            "| name_ja = {{Foo|贝阿托莉丝}} | alias = 贝阿托莉丝\r\n",
+            "| name_ja = {{Foo|贝阿托莉丝}} | alias = 碧翠丝\r\n",
+        ),
+        (
+            "{{Infobox|name_ja=|name=贝阿托莉丝}}",
+            "{{Infobox|name_ja=|name=碧翠丝}}",
+        ),
+        (
+            "| name_ja_romaji = 贝阿托莉丝",
+            "| name_ja_romaji = 碧翠丝",
+        ),
+    ],
+)
+def test_inline_name_ja_protects_value_only(text, want):
+    assert apply_translation(text) == want
+    assert apply_translation(want) == want
+
+
+@pytest.mark.parametrize(
+    ("text", "want"),
+    [
+        (
+            (
+                'q = "贝阿托莉丝",\n'
+                "jq = '库鲁刚\\'的贝阿托莉丝', -- 贝阿托莉丝\n"
+                'jt = "贝阿托莉丝的\\"库鲁刚",'
+            ),
+            (
+                'q = "碧翠丝",\n'
+                "jq = '库鲁刚\\'的贝阿托莉丝', -- 碧翠丝\n"
+                'jt = "贝阿托莉丝的\\"库鲁刚",'
+            ),
+        ),
+        (
+            r"jt = '贝阿托莉丝\\', jq = '库鲁刚'",
+            r"jt = '贝阿托莉丝\\', jq = '库尔干'",
+        ),
+        (
+            r"jt = '贝阿托莉丝\\'," + "\n" + r'jq = "库鲁刚", -- 贝阿托莉丝',
+            r"jt = '贝阿托莉丝\\'," + "\n" + r'jq = "库鲁刚", -- 碧翠丝',
+        ),
+        (
+            "  JT\t=\t'贝阿托莉丝' , jqx = \"库鲁刚\"",
+            "  JT\t=\t'贝阿托莉丝' , jqx = \"库尔干\"",
+        ),
+    ],
+)
+def test_lua_jq_jt_single_double_quotes_and_escapes(text, want):
+    assert apply_translation(text) == want
+
+
+@pytest.mark.parametrize(
+    ("mixed", "want"),
+    [
+        ("贝阿托莉絲", "碧翠丝"),
+        ("貝阿托莉丝", "碧翠丝"),
+        ("貝阿托莉絲", "碧翠丝"),
+        ("库鲁刚", "库尔干"),
+        ("庫魯刚", "库尔干"),
+        ("库魯刚", "库尔干"),
+    ],
+)
+def test_plain_alias_mixed_script_matches_p2st_contract(mixed, want):
+    assert apply_translation(mixed) == want
+    assert apply_translation(want) == want

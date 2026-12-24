@@ -36,7 +36,12 @@ import regex as re
 
 import pywikibot as pwb
 import pywikibot.config
-from pywikibot.exceptions import Error as PwbError
+from pywikibot.exceptions import (
+    CircularRedirectError,
+    InterwikiRedirectPageError,
+    InvalidTitleError,
+    IsNotRedirectPageError,
+)
 
 # translation_* / p2st 定义在 user-fixes.py，由 pwb/pywikibot/fixes.py 末尾
 # exec 进自己的 globals，静态检查不可见但运行时可用。
@@ -49,6 +54,8 @@ from pywikibot.fixes import (
 )
 from pywikibot.page import BasePage
 from pywikibot.pagegenerators import GeneratorFactory
+from src.wiki_read import fetch_categories
+from src.wiki_text import en_title
 
 RULES = (
     [(re.compile(o, re.IGNORECASE), n) for o, n in translation_pairs if "{{" not in n]
@@ -81,14 +88,22 @@ def _suffix(m: re.Match) -> str:
 # 整题模式规则（有序，先头部系列题名后子页后缀，两者组合生效）。
 # 命中即视为整题归位，不再套译名别名规则，也不受前缀守卫限制。
 TITLE_PATTERNS: list[tuple[re.Pattern, str | Callable[[re.Match], str]]] = [
-    (re.compile(r"^Re:Zero Light Novel Volume (\d+)", re.IGNORECASE), r"小说:\1卷"),
     (
-        re.compile(r"^Re:Zero Tanpenshuu Volume (\d+)", re.IGNORECASE),
+        re.compile(r"^Re:Zero Light Novel Volume (\d+)(?=$|/)", re.IGNORECASE),
+        r"小说:\1卷",
+    ),
+    (
+        re.compile(r"^Re:Zero Tanpenshuu Volume (\d+)(?=$|/)", re.IGNORECASE),
         r"小说:短篇集第\1卷",
     ),
-    (re.compile(r"^Manga Arc (\d+) Volume (\d+)", re.IGNORECASE), r"漫画:第\1章第\2卷"),
     (
-        re.compile(r"^Manga Arc (\d+) Chapter (\d+)(?: Part (\d+))?", re.IGNORECASE),
+        re.compile(r"^Manga Arc (\d+) Volume (\d+)(?=$|/)", re.IGNORECASE),
+        r"漫画:第\1章第\2卷",
+    ),
+    (
+        re.compile(
+            r"^Manga Arc (\d+) Chapter (\d+)(?: Part (\d+))?(?=$|/)", re.IGNORECASE
+        ),
         _manga_chapter,
     ),
     (
@@ -137,6 +152,10 @@ def resolve_move(
     new = t2s(
         old
     )  # 标题先归一简体再套规则：正文的繁体保留语义不适用于标题（标题惯例只认简体），且繁体标题可能是与日文原名同字的写法
+    # 未知分篇连同它的子页一起留给人工，不能只改子页后缀。
+    part = re.match(r"^Manga Arc \d+ Chapter \d+ Part (\d+)(?=$|/)", old, re.I)
+    if part and part[1] not in ("1", "2"):
+        return None, None
     pattern_hit = False
     for pattern, repl in TITLE_PATTERNS:
         substituted = pattern.sub(repl, new)
@@ -157,10 +176,10 @@ def resolve_move(
         return new, "伪命名空间前缀变化"
     if ILLEGAL_TITLE_CHARS.search(new):
         return new, "新标题含非法字符"
+    if len(new.encode("utf-8")) > 255:
+        return new, "新标题超过 255 字节"
     return new, None
 
-
-EN_LINK_RE = re.compile(r"\[\[en:([^\]|]+)(?:\|[^\]]*)?\]\]")
 
 # en 站类型分类 → zh 伪前缀映射（2026-09-25 en 主空间全量 dump + 分类树实证）。
 # en 的类型分类由 portable infobox 等模板带入（1355/1877 内容页源码无分类行），
@@ -246,16 +265,6 @@ def classify_prefix(cats: set[str]) -> str | None:
     return hits.pop() if len(hits) == 1 else None
 
 
-def _resolve_api_title(title: str, norm: dict[str, str], red: dict[str, str]) -> str:
-    """按 API 响应的 normalized/redirects 映射把请求标题解析到最终页标题。"""
-    title = norm.get(title, title)
-    seen = set()
-    while title in red and title not in seen:
-        seen.add(title)
-        title = red[title]
-    return title
-
-
 def _skip_move_page(page: BasePage, old: str, moved_sources: Iterable[str]) -> bool:
     """移动遗留重定向、重定向页与外部视频均不处理。"""
     if is_leftover(old, moved_sources):
@@ -289,9 +298,8 @@ class MoveBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
         """暂存无前缀、非子页且带 en 链接的主空间页，留待 teardown 批量判类。"""
         if ":" in old or "/" in old:
             return
-        m = EN_LINK_RE.search(page.text)
-        if m:
-            self.pending.append((page, m.group(1).split("#")[0].strip()))
+        if title := en_title(page.text):
+            self.pending.append((page, title))
 
     def treat_page(self) -> None:
         page = self.current_page
@@ -305,63 +313,59 @@ class MoveBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
         if skip:
             pwb.warning(f"SKIP（{skip}）: {old} -> {new}")
             return
-        new = _resolve_subpage_target(self.site, old, new)
         self._do_move(page, new, "译名归一")
 
     def _do_move(self, page: BasePage, new: str, reason: str) -> None:
         old = page.title()
-        target = pwb.Page(self.site, new)
-        if target.exists() and not (
-            # 标准名只是指回当前页的重定向：直接移动覆盖，消除循环
-            target.isRedirectPage() and target.getRedirectTarget() == page
-        ):
-            pwb.warning(f"SKIP（目标已存在，需人工合并）: {old} -> {new}")
+        try:
+            new = _resolve_subpage_target(self.site, old, new)
+            target = pwb.Page(self.site, new)
+            if target.site != self.site or target.namespace() != page.namespace():
+                pwb.warning(f"SKIP（跨站或跨命名空间）: {old} -> {new}")
+                return
+            if target.exists() and not (
+                target.isRedirectPage()
+                and target.getRedirectTarget() == page
+                and len(list(target.revisions(total=2))) == 1
+            ):
+                pwb.warning(f"SKIP（目标已存在，需人工合并）: {old} -> {new}")
+                return
+        except (
+            InvalidTitleError,
+            CircularRedirectError,
+            InterwikiRedirectPageError,
+            IsNotRedirectPageError,
+        ) as exc:
+            pwb.warning(f"SKIP（标题或重定向异常）: {old} -> {new}: {exc}")
             return
         if pwb.config.simulate:
             pwb.info(f"[SIMULATE] {old} -> {new}")
-            self.moved_sources.append(old)
-            return
-        try:
+        else:
             page.move(new, reason=f"{reason}: {old} -> {new}", noredirect=False)
-            self.moved_sources.append(old)
-        except PwbError as e:
-            pwb.error(f"FAILED: {old} -> {new}: {e}")
+        self.moved_sources.append(old)
 
     def teardown(self) -> None:
         """前缀归位：批量取候选页 en 链接目标的分类（API 重定向跟随，en 站
         匿名读），按 classify_prefix 判定加伪前缀。"""
-        if not self.pending:
+        if not self.generator_completed or not self.pending:
             return
-        site_en = pwb.Site("en", "re0")
-        for i in range(0, len(self.pending), 50):
-            batch = self.pending[i : i + 50]
-            query = site_en.simple_request(
-                action="query",
-                prop="categories",
-                titles="|".join(en_title for _, en_title in batch),
-                cllimit="max",
-                redirects=1,
-                formatversion=2,
-            ).submit()["query"]
-            norm = {n["from"]: n["to"] for n in query.get("normalized", [])}
-            red = {r["from"]: r["to"] for r in query.get("redirects", [])}
-            pages = {p["title"]: p for p in query["pages"]}
-
-            for page, en_title in batch:
-                pg = pages.get(_resolve_api_title(en_title, norm, red), {})
-                cats = {
-                    c["title"].removeprefix("Category:")
-                    for c in pg.get("categories", [])
-                }
-                prefix = classify_prefix(cats)
-                old = page.title()
-                if prefix is None:
-                    pwb.warning(f"SKIP（en 分类未归位）: {old} (en:{en_title})")
-                    continue
-                self._do_move(page, f"{prefix}:{old}", "en 分类前缀归位")
+        categories = fetch_categories(
+            pwb.Site("en", "re0"), (t for _, t in self.pending)
+        )
+        for page, title in self.pending:
+            cats = categories[title]
+            prefix = classify_prefix(set(cats)) if cats is not None else None
+            old = page.title()
+            if prefix is None:
+                pwb.warning(f"SKIP（en 分类未归位）: {old} (en:{title})")
+                continue
+            self._do_move(page, f"{prefix}:{old}", "en 分类前缀归位")
 
 
 if __name__ == "__main__":
     factory = GeneratorFactory()
     factory.handle_args(pwb.handle_args())
-    MoveBot(generator=factory.getCombinedGenerator(preload=True)).run()
+    bot = MoveBot(generator=factory.getCombinedGenerator(preload=True))
+    bot.run()
+    if not bot.generator_completed:
+        raise SystemExit(130)

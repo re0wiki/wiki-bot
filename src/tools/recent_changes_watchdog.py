@@ -6,7 +6,6 @@
 """
 
 import argparse
-import html
 import json
 import os
 import re
@@ -14,6 +13,7 @@ import sys
 import time
 from contextlib import contextmanager
 from datetime import date
+from html.parser import HTMLParser
 from pathlib import Path
 from uuid import uuid4
 
@@ -27,50 +27,21 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from src.atomic_json import write_json
+from src.wiki_http import get_json
 
 STATE_FILE = os.path.join(REPO_ROOT, ".cache", "rc_watchdog.json")
 RULES = Path(REPO_ROOT) / "docs" / "recent-changes.md"
 
 EXCLUDE_USERS = {"IchiSanNi"}  # bot 账号
-UA = "re0wiki-rc-watchdog/1.0 (https://github.com/re0wiki/wiki-bot)"
 
 THROTTLE = 1.1  # 秒，API 调用间隔（Cloudflare 429 预防，见 docs/cloudflare-429.md）
 MAX_GROUP_LINES = 200  # 单组 diff 行数上限，超出截断为头+尾
 GROUP_HEAD, GROUP_TAIL = 160, 30
 MAX_TOTAL_LINES = 2500  # diff 总行数预算，超出的组不拉取，列出 rev 范围由 LLM 补拉
 
-_last_call = 0.0
-
 
 def _get(params: dict, retries: int = 3) -> dict:
-    global _last_call
-    for attempt in range(retries):
-        wait = THROTTLE - (time.time() - _last_call)
-        if wait > 0:
-            time.sleep(wait)
-        _last_call = time.time()
-        try:
-            resp = requests.get(
-                API, params=params, headers={"User-Agent": UA}, timeout=60
-            )
-        except requests.RequestException:
-            if attempt < retries - 1:
-                time.sleep(5 * (attempt + 1))
-                continue
-            raise
-        if resp.status_code in (429, 500, 502, 503, 504) and attempt < retries - 1:
-            retry_after = resp.headers.get("Retry-After")
-            try:
-                delay = (
-                    float(retry_after) if retry_after is not None else 5 * (attempt + 1)
-                )
-            except (TypeError, ValueError):
-                delay = 5 * (attempt + 1)
-            time.sleep(min(delay, 65))  # Fandom 的 Retry-After 可达数千秒，封顶防卡死
-            continue
-        resp.raise_for_status()
-        return resp.json()
-    raise RuntimeError("unreachable")
+    return get_json(requests.get, API, params, interval=THROTTLE, retries=retries)
 
 
 def fetch_new_changes(last_rcid: int) -> list[dict]:
@@ -83,6 +54,7 @@ def fetch_new_changes(last_rcid: int) -> list[dict]:
     out: list[dict] = []
     cont: dict = {}
     reached = False
+    cursors = set()
     while True:
         data = _get(
             {
@@ -106,6 +78,10 @@ def fetch_new_changes(last_rcid: int) -> list[dict]:
         if "continue" not in data:
             break
         cont = data["continue"]
+        token = tuple(sorted(cont.items()))
+        if not token or token in cursors:
+            raise RuntimeError("recentchanges 分页游标未推进")
+        cursors.add(token)
     if not reached:
         oldest = min((c["rcid"] for c in out), default=None)
         raise RuntimeError(
@@ -148,29 +124,59 @@ def group_consecutive(pending: list[dict]) -> list[dict]:
     return groups
 
 
-_DIFF_CELL_RE = re.compile(
-    r'<td class="(diff-addedline|diff-deletedline)[^"]*">(.*?)</td>', re.DOTALL
-)
+class _DiffParser(HTMLParser):
+    """按 class token 取完整的增删单元；缩进和空行均是 wiki 语法。"""
+
+    def __init__(self):
+        super().__init__()
+        self.lines: list[tuple[str, str]] = []
+        self.sign = ""
+        self.parts: list[str] = []
+        self.marks: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        classes = set((dict(attrs).get("class") or "").split())
+        added = "diff-addedline" in classes
+        deleted = "diff-deletedline" in classes
+        if added or deleted:
+            if tag != "td" or self.sign or added == deleted:
+                raise RuntimeError("compare 增删单元结构异常")
+            self.sign = "+" if added else "-"
+        elif tag == "td" and (
+            self.sign
+            or any(c.startswith(("diff-added", "diff-deleted")) for c in classes)
+        ):
+            raise RuntimeError("compare 含无法识别的增删单元")
+        elif self.sign and tag in ("ins", "del"):
+            self.marks.append(tag)
+            self.parts.append("⟦" if tag == "ins" else "〔")
+
+    def handle_data(self, data):
+        if self.sign:
+            self.parts.append(data)
+
+    def handle_endtag(self, tag):
+        if not self.sign:
+            return
+        if tag in ("ins", "del"):
+            if not self.marks or self.marks.pop() != tag:
+                raise RuntimeError("compare 行内标记不配对")
+            self.parts.append("⟧" if tag == "ins" else "〕")
+        elif tag == "td":
+            if self.marks:
+                raise RuntimeError("compare 行内标记未闭合")
+            self.lines.append((self.sign, "".join(self.parts)))
+            self.parts.clear()
+            self.sign = ""
 
 
 def parse_diff(body: str) -> list[tuple[str, str]]:
-    """从 compare API 的 HTML body 提取增删行。
-
-    注意 td 的 class 是多值（diff-addedline diff-side-added），精确匹配会抓空。
-    行内变更 <ins>/<del> 转成 ⟦⟧/〔〕 标记保留。
-    """
-    lines: list[tuple[str, str]] = []
-    for m in _DIFF_CELL_RE.finditer(body):
-        kind, cell = m.group(1), m.group(2)
-        cell = re.sub(r"<ins[^>]*>", "⟦", cell)
-        cell = re.sub(r"</ins>", "⟧", cell)
-        cell = re.sub(r"<del[^>]*>", "〔", cell)
-        cell = re.sub(r"</del>", "〕", cell)
-        cell = re.sub(r"<[^>]+>", "", cell)
-        cell = html.unescape(cell).strip()
-        if cell:
-            lines.append(("+" if "added" in kind else "-", cell))
-    return lines
+    parser = _DiffParser()
+    parser.feed(body)
+    parser.close()
+    if parser.sign or (body and not parser.lines):
+        raise RuntimeError("compare 非空但未识别出完整增删单元，拒绝当作无差异")
+    return parser.lines
 
 
 def fetch_group_lines(g: dict) -> list[str]:
@@ -188,7 +194,7 @@ def fetch_group_lines(g: dict) -> list[str]:
             }
         )
         content = data["query"]["pages"][0]["revisions"][0]["slots"]["main"]["content"]
-        return [f"+ {line}" for line in content.splitlines() if line.strip()]
+        return [f"+ {line}" for line in content.split("\n")]
     data = _get(
         {
             "action": "compare",
@@ -199,8 +205,6 @@ def fetch_group_lines(g: dict) -> list[str]:
         }
     )
     body = data["compare"]["body"]
-    if body and not _DIFF_CELL_RE.search(body):
-        raise RuntimeError("compare 非空但未识别出增删单元，拒绝当作无差异")
     pairs = parse_diff(body)
     return [f"{k} {v}" for k, v in pairs]
 

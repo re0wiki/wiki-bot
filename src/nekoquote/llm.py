@@ -1,6 +1,8 @@
 """语录管线 LLM 客户端（默认 Kimi K3.1 Pro，配置在 secrets.json 的 llm 字段）。
 
 - 429/5xx 指数退避（尊重 Retry-After）；reasoning 模型 max_tokens 恒 32768
+- finish_reason 只接纳 stop；length/content_filter 单独抛错且不返回部分内容
+- 共享 HTTP 预算（RequestBudget）在实际 requests.post 前扣减，超限在出网前拦截
 - 译名保障 = prompt 注入（glossary_lines）：推文中出现的译名表实体按 ja 面形态
   确定性检出并给出 ja→zh 对照；ja 面形态歧义（多名共用）的不注入
 """
@@ -9,6 +11,7 @@ import hashlib
 import json
 import re
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -36,7 +39,7 @@ def _exact_surfaces(entries):
 
 
 def _segment_surfaces(entry):
-    for s in re.split(r"[·・]", entry.ja):
+    for s in re.split(r"[\s·・]+", entry.ja):
         s = s.strip()
         if len(s) < 2 or s == entry.ja.strip() or s in _COMMON_WORD_SURFACES:
             continue
@@ -58,7 +61,7 @@ def _add_segment_surfaces(surf, exact, entries):
 
 
 def _build_glossary() -> dict[str, str]:
-    """ja 面形态 -> 标准中文名。面形态 = ja 全文 + 各段。
+    """ja 面形态 -> 标准中文名。面形态 = ja 全文 + 按空格/中点切分的各段。
 
     冲突裁决：ja 全文精确相等者优先于「别的条目 ja 的段」（ロズワール → 罗兹瓦尔
     精确命中，压过 罗兹瓦尔·K.梅札斯 ja=ロズワール·K·メイザース 的段）；仍歧义（多名共用）的不注入。
@@ -152,7 +155,8 @@ def _log_http_response(resp, context):
                 reasoning_chars=len(message.get("reasoning_content") or ""),
             )
     else:
-        event["body_preview"] = (getattr(resp, "text", "") or "")[:2000]
+        # 错误响应可能回显请求正文，记录规模而非原文。
+        event["error_chars"] = len(getattr(resp, "text", "") or "")
     _log_event(event)
     return event
 
@@ -164,13 +168,71 @@ def chat(
     max_attempts=6,
     provider="kimi",
     timeout=120,
+    budget=None,
 ):
     """带退避的 chat 调用；返回 content。失败到最后抛异常。"""
-    return _chat_openai(user_text, system, max_tokens, max_attempts, provider, timeout)
+    return _chat_openai(
+        user_text, system, max_tokens, max_attempts, provider, timeout, budget=budget
+    )
 
 
 class LengthError(RuntimeError):
     """模型输出被 max_tokens 截断；即使已有部分 content 也不能当成功译文。"""
+
+
+class ContentFilterError(RuntimeError):
+    """内容审核拦截（content_filter）；不接纳也不回显任何响应正文。"""
+
+
+class BudgetExceededError(RuntimeError):
+    """共享实际 HTTP 请求预算耗尽，已在出网前拦截。"""
+
+
+class RequestBudget:
+    """共享的实际 HTTP 请求预算：每次 requests.post 前 consume 一次，不随拆批/重试重置。"""
+
+    def __init__(self, limit: int):
+        if not isinstance(limit, int) or limit < 1:
+            raise ValueError(f"HTTP 预算上限须为正整数: {limit!r}")
+        self.limit = limit
+        self.used = 0
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.limit - self.used)
+
+    def consume(self) -> None:
+        if self.used >= self.limit:
+            raise BudgetExceededError(
+                f"LLM HTTP 请求预算耗尽（已发送 {self.used}/{self.limit} 次）"
+            )
+        self.used += 1
+
+
+_ACTIVE_BUDGET: RequestBudget | None = None
+
+
+def get_request_budget() -> RequestBudget | None:
+    return _ACTIVE_BUDGET
+
+
+def set_request_budget(budget: RequestBudget | None) -> None:
+    """设置未显式传 budget 的 chat 调用所使用的进程内共享预算。"""
+    global _ACTIVE_BUDGET
+    _ACTIVE_BUDGET = budget
+
+
+@contextmanager
+def use_request_budget(budget: RequestBudget | None):
+    """上下文内临时绑定共享预算（None 时沿用当前绑定）。"""
+    global _ACTIVE_BUDGET
+    prev = _ACTIVE_BUDGET
+    if budget is not None:
+        _ACTIVE_BUDGET = budget
+    try:
+        yield _ACTIVE_BUDGET
+    finally:
+        _ACTIVE_BUDGET = prev
 
 
 def _response_content(resp):
@@ -188,30 +250,46 @@ def _response_content(resp):
 
 def _handle_response(resp, attempt, max_attempts, tokens, delay):
     if resp.status_code == 200:
-        data, choice, content = _response_content(resp)
-        if choice.get("finish_reason") == "length":
+        _, choice, content = _response_content(resp)
+        finish = choice.get("finish_reason")
+        if finish == "length":
             raise LengthError(f"finish_reason=length（max_tokens={tokens}）")
+        if finish == "content_filter":
+            raise ContentFilterError(
+                f"content_filter（finish_reason=content_filter，max_tokens={tokens}）"
+            )
+        if finish != "stop":
+            raise RuntimeError(
+                f"非 stop 的 finish_reason={finish!r}，不接纳响应（max_tokens={tokens}）"
+            )
         if not content:
-            raise RuntimeError(f"空 content: {str(data)[:300]}")
+            raise RuntimeError(f"空 content（finish_reason=stop，max_tokens={tokens}）")
         return "success", content
+    body = (getattr(resp, "text", "") or "").lower()
+    if "content_filter" in body or "content_policy" in body:
+        raise ContentFilterError(f"content_filter（HTTP {resp.status_code}）")
     if resp.status_code in (429, 500, 502, 503, 504):
-        retry_after = resp.headers.get("Retry-After")
-        wait = float(retry_after) if retry_after else delay
+        headers = getattr(resp, "headers", {}) or {}
+        retry_after = headers.get("Retry-After")
+        try:
+            wait = float(retry_after) if retry_after else delay
+        except ValueError:
+            wait = delay
         if attempt == max_attempts:
-            raise RuntimeError(f"HTTP {resp.status_code} 重试耗尽: {resp.text[:200]}")
+            raise RuntimeError(f"HTTP {resp.status_code} 重试耗尽")
         print(
             f"  [重试 {attempt}/{max_attempts}] HTTP {resp.status_code}，{wait:.0f}s 后重试"
         )
         return "retry", wait
-    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:500]}")
+    raise RuntimeError(f"HTTP {resp.status_code}：请求被拒绝")
 
 
-def _chat_openai(user_text, system, max_tokens, max_attempts, provider, timeout=120):
+def _chat_openai(
+    user_text, system, max_tokens, max_attempts, provider, timeout=120, budget=None
+):
     base_url, key, model = get_config(provider)
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-    if provider == "kimi":
-        # kimi /coding 端点 UA 白名单：要求 claude-code UA，否则 403（抄 Hermes Agent）
-        headers["User-Agent"] = "claude-code/0.1.0"
+    # 不伪装第三方客户端 UA，保留 requests 真实客户端标识
     payload = {
         "model": model,
         "messages": [
@@ -225,9 +303,13 @@ def _chat_openai(user_text, system, max_tokens, max_attempts, provider, timeout=
         # 低上限烧穿 = 推理费白付 + 重试再付——恒用最高档一次到位（32768 上限本身防失控）。
         payload["max_tokens"] = 32768
         timeout = max(timeout, 1800)  # 长生成期间无字节流，读超时须覆盖
+    if budget is None:
+        budget = _ACTIVE_BUDGET
     delay = 5.0
     attempt = 0
     while attempt < max_attempts:
+        if budget is not None:
+            budget.consume()
         attempt += 1
         context = {
             "provider": provider,

@@ -15,6 +15,10 @@
   为锚、方向取反走补条目；锚定位机械不了进报告。覆盖挂载/既挂页条目无人补
   的情形（邻居检查被全量链接集的注释占位判为已覆盖、en 链缺环等）。
 
+写入与复核约定：do_* 返回 None（或激活列表非空）仅表示目标确已在 wiki 上生效
+（原本已满足，或本轮实际写入成功）。write=False 或 config.simulate 时不写入，
+未写入候选一律保留在遗留项中（待激活占位单独标注「待激活」），不当作已修好。
+
 审计逻辑复用 src/tools/series_nav_audit.py；规则与背景见
 .agents/skills/series-nav-sync/SKILL.md。子页（如 小说:短篇集第14卷/梗概）
 的 prev/next 由审计层从 en 主页面派生（目标加相同子页后缀），本脚本
@@ -31,18 +35,26 @@ from pywikibot import config
 
 # pwb 运行时 sys.path 只有 pwb/ 与脚本目录，仓库根需手动插入（re0_nekoquote 同款）
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from src.tools.series_nav_audit import (
     batch_query,
+    brace_spans,
     check_splits,
     classify_checks,
     collect_checks,
+    link_sets,
     load_tab_links,
+    mask_non_comment_disabled,
     norm,
+    redirect_map,
     scan_zh,
     self_entry_missing,
+    tab_template_title,
+    template_name,
 )
+from src.wiki_text import active_text
 
 SUMMARY = "机器人：同步系列导航 Tab"
 REPORT_PAGE = "User:IchiSanNi/tab_sync"
@@ -52,11 +64,13 @@ MAX_ROUNDS = 3
 
 RE_INIT = re.compile(r"^\{\{Init(\|[^\n}]*)?\}\}[ \t]*$")
 RE_TODO = re.compile(r"^\{\{To do(\|[^\n}]*)?\}\}[ \t]*$")
-RE_TAB_CALL = re.compile(r"\{\{\s*Tab/")
+RE_TAB_CALL = re.compile(r"\{\{\s*Tab/", re.IGNORECASE)
 RE_LINK = re.compile(r"\[\[([^\]|#]+)")
 RE_SERIAL = re.compile(r"^(.*\D)(\d+)(\D*)$")
 # 条目行：|[[链接|显示]]（显示可缺省）
-RE_ENTRY_LINE = re.compile(r"^\|\[\[(?P<link>[^\]|]+)(\|(?P<disp>[^\]|]*))?\]\][ \t]*$")
+RE_ENTRY_LINE = re.compile(
+    r"^(?P<ws>[ \t]*)\|\[\[(?P<link>[^\]|]+)(\|(?P<disp>[^\]|]*))?\]\][ \t]*$"
+)
 # 数字显示条目：|[[词干N词尾|N]]——相等用反向引用结构性保证
 # （否则 漫画:第4章第14卷 会在 第4章 的 4 上错配）
 RE_NUM_ENTRY = re.compile(
@@ -121,35 +135,16 @@ def insert_tabs(source: str, tabs: list[str]) -> str | None:
     To do 与信息框粘连（{{To do}}{{#… 同一行）时不是独立行，锚到 Init 后。
     """
     lines = source.splitlines(keepends=True)
-    if not lines or not RE_INIT.match(lines[0].rstrip("\r\n")):
+    masked_lines = active_text(source).splitlines(keepends=True)
+    crlf = chr(13) + "\n"
+    if not lines or not RE_INIT.match(masked_lines[0].rstrip(crlf)):
         return None
     pos = 1
-    if pos < len(lines) and RE_TODO.match(lines[pos].rstrip("\r\n")):
+    if pos < len(lines) and RE_TODO.match(masked_lines[pos].rstrip(crlf)):
         pos += 1
-    block = "".join(f"{{{{Tab/{t}}}}}\n" for t in tabs)
+    nl = crlf if lines[pos - 1].endswith(crlf) else "\n"
+    block = "".join(f"{{{{Tab/{t}}}}}{nl}" for t in tabs)
     return "".join(lines[:pos]) + block + "".join(lines[pos:])
-
-
-def _virtual_lines(source: str) -> tuple[list[str], list[tuple[int, int]]]:
-    """把 `}}{{Tab` 粘连行拆成两条虚拟行，返回 (虚拟行, [(原行号, 行内列偏移)])。
-
-    实测模板两种排版并存（}}{{Tab 粘连与 }} 换行 {{Tab），拆分后块解析统一；
-    映射回原行使插入 diff 最小（不拆原行时整行插入，拆行时行内拼接）。
-    """
-    vlines: list[str] = []
-    vmap: list[tuple[int, int]] = []
-    for idx, line in enumerate(source.splitlines(keepends=True)):
-        pos = line.find("}}{{Tab")
-        if pos == -1:
-            vlines.append(line)
-            vmap.append((idx, 0))
-        else:
-            cut = pos + 2
-            vlines.append(line[:cut] + "\n")
-            vmap.append((idx, 0))
-            vlines.append(line[cut:])
-            vmap.append((idx, cut))
-    return vlines, vmap
 
 
 def _check_serials(
@@ -172,71 +167,91 @@ def _check_serials(
     return astem, tnum, ttail
 
 
-def _unique_anchor(vlines: list[str], anchor: str) -> int | None:
-    anchors = [
-        i
-        for i, line in enumerate(vlines)
-        if (m := RE_ENTRY_LINE.match(line.rstrip("\x0d\x0a"))) and m["link"] == anchor
-    ]
-    return anchors[0] if len(anchors) == 1 else None
+def _locate_direct_anchor(source: str, anchor: str):
+    """唯一直接锚：返回 (bs, i_s, i_e, be, seg_start, seg_end, m)，否则 None。
 
-
-def _find_tab_start(vlines: list[str], anchor_pos: int) -> int | None:
-    lo = anchor_pos
-    while lo > 0 and not RE_TAB_OPEN.match(vlines[lo]):
-        lo -= 1
-    return lo if RE_TAB_OPEN.match(vlines[lo]) else None
-
-
-def _find_tab_end(vlines: list[str], anchor_pos: int) -> int | None:
-    hi = anchor_pos
-    while hi < len(vlines) and not RE_TAB_CLOSE.match(vlines[hi]):
-        hi += 1
-    return hi if hi < len(vlines) else None
-
-
-def _locate_block(vlines: list[str], anchor: str) -> tuple[int, int, int] | None:
-    """唯一锚行所在 {{Tab}} 块，返回 (锚行号, 块首行号, 块尾行号)。
-
-    锚不唯一、不在块内、块未闭合、块含注释均返回 None。
+    块边界按 {{ }} 栈配对（不受内层模板 }} 干扰），锚必须直接位于某个
+    无注释的 {{Tab ...}} 块内（不在 {{Other}} 等内层模板里、不跨已闭合块），
+    且在模板活跃条目行中全模板唯一。
     """
-    a = _unique_anchor(vlines, anchor)
-    if a is None:
+    masked = active_text(source)
+    a_norm = norm(anchor)
+    all_count = 0
+    for line in masked.splitlines():
+        m = RE_ENTRY_LINE.match(line.rstrip(" \t}"))
+        if m and norm(m["link"]) == a_norm:
+            all_count += 1
+    if all_count != 1:
         return None
-    lo = _find_tab_start(vlines, a)
-    if lo is None:
-        return None  # 锚不在任何 {{Tab}} 块内
-    hi = _find_tab_end(vlines, a)
-    if hi is None:
-        return None  # 块未闭合，模板形态异常
-    if any("<!--" in line for line in vlines[lo : hi + 1]):
-        return None  # 含注释块放弃机械处理
-    return a, lo, hi
+
+    spans = brace_spans(masked)
+    hits = []
+    for span in spans:
+        bs, i_s, i_e, be = span
+        if template_name(masked, span).strip().lower() != "tab":
+            continue
+        if "<!--" in source[bs:be]:
+            continue  # 所在块含注释（含内层 }} 之后的注释）一律不机械改
+        nested = [(s, e) for (s, _, _, e) in spans if i_s <= s and e <= i_e and s != bs]
+        pos = i_s
+        for line in masked[i_s:i_e].splitlines(keepends=True):
+            seg_start = pos
+            body = line.rstrip(chr(13) + "\n")
+            seg_end = seg_start + len(body)
+            pos += len(line)
+            m = RE_ENTRY_LINE.match(body)
+            if not m or norm(m["link"]) != a_norm:
+                continue
+            if any(ns < seg_end and ne > seg_start for ns, ne in nested):
+                continue  # 非直接锚：在内层模板里
+            hits.append((bs, i_s, i_e, be, seg_start, seg_end, m))
+    return hits[0] if len(hits) == 1 else None
 
 
-def _has_num_proof(vlines: list[str], lo: int, hi: int, stem: str, tail: str) -> bool:
+def _has_num_proof(block_text: str, stem: str, tail: str) -> bool:
     """数字显示约定佐证：块内有同词干同词尾（归一）的数字显示条目，
     显示文本才可推导为序号（反例：OVA1|OVA1 类显示文本非序号）。
     """
-    for k in range(lo + 1, hi):
-        nm = RE_NUM_ENTRY.match(vlines[k].rstrip("\r\n"))
+    for line in block_text.splitlines():
+        nm = RE_NUM_ENTRY.match(line)
         if nm and nm["stem"] == stem and _base_tail(nm["tail"]) == tail:
             return True
     return False
 
 
-def _insert_line(
-    source: str, vmap: list[tuple[int, int]], pos: int, new_line: str
-) -> str:
-    """新行插到虚拟行位置 pos（经 vmap 映射回原行，粘连行做行内拼接）。"""
-    lines = source.splitlines(keepends=True)
-    orig_idx, col = vmap[pos] if pos < len(vmap) else (len(lines), 0)
-    if col == 0:
-        lines.insert(orig_idx, new_line)
-    else:  # 粘连行内拼接：}}<新行>{{Tab
-        line = lines[orig_idx]
-        lines[orig_idx] = line[:col] + "\n" + new_line + line[col:]
-    return "".join(lines)
+def _insert_entry_at(
+    source: str, located, target: str, tnum: int, direction: str
+) -> str | None:
+    _, _, i_e, _, seg_start, seg_end, m = located
+    ws = m["ws"]
+    line_start = source.rfind("\n", 0, seg_start) + 1
+    nl_idx = source.find("\n", seg_start)
+    end_idx = nl_idx if nl_idx != -1 else len(source)
+    is_crlf = nl_idx != -1 and source[nl_idx - 1 : nl_idx] == chr(13)
+    tail_limit = nl_idx - 1 if is_crlf else end_idx
+    line_end = nl_idx + 1 if nl_idx != -1 else len(source)
+    nl = (chr(13) + "\n") if is_crlf else "\n"
+    entry = f"{ws}|[[{target}|{tnum}]]"
+    tail = source[seg_end:tail_limit]
+    before = source[line_start:seg_start]
+
+    if direction == "next":
+        if not tail.strip(" \t") and seg_end <= i_e:
+            if nl_idx != -1:
+                return source[:line_end] + entry + nl + source[line_end:]
+            return source[:tail_limit] + nl + entry + source[tail_limit:]
+        if seg_end <= i_e < tail_limit and not source[seg_end:i_e].strip(" \t"):
+            return source[:seg_end] + nl + entry + source[seg_end:]
+        return None
+
+    # previous：插到锚条目行之前（该行在锚前不能有其他内容）
+    if before.strip(" \t") or seg_end > i_e:
+        return None
+    if not tail.strip(" \t") or (
+        i_e < tail_limit and not source[seg_end:i_e].strip(" \t")
+    ):
+        return source[:line_start] + entry + nl + source[line_start:]
+    return None
 
 
 def insert_entry(source: str, anchor: str, target: str, direction: str) -> str | None:
@@ -247,16 +262,16 @@ def insert_entry(source: str, anchor: str, target: str, direction: str) -> str |
     serials = _check_serials(anchor, target, direction)
     if serials is None:
         return None
+    if norm(target) in link_sets(source)[0]:
+        return None  # 防重复插入（注释占位里已有目标也不重复加活条目）
     astem, tnum, ttail = serials
-    vlines, vmap = _virtual_lines(source)
-    block = _locate_block(vlines, anchor)
-    if block is None:
+    located = _locate_direct_anchor(source, anchor)
+    if located is None:
         return None
-    a, lo, hi = block
-    if not _has_num_proof(vlines, lo, hi, astem, ttail):
+    _, i_s, i_e, _ = located[:4]
+    if not _has_num_proof(active_text(source)[i_s:i_e], astem, ttail):
         return None
-    pos = a + 1 if direction == "next" else a
-    return _insert_line(source, vmap, pos, f"|[[{target}|{tnum}]]\n")
+    return _insert_entry_at(source, located, target, tnum, direction)
 
 
 def _neighbor_tabsets(
@@ -320,69 +335,118 @@ def pick_template(
     return None, f"多个模板可插入: {'、'.join(hits)}"
 
 
+def _can_write(write: bool) -> bool:
+    """仅 write=True 且非 -simulate 模拟时才允许真实写入。"""
+    return bool(write) and not getattr(config, "simulate", False)
+
+
+def _save_verified(zh, page, title, text, *, summary=SUMMARY, create=False):
+    """保存绑定读到的修订；只有报告页可新建，回读不符则停止本轮。"""
+    options = (
+        {"createonly": True}
+        if create
+        else {"baserevid": page.latest_revision.revid, "nocreate": True}
+    )
+    page.text = text
+    page.save(summary=summary, bot=True, **options)
+    if pwb.Page(zh, title).text.rstrip("\n") != text.rstrip("\n"):
+        raise RuntimeError(f"{title} 保存后独立回读不符，请核查")
+
+
 def do_mount(zh, title: str, tabs: list[str], write: bool) -> str | None:
-    """给页面挂 Tab。返回 None = 成功/干跑，否则失败原因。"""
+    """给页面挂 Tab。返回 None 仅表示页面活跃区确有 Tab（原本已挂或已写入）。"""
+    if not tabs:
+        return "空 Tab 候选"
     page = pwb.Page(zh, title)
     src = page.text  # 新鲜读取：扫描快照可能已被本轮写入改变
-    if RE_TAB_CALL.search(src):
-        return None  # 已有 Tab（人工或上轮已处理），视为解决
+    if RE_TAB_CALL.search(active_text(src)):
+        return None  # 活跃区已有 Tab（注释里的 {{Tab/…}} 不算）
     new = insert_tabs(src, tabs)
     if new is None:
         return "页首无独立 Init 行"
+    if not _can_write(write):
+        return "挂载候选未写入（模拟/复核）"
     pwb.info(f"{title}: 挂 {'、'.join(tabs)}")
-    if write and not config.simulate:
-        page.text = new
-        page.save(summary=SUMMARY, bot=True)
+    _save_verified(zh, page, title, new)
     return None
 
 
 def do_append(
     zh, tab: str, anchor: str, target: str, direction: str, write: bool
 ) -> str | None:
-    """给模板补条目。返回 None = 成功/干跑，否则失败原因。"""
-    page = pwb.Page(zh, f"Template:Tab/{tab}")
+    """给模板补条目。返回 None 仅表示 target 确已在模板活链接集（原本已在或已写入）。"""
+    full = tab_template_title(tab)
+    page = pwb.Page(zh, full)
     src = page.text
-    if target in RE_LINK.findall(src):
-        return None  # 已存在（含注释暂存），视为解决
+    t_norm = norm(target)
+    all_l, live_l = link_sets(src)
+    rmap = redirect_map(zh, set(all_l) | {t_norm})
+    resolved_all = {rmap.get(x, x) for x in all_l}
+    resolved_live = {rmap.get(x, x) for x in live_l}
+    t_final = rmap.get(t_norm, t_norm)
+    if t_norm in resolved_live or t_final in resolved_live:
+        return None  # 活链接集中已有目标（含重定向别名归终态），不重复插入
+    if t_norm in resolved_all or t_final in resolved_all:
+        return "目标已在注释占位等非活链接中，不重复插入、不视为已解决"
     new = insert_entry(src, anchor, target, direction)
     if new is None:
         return "插入位无法唯一机械定位"
-    pwb.info(f"Tab/{tab}: +[[{target}]]")
-    if write and not config.simulate:
-        page.text = new
-        page.save(summary=SUMMARY, bot=True)
+    if not _can_write(write):
+        return "补条目候选未写入（模拟/复核）"
+    pwb.info(f"{full}: +[[{target}]]")
+    _save_verified(zh, page, full, new)
     return None
+
+
+def _placeholder_matches(source: str) -> list[re.Match]:
+    """有效整行占位注释匹配（nowiki/pre 等禁用区内的示例文本不算）。"""
+    masked = mask_non_comment_disabled(source)
+    out = []
+    for line in masked.splitlines():
+        m = RE_PLACEHOLDER.match(line)
+        if m:
+            out.append(m)
+    return out
 
 
 def activate_placeholders(source: str, live_targets: dict) -> tuple[str, list[str]]:
     """占位注释条目的目标已存在时激活为活条目（去注释、改指终态，显示文本保留）。
 
     live_targets: 占位链接（已 norm）-> 现存终态标题。返回 (新源码, 激活标题列表)。
+    不触碰禁用区内的示例注释、说明性注释与目标仍不存在的占位。
     """
-    lines = source.splitlines(keepends=True)
-    activated = []
-    for i, line in enumerate(lines):
-        m = RE_PLACEHOLDER.match(line.rstrip("\r\n"))
-        if not m:
-            continue
-        final = live_targets.get(norm(m["link"]))
-        if final is None:
-            continue
-        entry = (
-            f"|[[{final}|{m['disp']}]]" if m["disp"] is not None else f"|[[{final}]]"
-        )
-        lines[i] = entry + ("\n" if line.endswith("\n") else "")
-        activated.append(final)
-    return "".join(lines), activated
+    masked = mask_non_comment_disabled(source)
+    cr = chr(13)
+    out_lines, activated = [], []
+    offset = 0
+    for line in source.splitlines(keepends=True):
+        mline = masked[offset : offset + len(line)]
+        offset += len(line)
+        m = RE_PLACEHOLDER.match(mline.rstrip(cr + "\n"))
+        if m:
+            final = live_targets.get(norm(m["link"]))
+            if final is not None:
+                entry = (
+                    f"|[[{final}|{m['disp']}]]"
+                    if m["disp"] is not None
+                    else f"|[[{final}]]"
+                )
+                nl = (
+                    cr + "\n"
+                    if line.endswith(cr + "\n")
+                    else ("\n" if line.endswith("\n") else "")
+                )
+                out_lines.append(entry + nl)
+                activated.append(final)
+                continue
+        out_lines.append(line)
+    return "".join(out_lines), activated
 
 
 def activatable_targets(tab_src: dict, pages: dict, zh) -> dict:
     """全部占位注释链接中目标已存在的 {链接: 终态标题}（重定向归一后判定）。"""
     links = {
-        norm(m["link"])
-        for src in tab_src.values()
-        for line in src.splitlines()
-        if (m := RE_PLACEHOLDER.match(line))
+        norm(m["link"]) for src in tab_src.values() for m in _placeholder_matches(src)
     }
     if not links:
         return {}
@@ -390,42 +454,61 @@ def activatable_targets(tab_src: dict, pages: dict, zh) -> dict:
     return {
         link: final
         for link in links
-        if (final := redirs.get(link, link)) not in missing and final in pages
+        if (final := redirs.get(link, link)) not in missing
+        and link not in missing
+        and final in pages
     }
 
 
+def _activate_one(
+    zh, tab: str, live_targets: dict, write: bool
+) -> tuple[list[str], list[str]]:
+    """返回 (实际已写入激活的终态标题, 仍未写入待激活的终态标题)。"""
+    full = tab_template_title(tab)
+    page = pwb.Page(zh, full)
+    new, found = activate_placeholders(page.text, live_targets)  # 新鲜读取
+    if not found:
+        return [], []
+    if not _can_write(write):
+        return [], found
+    pwb.info(f"{full}: 激活占位 {'、'.join(found)}")
+    _save_verified(zh, page, full, new)
+    return found, []
+
+
 def do_activate(zh, tab: str, live_targets: dict, write: bool) -> list[str]:
-    """激活 Tab/<tab> 的占位条目。返回激活的终态标题列表（空 = 无变更）。"""
-    page = pwb.Page(zh, f"Template:Tab/{tab}")
-    new, activated = activate_placeholders(page.text, live_targets)  # 新鲜读取
-    if not activated:
-        return []
-    pwb.info(f"Tab/{tab}: 激活占位 {'、'.join(activated)}")
-    if write and not config.simulate:
-        page.text = new
-        page.save(summary=SUMMARY, bot=True)
+    """激活 Tab/<tab> 的占位条目。返回实际写入激活的终态标题（未写入返回空）。"""
+    activated, _ = _activate_one(zh, tab, live_targets, write)
     return activated
 
 
-def activate_step(tab_src: dict, pages: dict, zh, write: bool) -> tuple[int, set[str]]:
-    """激活占位步。返回 (编辑数, 激活的终态标题集)。"""
+def _activate_round(
+    tab_src: dict, pages: dict, zh, write: bool
+) -> tuple[int, set[str], list[str]]:
     live_targets = activatable_targets(tab_src, pages, zh)
-    edits, resolved = 0, set()
+    edits, resolved, pending_leftovers = 0, set(), []
     for full in sorted(tab_src):
-        # 预筛用子串：RE_PLACEHOLDER 是行锚定正则（^/$ 无 MULTILINE），整源 search 不命中
-        if "<!--" not in tab_src[full]:
+        if "<!--" not in mask_non_comment_disabled(tab_src[full]):
             continue
-        activated = do_activate(
-            zh, full.partition("Template:Tab/")[2], live_targets, write
-        )
+        activated, still = _activate_one(zh, full, live_targets, write)
         if activated:
             edits += 1
             resolved.update(activated)
+        for t in still:
+            pending_leftovers.append(
+                f"{full}：待激活占位目标 [[{t}]]（目标已存在但本轮未写入激活）"
+            )
+    return edits, resolved, pending_leftovers
+
+
+def activate_step(tab_src: dict, pages: dict, zh, write: bool) -> tuple[int, set[str]]:
+    """激活占位步。返回 (实际写入编辑数, 实际写入激活的终态标题集)。"""
+    edits, resolved, _ = _activate_round(tab_src, pages, zh, write)
     return edits, resolved
 
 
 def mount_step(mount_groups: dict, pages: dict, tab_links: dict, zh, write: bool):
-    """挂载步。返回 (遗留报告项, 编辑数)。"""
+    """挂载步。返回 (遗留报告项, 编辑数)。未写入候选进遗留，edits 不计未写项。"""
     leftovers: list[str] = []
     edits = 0
     for title, cs in sorted(mount_groups.items()):
@@ -435,14 +518,29 @@ def mount_step(mount_groups: dict, pages: dict, tab_links: dict, zh, write: bool
             continue
         why = do_mount(zh, title, tabs, write)
         if why is None:
-            edits += 1
+            if _can_write(write):
+                edits += 1
         else:
             leftovers.append(f"[[{title}]]：挂 {'、'.join(tabs)} —— {why}")
     return leftovers, edits
 
 
+def _target_already_live(zh, target: str, sources) -> bool:
+    """sources（模板源码集）中是否已有 target 的活链接（重定向归一到终态）。"""
+    t_norm = norm(target)
+    live_sets = [link_sets(src)[1] for src in sources]
+    links = set().union(*live_sets) if live_sets else set()
+    rmap = redirect_map(zh, links | {t_norm}) if links else {}
+    t_final = rmap.get(t_norm, t_norm)
+    for ls in live_sets:
+        live_final = {rmap.get(x, x) for x in ls}
+        if t_norm in live_final or t_final in live_final:
+            return True
+    return False
+
+
 def append_entry(zh, c: dict, pages: dict, tab_links: dict, write: bool) -> str | None:
-    """补单条检查目标条目。返回 None = 成功/干跑，否则完整报告项。"""
+    """补单条检查目标条目。返回 None 仅表示目标已活链接在模板中，否则完整报告项。"""
     zh_page, target = c["zh_page"], c["zh_target"]
     label = f"[[{zh_page}]] → [[{target}]]：补条目 —— "
     if _series_key(pages[zh_page]["en"]) != _series_key(c["en_target"]):
@@ -450,50 +548,50 @@ def append_entry(zh, c: dict, pages: dict, tab_links: dict, write: bool) -> str 
     cands = append_candidates(zh_page, pages, tab_links)
     if not cands:
         return label + "本页与父页均无 Tab"
-    srcs, _, _ = batch_query(zh, {f"Template:Tab/{t}" for t in cands})
-    tab, why = pick_template(
-        {
-            t: src
-            for t in cands
-            if (src := srcs.get(norm(f"Template:Tab/{t}"))) is not None
-        },
-        zh_page,
-        target,
-        c["direction"],
-    )
+    contents, _, _ = batch_query(zh, {tab_template_title(t) for t in cands})
+    srcs = {
+        t: src
+        for t in cands
+        if (src := contents.get(norm(tab_template_title(t)))) is not None
+    }
+    tab, why = pick_template(srcs, zh_page, target, c["direction"])
     if tab is None:
         assert why is not None  # pick_template 未命中必带原因
+        if _target_already_live(zh, target, srcs.values()):
+            return None  # 同轮前序写入已把目标补入活链接集（勿因防重误判为遗留）
         return label + why
     why = do_append(zh, tab, zh_page, target, c["direction"], write)
     if why is not None:
-        return f"[[{zh_page}]] → [[{target}]]：补 Tab/{tab} —— {why}"
+        pretty = tab_template_title(tab).removeprefix("Template:")
+        return f"[[{zh_page}]] → [[{target}]]：补 {pretty} —— {why}"
     return None
 
 
 def append_step(appends: list, pages: dict, tab_links: dict, zh, write: bool):
-    """补条目步。返回 (遗留报告项, 编辑数, 补入目标集)。"""
+    """补条目步。返回 (遗留报告项, 编辑数, 已确认活链接的目标集)。"""
     leftovers: list[str] = []
     edits = 0
     resolved: set[str] = set()
     for c in appends:
         leftover = append_entry(zh, c, pages, tab_links, write)
         if leftover is None:
-            edits += 1
-            resolved.add(c["zh_target"])
+            if _can_write(write):
+                edits += 1
+            resolved.add(c["zh_target"])  # do_append None 保证目标已在活链接集
         else:
             leftovers.append(leftover)
     return leftovers, edits, resolved
 
 
 def append_self_entry(zh, p: str, anchors: list, zh_tabs: list, write: bool):
-    """缺自身条目页以链上邻居为锚反向补条目。返回 None = 成功/干跑，否则原因。"""
+    """缺自身条目页以链上邻居为锚反向补条目。返回 None 仅表示已在活链接集。"""
     if not anchors:
         return "无链上邻居可锚定"
-    srcs, _, _ = batch_query(zh, {f"Template:Tab/{t}" for t in zh_tabs})
+    contents, _, _ = batch_query(zh, {tab_template_title(t) for t in zh_tabs})
     srcs = {
         t: src
         for t in zh_tabs
-        if (src := srcs.get(norm(f"Template:Tab/{t}"))) is not None
+        if (src := contents.get(norm(tab_template_title(t)))) is not None
     }
     reason = "候选模板无唯一锚定位"
     for anchor, direction in anchors:
@@ -506,25 +604,41 @@ def append_self_entry(zh, p: str, anchors: list, zh_tabs: list, write: bool):
         if why is None:
             return None
         reason = why
+    if _target_already_live(zh, p, srcs.values()):
+        return None
     return reason
 
 
 def self_entry_step(
     pages: dict, checks: list, tab_links_live: dict, resolved: set, zh, write: bool
 ):
-    """自身条目兜底步：邻居检查被注释占位判为已覆盖/en 链缺环等情形下条目无人补，反向锚定补。"""
+    """自身条目兜底步：仅以真实活链接集判定缺失，未写入候选不跳过。
+
+    resolved 形参仅为兼容原调用签名保留；跳过集只取确实在活链接集中的标题
+    （本身就已不在 self_entry_missing 结果里），不用未写入候选充当已修好。
+    """
     leftovers: list[str] = []
     edits = 0
-    for p in self_entry_missing(pages, tab_links_live, resolved):
-        anchors = [
-            (c["zh_target"], INVERT_DIRECTION[c["direction"]])
-            for c in checks
-            if c["zh_page"] == p and c["zh_target"]
-        ]
+    live_union = set().union(*tab_links_live.values()) if tab_links_live else set()
+    skip = {x for x in resolved if x in live_union}
+    for p in self_entry_missing(pages, tab_links_live, skip):
+        own_skel = _series_key(pages[p]["en"]) if pages[p].get("en") else ""
+        anchors = []
+        for c in checks:
+            if c["zh_page"] != p or not c["zh_target"]:
+                continue
+            nt_info = pages.get(c["zh_target"]) or {}
+            if (
+                own_skel
+                and nt_info.get("en")
+                and _series_key(nt_info["en"]) != own_skel
+            ):
+                continue  # 跨季/跨系列链上邻居不作反向锚
+            anchors.append((c["zh_target"], INVERT_DIRECTION[c["direction"]]))
         why = append_self_entry(zh, p, anchors, sorted(pages[p]["tabs"]), write)
         if why is None:
-            edits += 1
-            resolved.add(p)
+            if _can_write(write):
+                edits += 1
         else:
             leftovers.append(f"[[{p}]]：缺自身条目 —— {why}")
     return leftovers, edits
@@ -542,7 +656,7 @@ def process(
 ):
     """一轮的计划与执行：激活占位 → 挂载 → 补条目 → 自身条目兜底。
 
-    返回 (遗留报告项, 成功编辑数)。
+    返回 (遗留报告项, 实际写入编辑数)。未写入的候选（含待激活占位）均留在遗留项中。
     """
     mount_groups: dict[str, list] = defaultdict(list)
     appends = []
@@ -552,15 +666,18 @@ def process(
         else:
             appends.append(c)
 
-    edits, resolved = activate_step(tab_src, pages, zh, write)
+    edits, _, pending = _activate_round(tab_src, pages, zh, write)
     leftovers, n = mount_step(mount_groups, pages, tab_links, zh, write)
     edits += n
-    items, n, done = append_step(appends, pages, tab_links, zh, write)
+    items, n, _ = append_step(appends, pages, tab_links, zh, write)
     leftovers += items
     edits += n
-    resolved |= done
-    items, n = self_entry_step(pages, checks, tab_links_live, resolved, zh, write)
-    return leftovers + items, edits + n
+    if _can_write(write) and edits:
+        # 本轮已写入模板：重新取活链接集，按真实 wiki 状态核自身条目
+        tab_links_live = load_tab_links(zh, pages)[1]
+    items, n = self_entry_step(pages, checks, tab_links_live, set(), zh, write)
+    edits += n
+    return list(dict.fromkeys(pending + leftovers + items)), edits
 
 
 def build_report(leftovers: list[str], mismatches: list) -> str:
@@ -569,14 +686,14 @@ def build_report(leftovers: list[str], mismatches: list) -> str:
         "本页由系列导航同步任务自动维护（有变更才编辑）。",
         "",
         (
-            "机械可判定的挂载/补条目/占位激活已自动完成（同系列键邻居 Tab 全票"
+            "机械可判定的挂载/补条目/占位激活按规则自动处理（同系列键邻居 Tab 全票"
             "一致才挂；锚定位唯一且显示文本可推导才补；占位注释目标已存在即激活）。"
-            "以下需人工处理，处理规则见系列导航同步 SOP。"
+            "以下为本轮后仍未完成项（含需人工项、待激活及未写入候选），规则见系列导航同步 SOP。"
         ),
         "",
-        "== 未覆盖（需人工） ==",
+        "== 未覆盖与未写入遗留 ==",
     ]
-    lines += [f"* {item}" for item in sorted(leftovers)] or ["（无）"]
+    lines += [f"* {item}" for item in sorted(set(leftovers))] or ["（无）"]
     lines.append("== 拆分对应失配 ==")
     if mismatches:
         for base, problems in mismatches:
@@ -587,7 +704,7 @@ def build_report(leftovers: list[str], mismatches: list) -> str:
     return "\n".join(lines) + "\n"
 
 
-if __name__ == "__main__":
+def main() -> None:
     pwb.handle_args()  # -always 等忽略：不询问；-s 走 config.simulate 分支
     zh = pwb.Site()
     en = pwb.Site("en", "re0")
@@ -595,7 +712,8 @@ if __name__ == "__main__":
     leftovers = []
     pages = en2zh = split_groups = None
     for round_no in range(1, MAX_ROUNDS + 2):
-        write = round_no <= MAX_ROUNDS
+        simulate = bool(getattr(config, "simulate", False))
+        write = round_no <= MAX_ROUNDS and not simulate
         pages, en2zh, split_groups = scan_zh(zh)
         checks = collect_checks(en, pages, en2zh)
         tab_links, tab_links_live, tab_src = load_tab_links(zh, pages)
@@ -605,7 +723,7 @@ if __name__ == "__main__":
         pwb.info(
             f"第 {round_no} 轮：未覆盖 {len(uncovered)} / 检查 {len(checks)}，"
             f"缺自身条目 {len(self_missing)}，占位可激活 {len(activatable)}"
-            f"{'' if write else '（复核，不再写入）'}"
+            f"{'' if write else '（模拟/复核，只读不写入）'}"
         )
         if not uncovered and not self_missing and not activatable:
             leftovers = []
@@ -630,7 +748,7 @@ if __name__ == "__main__":
             write,
         )
         pwb.info(f"第 {round_no} 轮：写入 {edits} 项，遗留 {len(leftovers)} 项")
-        if config.simulate or not write or edits == 0:
+        if simulate or not write or edits == 0:
             break
 
     mismatches, n_groups = check_splits(en, pages, split_groups)
@@ -638,11 +756,22 @@ if __name__ == "__main__":
 
     report = build_report(leftovers, mismatches)
     report_page = pwb.Page(zh, REPORT_PAGE)
-    old = report_page.text if report_page.exists() else ""
+    exists = report_page.exists()
+    old = report_page.text if exists else ""
     if old != report:
-        if config.simulate:
-            pwb.info(f"报告页 {REPORT_PAGE} 将更新")
+        if getattr(config, "simulate", False):
+            pwb.info(f"模拟模式：报告页 {REPORT_PAGE} 将更新（未写入）")
         else:
-            report_page.text = report
-            report_page.save(summary=REPORT_SUMMARY, bot=True)
+            _save_verified(
+                zh,
+                report_page,
+                REPORT_PAGE,
+                report,
+                summary=REPORT_SUMMARY,
+                create=not exists,
+            )
             pwb.info(f"报告页 {REPORT_PAGE} 已更新")
+
+
+if __name__ == "__main__":
+    main()

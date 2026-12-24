@@ -269,3 +269,96 @@ def test_convert_en_body_history_heading_by_prefix():
     assert "== 历史 ==" in out and "History" not in out
     out = lt.convert_en_body(body, "", {}, "小说:X")
     assert "== History ==" in out  # 其他前缀不归一
+
+
+# ------------------------------------------------------------ 同行框架/内容模板与单行信息框
+
+
+def test_split_en_body_keeps_quote_glued_to_frame_template():
+    """同行 {{Parent Tab}}{{Quote|...}} 只能剥框架调用，不能丢掉相邻内容模板。"""
+    quote = "{{Quote|Text that absolutely must not be lost.}}"
+    for src in (
+        f"{{{{Parent Tab}}}}{quote}",
+        f"{{{{Parent Tab|tab1 = Info}}}}{quote}",
+        f"{{{{Construction}}}}\n{{{{Parent Tab}}}}{quote}\n正文补充内容，长度足够二十字符。",
+    ):
+        body = lt.split_en_body(src)
+        assert quote in body and "Parent Tab" not in body and "Construction" not in body
+
+
+def test_split_en_body_keeps_trailing_content_glued_to_navbox():
+    quote = "{{Quote|Trailing quote that must survive frame removal.}}"
+    body = lt.split_en_body(f"正文段落。\n{{{{LN Navigation}}}}{quote}\n[[de:X]]\n")
+    assert quote in body and "Navigation" not in body
+
+
+def test_parse_params_single_line_block():
+    head, params, tail = lt.parse_params("{{Infobox book| name = Y| pages = 100}}")
+    assert head == "{{Infobox book" and tail == "}}"
+    assert [n for n, _ in params] == ["name", "pages"]
+    assert lt.param_value(params[0][1]) == "Y"
+
+
+def _assert_single_infobox(out, expected_values, forbidden=()):
+    blocks = lt.find_infoboxes(out)
+    assert len(blocks) == 1, out
+    for text in expected_values:
+        assert text in out, out
+    for text in forbidden:
+        assert text not in out, out
+    # 块外不得有游离的参数行
+    s, e, _ = blocks[0]
+    outside = out[:s] + out[e:]
+    assert not any(line.strip().startswith("|") for line in outside.splitlines()), out
+
+
+def test_merge_infobox_single_single_combination():
+    out = lt.merge_structure(
+        "{{Infobox book| name = Y| pages = 120}}\n正文。",
+        "{{Infobox book| name = 中文书名| isbn_ko = 979-x}}\n旧文。",
+    )
+    _assert_single_infobox(
+        out, ["| name = 中文书名", "| pages = 120", "| isbn_ko = 979-x"], ["Y\n"]
+    )
+
+
+def test_merge_infobox_single_conv_multi_zh_combination():
+    out = lt.merge_structure(
+        "{{Infobox book| name = Y| pages = 120}}",
+        "{{Infobox book\n| name = 中文书名\n| isbn_ko = 979-x\n}}\n",
+    )
+    _assert_single_infobox(
+        out, ["| name = 中文书名", "| pages = 120", "| isbn_ko = 979-x"]
+    )
+
+
+def test_merge_infobox_multi_conv_single_zh_combination():
+    out = lt.merge_structure(
+        "{{Infobox book\n| name = Y\n| pages = 120\n}}",
+        "{{Infobox book| name = 中文书名| isbn_ko = 979-x}}",
+    )
+    _assert_single_infobox(
+        out, ["| name = 中文书名", "| pages = 120", "| isbn_ko = 979-x"]
+    )
+
+
+def test_merge_infobox_nested_template_and_link_values_not_split():
+    conv = (
+        "{{Infobox character| image = {{Gallery box\n| item = a|b\n}}\n"
+        "| link = [[File:x.png|thumb|200px]]\n| 1 = first\n}}"
+    )
+    zh = (
+        "{{Infobox character| image = {{Gallery box\n| item = 中文图\n}}\n"
+        "| link = old value\n| 1 = 中文序}}\n"
+    )
+    out = lt.merge_infobox(conv, zh)
+    _assert_single_infobox(
+        out,
+        [
+            "| image = {{Gallery box\n| item = 中文图\n}}",
+            "| 1 = 中文序",
+            "[[File:x.png",
+        ],
+    )
+    # 内层 item 不能变成信息框顶层参数
+    assert not any(name == "item" for name, _ in lt.parse_params(out)[1])

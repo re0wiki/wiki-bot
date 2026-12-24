@@ -90,7 +90,7 @@ for page in pagegenerators.PreloadingGenerator(gen, groupsize=50):
 ```
 
 - `groupsize=50` 是默认值。内容查询每批最多 50 个标题，读路径不依赖登录后的高限额。可混用多个站点，内部按站点分组。
-- **全量扫描**：按明确的命名空间和过滤条件独立枚举标题（`list=allpages`），按批取正文，逐页核实修订和内容键存在，再按相同归一口径对账标题、重复项与缺失项。空文本和未取到正文不同。差异先复查移动、删除及分页；未查清不能判零或批量写入。`src/tools/audit_langlinks.py` 有标题对账示例；`siteinfo.articles` 只是粗略下限，不能替代对账。
+- **全量扫描**：按明确的命名空间和过滤条件独立枚举标题（`list=allpages`），按批取正文，逐页核实修订和内容键存在，再按相同归一口径对账标题、重复项与缺失项。空文本和未取到正文不同。差异先复查移动、删除及分页；未查清不能判零或批量写入。用 `src/wiki_read.py` 的 `read_namespace` 或 `query_pages` 合并属性续页并核对标题、修订和内容（`formatversion=2`），按原始请求标题取终态页；`siteinfo.articles` 只是粗略下限，不能替代对账。
 
 ## 裸 API（库没封装的功能走这里）
 
@@ -111,11 +111,13 @@ site.expand_text("{{NUMBEROFPAGES}}", title="任意页名")
 
 优先 pywikibot，其次 `site.simple_request`。确需裸请求时显式带 User-Agent（2026-08-18 实测 urllib 默认 UA 被拒），遵守 `docs/cloudflare-429.md` 的节流和退避要求。`formatversion=2` 的页面集合为列表。
 
-凭据交给已配置的库和项目诊断入口处理，不在临时脚本中自行读取、求值或输出凭据文件。`src/tools/verify_wiki_access.py` 的裸 API 路径只验证登录和读取，不是编辑示范，也没有实现登录 POST 的 429 重试封装。新增请求路径须为登录和业务请求处理限速；写入结果不明时先回读，避免重复提交。
+凭据交给已配置的库和项目诊断入口处理，不在临时脚本中读取、求值或输出凭据文件。`src/tools/verify_wiki_access.py` 通过 `LoginManager` 取对应站点账号，独立 API 会话只验证登录和读取。裸 GET 复用 `src/wiki_http.py`；POST 不套用只读重试，结果不明先回读。
 
 ## Fandom 外部视频（video/youtube）导入
 
 Fandom 外部视频是 `mime=video/youtube` 的无扩展名伪文件页，文件实体只有缩略图，播放走 YouTube embed，不能当普通图片上传。`src/scripts/re0_image.py` 的 `fetch_video_ids`、`fresh_csrf`、`import_videos` 是现有实现。它使用 Special:NewFiles「添加视频」调用的内部端点 `wikia.php`（`Fandom\Video\IngestionController` 的 `uploadVideo`），不是公开 API。不要把直接调用导入函数当成模拟操作。
+
+`fetch_video_ids(site, titles)` 返回 `(ids, errors)`；`import_videos` 按 `videoId` 去重并返回失败数。en 个别元数据缺失不阻止其他项，zh 清单有缺口时暂停新投递。POST 前先记入 `.cache/re0_image_pending_videos.json`；独立回读确认同 ID 后核销，明确失败才允许另次投递。超时、进程中断或结果不明时，先核对 zh 文件清单与 `imageinfo`，未确认前不删记录、不重投。图片传递绑定的 `(FilePage, 独占路径)`，不用净化后的文件名重新定位原图。
 
 实测要点（2026-09-11）：
 
@@ -184,7 +186,7 @@ Fandom 外部视频是 `mime=video/youtube` 的无扩展名伪文件页，文件
 1. 在仓库根目录用 `terminal` 跑 `uv run python main.py move fix:translation -s`，将完整 stdout、stderr 合并保存为独占的 UTF-8 日志（先建日志目录，Bash 可用 `set -C` 禁止覆盖，再重定向 `> logs/dry.log 2>&1`；各阶段使用不同的新文件）。确认进程成功，独立检查移动清单、碰撞与跳过项。模拟移动不改变后续替换读到的标题。
 2. 用 `uv run python src/tools/audit_translation_log.py logs/dry.log` 核对正文。只接受与本次意图一致的替换；逐项看 `by_target` 和实际 diff，复核 `kana_pages` 中的日文引文及纯汉字原文，需保护时按 AGENTS.md 处理后重新干跑。`partial_hunks` 列出段头范围大于可见行对的片段，回查上下文，不把日志当成完整页面。
 3. 正式执行须单独获准。执行后重跑同一模拟命令，用 `uv run python src/tools/audit_translation_log.py logs/dry.log --applied logs/apply.log --verify logs/after.log`。仅对干跑正文日志中出现过且已核实的移动源标题追加 `--move '旧标题' '新标题'`。对照相同版本的规则、逐页增删内容、保存回执和复跑范围；失败时先核实已写入的页面，不盲目重跑正式任务。
-4. 脚本只审每份日志中唯一的 `fix:translation` 任务，按当前规则回放可见行。`changed_pages` 是页面数，`line_pairs` 是差异行对，`replacements` 是逐次实际改写（同一行可多次，分阶段规则分别计）；不要从摘要去重后的词对数推算次数。跨行保护或不可见上下文须另核。标题移动另查复跑零剩余，并回读新标题、重定向和需保护的引文。
+4. 脚本只审每份日志中唯一的 `fix:translation` 任务，按当前规则回放可见行。`changed_pages` 是页面数，`line_pairs` 是差异行对，`replacements` 是逐次实际改写（同一行可多次，分阶段规则分别计）；不要从摘要去重后的词对数推算次数。干跑可含模拟保存回执，但模拟标记、保存页和写计数必须对账；正式日志不接受模拟标记。中断即使有成功尾行仍判失败。不等长差异按页核销；跨行保护无法可靠回放时列入 `manual_review`，命令非零退出且不输出通过报告，须复核完整上下文。标题移动另查复跑零剩余，并回读新标题、重定向和需保护的引文。
 
 ## MediaWiki Conversiontable
 
@@ -201,4 +203,4 @@ uv run python src/tools/verify_wiki_access.py
 ```
 
 只读不写，同时验证 pywikibot 库和裸 API 两条路径，期望输出 `ALL CHECKS PASSED`。
-`src/tools/test_pwb_throttle.py` 会预载页面并**实际写一次 zh 沙盒**，不是离线测试。其成功输出不证明未发生过退避，也不证明长期负载安全。
+`src/tools/test_pwb_throttle.py` 默认只预载页面，获准后加 `--apply` 才实际写一次 zh 沙盒并回读。成功不证明未发生过退避或长期负载安全。

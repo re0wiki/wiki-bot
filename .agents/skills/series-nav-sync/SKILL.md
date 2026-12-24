@@ -6,7 +6,7 @@ version: 1.1.0
 
 # 系列导航（Tab/*）与 en 同步 SOP
 
-前后集、卷、篇的跳转由 `Tab/*` 页首标签条承担，信息框不声明 previous/next（见 `docs/templates.md`）。用 en 信息框的 prev/next 链核对系列结构，不照搬底部 navbox。读写前加载 **wiki-access**；批量改动须另获授权。
+前后集、卷、篇的跳转由 `Tab/*` 页首标签条承担，信息框不声明 previous/next（见 `docs/templates.md`）。用 en 信息框的 prev/next 链核对系列结构，只采用信息框本层参数或模板外的独立参数，排除注释、禁用区、嵌套模板与底部 navbox。读写前加载 **wiki-access**；批量改动须另获授权。
 
 ## 不变量
 
@@ -31,7 +31,7 @@ uv run python src/tools/series_nav_audit.py
    - `未覆盖（目标不在 Tab 链接集）` → Tab 条目待补；
    - `N/A` → 区分 en 红链与 zh 无对应页。先核对来源及映射，确认待搬运才等 transferbot，不凭 N/A 自动补链。
 2. **自身条目检查**：已挂 Tab 的页面必须出现在其 Tab 的活链接集中。上面的覆盖检查计入注释占位；这里剥除注释，只算可见条目。
-3. **拆分对应检查**：zh 前/中/后篇拆分页 vs en Part N（篇数一致、
+3. **拆分对应检查**：zh 前/中/后篇拆分页 vs en Part N（Part 基名相同、无重复、篇数一致、
    前→Part 1、中→Part 2、后→末位 Part；单成员且 en 链接非 Part 页的视为
    作品名后缀，如「蜜月背后篇」）。
 
@@ -45,14 +45,14 @@ uv run python src/tools/series_nav_audit.py
 
 ## 自动同步：tab-sync 循环任务
 
-`src/scripts/re0_tab_sync.py` 每轮复用审计结果，编辑轮数以 `MAX_ROUNDS` 为上限，最后复核。获准后用 `uv run python main.py tab-sync`；加 `-s` 只模拟首轮，不写报告页，也不证明多轮收敛。遗留问题与拆分失配进入 `User:IchiSanNi/tab_sync`。自动处理规则：
+`src/scripts/re0_tab_sync.py` 每轮复用审计结果，编辑轮数以 `MAX_ROUNDS` 为上限，最后复核。获准后用 `uv run python main.py tab-sync`；加 `-s` 只模拟首轮，不写报告页，也不证明多轮收敛。模拟和最后只读复核不计写入，未执行候选（含待激活占位）保留为遗留项。正式保存绑定修订并独立回读；遗留问题与拆分失配进入 `User:IchiSanNi/tab_sync`。自动处理规则：
 
 - **挂载**：en 链上有 Tab 且 **en 标题系列键一致**的邻居全票一致（系列键 =
   掩末位数字段，季/章号保留：`Season 2 Episode #` ≠ `Season 3 Episode #`，
   跨季/跨章新页不会挂错上一季，进报告页等人工建模板）；候选模板链接集须含
   至少一个邻居页；页首须为独立 Init/To do 行块。
 - **补条目**：锚定检查发起页自身在模板中的条目行（next 插其后、previous
-  插其前）；锚行全模板唯一；所在块无注释；目标与锚同词干同词尾（拆分篇
+  插其前）；锚行全模板唯一，且必须是配对 `{{Tab}}` 块的直接参数；所在块无注释；目标与锚同词干同词尾（拆分篇
   词尾归一后比较，目标自身非拆分篇）；序号方向与链一致；块内有同词干
   数字显示条目佐证显示文本可推导（`OVA1|OVA1` 类推导不出，转人工）。
 - **激活占位**：模板里整行注释包裹的占位条目（`<!--|[[…]]-->` 或带

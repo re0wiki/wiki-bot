@@ -1,45 +1,139 @@
-"""拉取 zh 站全部 Module 源码到 logs/modules/（只读 wiki，写本地文件）。"""
+"""拉取 zh 站全部 Module 源码到 logs/modules/（只读 wiki，写本地文件）。
 
+- 经共享 src.wiki_read.read_namespace 完整读取正文；抓取/对账失败抛错，不改动旧快照。
+- 排除 /doc 文档子页（记入清单 excluded_doc），其余模块写入 Windows 合法且互不冲突的 .lua 文件名。
+- logs/modules/manifest.json 记录模块短名到落盘文件名的映射及排除清单；文件名规则见 snapshot_filenames。
+- 全部抓取完成后才原子写入新文件并清理过期顶层 .lua；logs/modules/new/ 等子目录始终保留。
+"""
+
+import hashlib
 import os
+import sys
+import tempfile
+from pathlib import Path
 
-os.environ.pop("PYTHONPATH", None)
+if __package__ in (None, ""):
+    _root = str(Path(__file__).resolve().parents[2])
+    if _root not in sys.path:
+        sys.path.insert(0, _root)
 
 import pywikibot
-from pywikibot.data import api
 
-site = pywikibot.Site("zh", "re0")
+OUT_DIR = "logs/modules"
+MANIFEST_NAME = "manifest.json"
+NAMESPACE = 828
 
-gen = api.QueryGenerator(
-    site=site,
-    action="query",
-    generator="allpages",
-    gapnamespace=828,
-    gaplimit="max",
-    prop="revisions",
-    rvprop="content",
-    rvslots="main",
-)
+_WIN_RESERVED = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+_WIN_FORBIDDEN = set('<>:"\\|?*') | {chr(c) for c in range(32)}
 
-outdir = "logs/modules"
-os.makedirs(outdir, exist_ok=True)
 
-# 先清空旧快照：模块在 wiki 上被删除后，残留文件会让「本地快照 grep 排查消费者」误判
-for old in os.listdir(outdir):
-    old_path = os.path.join(outdir, old)
-    if os.path.isfile(old_path):  # new/ 等子目录保留
-        os.remove(old_path)
+def _filename_suffix(name: str) -> str:
+    """保持已有快照的文件名；短摘要只用于区分重名，不作完整性校验。"""
+    return hashlib.sha1(name.encode("utf-8"), usedforsecurity=False).hexdigest()[:8]
 
-n = 0
-for info in gen:
-    title = info["title"].split(":", 1)[1]
-    if title.endswith("/doc"):  # 文档子页跳过
-        continue
-    revs = info.get("revisions")
-    text = revs[0]["slots"]["main"]["*"] if revs else ""
-    fname = title.replace("/", "__") + ".lua"
-    with open(os.path.join(outdir, fname), "w", encoding="utf-8") as f:
-        f.write(text)
-    n += 1
-    print(f"{title:<40} {len(text):>6} chars")
 
-print(f"\n共 {n} 个模块")
+def _safe_stem(short: str) -> str:
+    s = short.replace("/", "__")
+    s = "".join("_" if c in _WIN_FORBIDDEN else c for c in s).strip(". ")
+    if not s:
+        s = "module"
+    if s.split(".")[0].upper() in _WIN_RESERVED:
+        s = "_" + s
+    if len(s) > 120:
+        s = s[:100] + "-" + _filename_suffix(s)
+    return s
+
+
+def snapshot_filenames(short_titles) -> dict[str, str]:
+    """模块短名 → Windows 安全且大小写不敏感互不冲突的 .lua 文件名（确定性）。"""
+    raw = {t: _safe_stem(t) + ".lua" for t in sorted(set(short_titles))}
+    groups: dict[str, list[str]] = {}
+    for t, f in raw.items():
+        groups.setdefault(f.casefold(), []).append(t)
+
+    out: dict[str, str] = {}
+    used: set[str] = set()
+    for t in sorted(raw):
+        stem = raw[t][:-4]
+        candidate = raw[t]
+        if len(groups[candidate.casefold()]) > 1:
+            candidate = f"{stem}-{_filename_suffix(t)}.lua"
+        n = 2
+        while candidate.casefold() in used:
+            candidate = f"{stem}-{n}.lua"
+            n += 1
+        out[t] = candidate
+        used.add(candidate.casefold())
+    return out
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def main(outdir: str | Path | None = None, *, site=None) -> dict:
+    from src.atomic_json import write_json
+    from src.wiki_read import page_text, read_namespace
+
+    target_dir = Path(OUT_DIR if outdir is None else outdir)
+    if site is None:
+        site = pywikibot.Site("zh", "re0")
+
+    pages = read_namespace(site, NAMESPACE)
+    modules: dict[str, str] = {}
+    excluded_doc: list[str] = []
+    for key, page in sorted(pages.items()):
+        full_title = str(page.get("title") or key)
+        short = full_title.split(":", 1)[1] if ":" in full_title else full_title
+        text = page_text(page)
+        if short.endswith("/doc"):
+            excluded_doc.append(short)
+            continue
+        modules[short] = text
+
+    filenames = snapshot_filenames(list(modules))
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for short, fname in filenames.items():
+        _write_text_atomic(target_dir / fname, modules[short])
+
+    current = set(filenames.values())
+    for old in target_dir.iterdir():
+        if old.is_file() and old.suffix == ".lua" and old.name not in current:
+            old.unlink()
+
+    manifest = {
+        "count": len(filenames),
+        "modules": dict(sorted(filenames.items())),
+        "excluded_doc": sorted(excluded_doc),
+    }
+    write_json(target_dir / MANIFEST_NAME, manifest, indent=1)
+
+    for short in sorted(filenames):
+        print(f"{short:<40} {len(modules[short]):>6} chars")
+    print(
+        f"\n共 {len(filenames)} 个模块（排除 /doc {len(excluded_doc)} 个；"
+        f"清单 {target_dir / MANIFEST_NAME}，保留 new/ 目录）"
+    )
+    return manifest
+
+
+if __name__ == "__main__":
+    import argparse
+
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    main()

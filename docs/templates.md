@@ -15,9 +15,9 @@
 
 ## 盘点口径与快照
 
-- `src/tools/template_inventory.py` 只读枚举 Template 空间，按标题是否含 `/` 区分顶层与子页，按末段 `doc` 识别文档；API 分类只取非隐藏项。缺少 revisions 会按空正文处理，审计前先对账。
+- `src/tools/template_inventory.py` 只读枚举 Template 空间并核对修订正文，区分顶层与子页。模板自身分类与转置时带入的分类分开看；有意带入分类的模板见下文。共享文档和 `content=` 要按实际目标和参数值核实。
 - 2026-08-17 快照：221 页，顶层 49、子页 172。`Tab/*` 按前缀、`/doc` 按后缀统计，不能当成互斥分组相加。2026-07 的盘点记录为顶层模板均有文档并已归类；现状须重查。
-- 引用量另查 `Page.embeddedin()`。`src/tools/recheck_template_usage.py` 只扫指定命名空间的源码，排除自身及自身子页；历史盘点列过 32 个候选，不能把该数或脚本的零命中当作全站零引用证明。删除前按 **template-usage-audit** 核实覆盖、实际展开、别名与依赖。
+- 引用量另查 `Page.embeddedin()`。`src/tools/recheck_template_usage.py` 只扫指定命名空间的源码，排除自身及自身 `/doc`，功能子页的调用仍计入；历史盘点列过 32 个候选，不能把该数或脚本的零命中当作全站零引用证明。删除前按 **template-usage-audit** 核实覆盖、实际展开、别名与依赖。
 - 2026-07-30 的 `src/tools/template_complexity.py` 评估按解析函数数、嵌套深度与长度筛选。`Infobox character` 的罗马字、英译已交模块；保留 PortableInfobox 的声明式 XML，以兼容主题和移动端渲染。复杂度本身不是改写为 Lua 的理由。
 - 收录范围、伪前缀与跨语言例外见 `docs/wiki-structure.md`；语录月表文档与导航用 `NekoQuoteDoc`，见 `docs/modules.md`。
 
@@ -30,7 +30,7 @@
 ## 技术约定（实测）
 
 - **参数名用小写蛇形英文**（如 `name_ja`、`date_ja`、`also_known_as`）。en/es 搬运旧名由 `fix:para` 归一，模板不长期保留旧名 fallback。官方繁中译名无条件记入 `name_zh_tw`，不要求与通用名不同。battle/event 的 `date` 是事件时间，不能与发售日 `date_ja` 合并。game 的 `subtitle` 与 `name_en`（英译）不同；旧 `Name_en` 不可加入忽略大小写的改名表，否则会误改 `name_en`。
-- **信息框不声明 previous/next**（含 bd）。系列跳转用 `Tab/*`，`fix:para` 清除匹配的独立参数行并保留同行闭合 `}}`。覆盖、活链接中的自身条目和拆分对应须分别验证，流程见 **series-nav-sync**。
+- **信息框不声明 previous/next**（含 bd）。系列跳转用 `Tab/*`，`fix:para` 清除匹配的行首参数。与 `name_ja_romaji` 一样，删除范围包含值内的链接和嵌套模板，遇同行下一参数或外层 `}}` 即停；整行删除兼容 CRLF 和文件末尾无换行。覆盖、活链接中的自身条目和拆分对应须分别验证，流程见 **series-nav-sync**。
 - **书目参数按语言分列**：`Infobox book` 使用 `pages_*` / `date_*` / `isbn_*`。`fix:para` 按源码形态而非模板名判断：在可匹配的模板中，`*_ja` 的 `<br>` 分段必须都带已知语言括注，归一后含 `ja` 且语言不重复。已有目标参数时保留人工值；日期段可转成 ISO 格式。`JP`/`Japenese`/`Potuguese` 等写法由 `user-fixes.py` 的 `CRAM_LANGS` 归并；该表与 `Module:Infobox book` 的 `languages` 要同步维护。
 - **参数改名**：先按大小写区分旧名与合法同名字段，再检查 `nocase` 的实际命中、嵌套表格、空值、同行闭合和不在任务范围的调用。`fix:para` 用 `generator_more`，不含 User 等空间；其标签例外为 `keep` 和 `interwiki`，并不默认跳过 `<pre>` 或 `<nowiki>`。
   1. 取样本页渲染基线，必要时给模板准备临时「新名 source + `<default>{{{旧名|}}}</default>`」过渡；模板改动也需获准。
@@ -56,7 +56,7 @@
 - **嵌套 tabber 的正确写法**（参考 `角色:爱蜜莉雅/图库`）：外层字面 `<tabber>`，内层 `{{#tag:tabber|...}}`，内层内容里深度 0（不在 `{{}}`/`[[]]` 内）的 `|` 全部转义为 `{{!}}`——所以分隔符写作 `{{!}}-{{!}}`，表格的 `{|`、`|-` 同样要转。字面嵌套两层 `<tabber>` 会让内层被转义成纯文本；模板 transclusion 时内层 tabber 能工作是因为「先展开模板再解析标签」的时序——2026-07-28 Portal 链内联首页时实测证实。
 - **内联边界**：首页内容直接编辑首页。单个使用页也不等于应内联：同页重复使用的组件（`Copy`、`T/piece`）与体系族成员（`Tab/*`）保留抽象。新搬运页若带回没有 zh 对应的模板（如 `Web Novel Chapter List`），在新搬运待整理队列中核实。
 - **元模板分类**：`Category:元模板` 用于被其他模板调用、不直接用于文章的模板。预填参数调用（`Tab/LN` 调 `Tab`）与组件调用（`T` 调 `T/piece`）都是转置，不据此区分「派生」与「组成」。
-- **Tab 挂载惯例**（布局审计参考 `src/oneoff/audit_tab_placement.py`；系列同步另见 **series-nav-sync**）：
+- **Tab 挂载惯例**（系列覆盖核对用 `src/tools/series_nav_audit.py` 和 **series-nav-sync**；页面布局须另按以下惯例核实）：
   - **每页只挂自己系列的一个 tab**，位置在 `{{To do}}` 行之后。跨章/跨季导航链接不算应挂——`Tab/Anime S2` 季行链接 `动画:第一季`，但该页只挂 `Tab/Anime S1`。
   - **漫画 Chapter/Volume** 按章使用双块 Tab。块 0 是章导航（粗体标记本章），块 1 是本章各话或各卷列表，只有块 1 的目标应挂该 Tab。单块 Tab（如 Synopsis）按本块内容链接核对。
   - **动画**：季页与集页共用该季双块 Tab；季行链接季条目，当前季格写 `[[动画:第一季|'''第一季''']]`，在集页是可跳转的粗体链接，在季页按自链接渲染。`/Neko` 镜像指向相应 `/猫语`，只列已有猫语页；无 To do 时挂在 Init 之后。

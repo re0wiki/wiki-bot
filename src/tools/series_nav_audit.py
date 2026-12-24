@@ -22,25 +22,56 @@ zh 侧的 Tab 覆盖不会自动跟随——本工具产出待办清单。用法
 """
 
 import re
+import sys
 from collections import defaultdict
+from pathlib import Path
 
 import pywikibot
-from pywikibot.data import api
 
-RE_EN_LINK = re.compile(r"\[\[en:([^\]|]+)")
-RE_PREVNEXT = re.compile(
-    r"^\s*\|\s*(previous|next)\s*=[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE
-)
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.wiki_read import page_text, query_pages, read_namespace
+from src.wiki_text import active_text, en_title, normalize
+
 RE_LINK = re.compile(r"\[\[([^\]|#]+)")
-RE_TAB = re.compile(r"\{\{\s*Tab/([^}|]+)")
-RE_SPLIT = re.compile(r"^(.*?)(（前篇）|（中篇）|（后篇）|（後篇）|前篇|后篇|後篇)$")
+RE_TAB = re.compile(r"\{\{\s*Tab/([^}|]+)", re.IGNORECASE)
+RE_SPLIT = re.compile(
+    r"^(.*?)(（前篇）|（中篇）|（后篇）|（後篇）|前篇|中篇|后篇|後篇)$"
+)
 RE_PART = re.compile(r"^(.*?)\s+Part\s+(\d+)$")
+RE_DIRECT_PARAM = re.compile(r"^[ \t\r\n]*(previous|next)[ \t]*=", re.IGNORECASE)
+_BRACE_RE = re.compile(r"\{\{|\}\}")
+_SEG_TOK_RE = re.compile(r"\{\{|\}\}|\[\[|\]\]|\|")
+RE_NON_COMMENT_DISABLED = re.compile(
+    r"<(?P<tag>nowiki|pre|source|syntaxhighlight|math|code)\b[^>]*?"
+    r"(?:/\s*>|>.*?(?:</(?P=tag)\s*>|\Z))",
+    re.IGNORECASE | re.DOTALL,
+)
+
+# en 站信息框模板名（另认 Infobox* 前缀与 Re:Zero … Manga；navbox/navigation 一律排除）
+_EN_INFOBOX_NAMES = {
+    "character",
+    "anime",
+    "music",
+    "av",
+    "re:zero anime",
+    "re:zero episode",
+    "re:zero light novel volumes",
+    "re:zero manga volumes",
+    "re:zero bd",
+    "re:zero game",
+    "bond of ice",
+    "bonds of ice",
+}
 
 # 拆分后缀 → 期望的 Part 序号（-1 = 末位）
 SUFFIX_ORDER = {
     "（前篇）": 1,
     "前篇": 1,
     "（中篇）": 2,
+    "中篇": 2,
     "（后篇）": -1,
     "（後篇）": -1,
     "后篇": -1,
@@ -49,8 +80,7 @@ SUFFIX_ORDER = {
 
 
 def norm(t: str) -> str:
-    t = t.strip().replace("_", " ")
-    return (t[0].upper() + t[1:]) if t else t
+    return normalize(t) if t and t.strip() else ""
 
 
 def chunks(seq, n):
@@ -58,58 +88,155 @@ def chunks(seq, n):
         yield seq[i : i + n]
 
 
-def batch_query(site, titles):
-    """≤50 titles/批取源码（读路径匿名可达上限），redirects=1 归一。
+def tab_template_title(tab: str) -> str:
+    """接受 'LN'、'Tab/LN' 或 'Template:Tab/LN'，返回完整模板标题。"""
+    t = tab.strip()
+    if t.startswith("Template:"):
+        return t
+    if t.startswith("Tab/"):
+        return f"Template:{t}"
+    return f"Template:Tab/{t}"
 
-    返回 (title->content, redirect_from->to, missing_set)。
+
+def brace_spans(s: str) -> list[tuple[int, int, int, int]]:
+    """匹配的 {{...}} 区间 (start, inner_start, inner_end, end)，按栈精确配对。"""
+    stack: list[int] = []
+    spans = []
+    for m in _BRACE_RE.finditer(s):
+        if m.group() == "{{":
+            stack.append(m.start())
+        elif stack:
+            start = stack.pop()
+            spans.append((start, start + 2, m.start(), m.end()))
+    return spans
+
+
+def split_top_level(s: str) -> list[tuple[int, int]]:
+    """按深度 0 的 | 切分（跳过 {{}} 与 [[]] 内部），返回相对切片区间列表。"""
+    parts = []
+    start = 0
+    depth = 0
+    link_depth = 0
+    for m in _SEG_TOK_RE.finditer(s):
+        tok = m.group()
+        if tok == "{{":
+            depth += 1
+        elif tok == "}}":
+            if depth > 0:
+                depth -= 1
+        elif tok == "[[":
+            link_depth += 1
+        elif tok == "]]":
+            if link_depth > 0:
+                link_depth -= 1
+        elif depth == 0 and link_depth == 0:
+            parts.append((start, m.start()))
+            start = m.end()
+    parts.append((start, len(s)))
+    return parts
+
+
+def template_name(s: str, span: tuple[int, int, int, int]) -> str:
+    _, inner_start, inner_end, _ = span
+    inner = s[inner_start:inner_end]
+    first = split_top_level(inner)[0]
+    return inner[first[0] : first[1]].strip()
+
+
+def mask_non_comment_disabled(text: str) -> str:
+    """掩蔽 nowiki/pre/source 等禁用区但保留 HTML 注释（坐标、换行不变）。"""
+    return RE_NON_COMMENT_DISABLED.sub(lambda m: re.sub(r"[^\r\n]", " ", m[0]), text)
+
+
+def _query_by_request(site, titles, **params) -> dict:
+    """query_pages 封装：按原始请求标题（兼容 norm 键）逐一取回，缺响应抛 ValueError。"""
+    reqs = list(dict.fromkeys(titles))
+    if not reqs:
+        return {}
+    res = query_pages(site, reqs, **params)
+    by_norm = {}
+    for k, v in res.items():
+        by_norm.setdefault(norm(k), v)
+    out = {}
+    for req in reqs:
+        pg = res.get(req)
+        if pg is None:
+            pg = by_norm.get(norm(req))
+        if pg is None:
+            raise ValueError(f"查询响应缺少请求页面：{req}")
+        out[req] = pg
+    return out
+
+
+def batch_query(site, titles):
+    """批量取源码（内部 ≤50 分批），redirects=1 归一到任意跳终态。
+
+    返回 (title->content, redirect_from->to, missing_set)：键均为 norm 标题；
+    contents 同时索引请求归一名与终态名；redirs 由请求名归一名直达终态标题；
+    missing 同时含请求名与终态名。非 missing 页缺正文抛 ValueError（不当作空串）。
     """
+    reqs = [t for t in dict.fromkeys(titles) if t and t.strip()]
     contents, redirs, missing = {}, {}, set()
-    for batch in chunks(sorted(titles), 50):
-        data = api.Request(
-            site=site,
-            parameters={
-                "action": "query",
-                "prop": "revisions",
-                "rvprop": "content",
-                "rvslots": "main",
-                "format": "json",
-                "formatversion": "2",
-                "redirects": "1",
-                "titles": "|".join(batch),
-            },
-        ).submit()
-        q = data.get("query", {})
-        for r in q.get("redirects", []):
-            redirs[norm(r["from"])] = norm(r["to"])
-        for pg in q.get("pages", []):
-            t = norm(pg.get("title", ""))
-            if "missing" in pg:
-                missing.add(t)
-            else:
-                revs = pg.get("revisions") or []
-                contents[t] = revs[0]["slots"]["main"]["content"] if revs else ""
+    if not reqs:
+        return contents, redirs, missing
+    res = _query_by_request(
+        site,
+        reqs,
+        prop="revisions",
+        rvprop="ids|content",
+        rvslots="main",
+        redirects="1",
+    )
+    for req in reqs:
+        pg = res[req]
+        final_raw = pg.get("title")
+        if not isinstance(final_raw, str) or not final_raw.strip():
+            raise ValueError(f"查询响应缺标题：{req}")
+        req_n, final_n = norm(req), norm(final_raw)
+        if "missing" in pg:
+            missing.add(req_n)
+            missing.add(final_n)
+            continue
+        text = page_text(pg)  # 缺正文抛 ValueError
+        contents[final_n] = text
+        contents.setdefault(req_n, text)
+        if req_n != final_n:
+            redirs[req_n] = final_n
     return contents, redirs, missing
 
 
+def redirect_map(site, titles) -> dict[str, str]:
+    """{norm(请求标题): norm(终态标题)}（仅现存非 missing 页；任意跳重定向归终态）。"""
+    reqs = sorted({norm(t) for t in titles if t and t.strip()})
+    if not reqs:
+        return {}
+    res = _query_by_request(site, reqs, prop="info", redirects="1")
+    out = {}
+    for req in reqs:
+        pg = res[req]
+        if "missing" in pg:
+            continue
+        title = pg.get("title")
+        if not title:
+            raise ValueError(f"查询响应缺标题：{req}")
+        out[req] = norm(title)
+    return out
+
+
 def exists_batch(site, titles):
-    """≤50 titles/批存在性检查，返回已归一的存在标题集。"""
+    """存在性检查，返回重定向归一后的终态存在标题集（重定向别名本身不算独立存在）。"""
+    reqs = sorted({t for t in titles if t and t.strip()})
     existing = set()
-    for batch in chunks(sorted(titles), 50):
-        data = api.Request(
-            site=site,
-            parameters={
-                "action": "query",
-                "prop": "info",
-                "format": "json",
-                "formatversion": "2",
-                "redirects": "1",
-                "titles": "|".join(batch),
-            },
-        ).submit()
-        q = data.get("query", {})
-        for pg in q.get("pages", []):
-            if "missing" not in pg:
-                existing.add(norm(pg["title"]))
+    if not reqs:
+        return existing
+    res = _query_by_request(site, reqs, prop="info", redirects="1")
+    for req in reqs:
+        pg = res[req]
+        if "missing" in pg:
+            continue
+        if not pg.get("title"):
+            raise ValueError(f"查询响应缺标题：{req}")
+        existing.add(norm(pg["title"]))
     return existing
 
 
@@ -118,15 +245,16 @@ def scan_zh(site):
     pages = {}  # zh_title -> {"en": str, "tabs": set[str]}
     en2zh = {}
     split_groups = defaultdict(dict)  # 词干 -> {后缀: zh_title}
-    for p in site.allpages(namespace=0, content=True):
-        t = p.title()
-        if p.isRedirectPage():
+    raw_pages = read_namespace(site, 0, filterredir=False)
+    for t, pg in raw_pages.items():
+        if "redirect" in pg:
             continue
-        m = RE_EN_LINK.search(p.text)
-        en_link = norm(m.group(1)) if m else ""
+        text = page_text(pg)
+        en_raw = en_title(text)  # 仅活跃 [[en:…]]，剥锚/管道/空白
+        en_link = norm(en_raw) if en_raw else ""
         pages[t] = {
             "en": en_link,
-            "tabs": {norm(x) for x in RE_TAB.findall(p.text)},
+            "tabs": {norm(x) for x in RE_TAB.findall(active_text(text)) if x.strip()},
         }
         if en_link:
             en2zh.setdefault(en_link, t)
@@ -136,13 +264,73 @@ def scan_zh(site):
     return pages, en2zh, split_groups
 
 
+def _is_infobox_name(name: str) -> bool:
+    low = norm(name).lower()
+    if low.startswith("template:"):
+        low = low.removeprefix("template:").strip()
+    if "navbox" in low or "navigation" in low:
+        return False
+    if "infobox" in low or low in _EN_INFOBOX_NAMES:
+        return True
+    return low.startswith("re:zero ") and low.endswith(" manga")
+
+
+def _param_link(value: str) -> str | None:
+    """直接参数值里的首个链接目标（内嵌模板如 {{next}} 里的链接不算）。"""
+    chars = list(value)
+    for s, _, _, e in brace_spans(value):
+        for i in range(s, e):
+            if chars[i] not in "\r\n":
+                chars[i] = " "
+    m = RE_LINK.search("".join(chars))
+    return norm(m.group(1)) if m and norm(m.group(1)) else None
+
+
+def _params_in_segments(
+    text: str, base: int, segs: list[tuple[int, int]], skip_first: bool
+) -> list[tuple[int, str, str]]:
+    out = []
+    for a, b in segs[1:] if skip_first else segs:
+        seg = text[base + a : base + b]
+        pm = RE_DIRECT_PARAM.match(seg)
+        if not pm:
+            continue
+        target = _param_link(seg[pm.end() :])
+        if target:
+            out.append((base + a, pm.group(1).lower(), target))
+    return out
+
+
 def _prevnext_pairs(content: str) -> list[tuple[str, str]]:
-    """en 源码提取 (direction, en 目标) 对；空值/非链接值跳过。"""
-    pairs = []
-    for mm in RE_PREVNEXT.finditer(content):
-        m = RE_LINK.search(mm.group(2))
-        if m:
-            pairs.append((mm.group(1).lower(), norm(m.group(1))))
+    """en 源码提取 (direction, en 目标) 对。
+
+    只认信息框的活跃直接参数（排除注释/nowiki 等禁用区、navbox、嵌套模板内参数、
+    参数值内嵌模板）；兼容单测在模板块外直传裸参数片段的写法。
+    """
+    masked = active_text(content)
+    spans = brace_spans(masked)
+    found: list[tuple[int, str, str]] = []
+    for span in spans:
+        if not _is_infobox_name(template_name(masked, span)):
+            continue
+        inner = masked[span[1] : span[2]]
+        found.extend(_params_in_segments(masked, span[1], split_top_level(inner), True))
+
+    # 模板块之外的裸参数片段（如 "| next = [[X]]}}" 单测输入）
+    bare_chars = list(masked)
+    for s, _, _, e in spans:
+        for i in range(s, e):
+            if bare_chars[i] not in "\r\n":
+                bare_chars[i] = " "
+    bare = "".join(bare_chars)
+    found.extend(_params_in_segments(bare, 0, split_top_level(bare), False))
+
+    found.sort(key=lambda item: item[0])
+    pairs, seen = [], set()
+    for _, direction, target in found:
+        if (direction, target) not in seen:
+            seen.add((direction, target))
+            pairs.append((direction, target))
     return pairs
 
 
@@ -180,44 +368,59 @@ def iter_prevnext(pages, en_content, resolve):
 
 
 def _make_check(zh_title, direction, en_target, en2zh_r, resolve, en_missing):
+    rt = resolve(en_target)
+    nt = norm(en_target)
     return {
         "zh_page": zh_title,
         "direction": direction,
         "en_target": en_target,
-        "zh_target": en2zh_r.get(resolve(en_target)) or en2zh_r.get(en_target),
-        "en_redlink": en_target in en_missing or resolve(en_target) in en_missing,
+        "zh_target": en2zh_r.get(rt) or en2zh_r.get(nt) or en2zh_r.get(en_target),
+        "en_redlink": nt in en_missing or rt in en_missing or en_target in en_missing,
     }
 
 
-def _resolve_extra_targets(en_site, checks, en2zh_r, en_missing) -> None:
-    """对首批查询集外的 en 目标补一轮重定向归一并回写检查项。"""
-    unresolved = {
-        c["en_target"] for c in checks if c["zh_target"] is None and not c["en_redlink"]
-    }
-    if not unresolved:
+def _resolve_extra_targets(en_site, checks, en2zh_r, en_missing, known=None) -> None:
+    """对未在首批查询集中的 en 目标补查终态与 missing，原地回写 zh_target/en_redlink。"""
+    known = known or set()
+    extra = sorted(
+        {c["en_target"] for c in checks if norm(c["en_target"]) not in known}
+    )
+    if not extra:
         return
-    _, redir2, missing2 = batch_query(en_site, unresolved)
+    _, redir2, missing2 = batch_query(en_site, extra)
     en_missing |= missing2
+    extra_norms = {norm(t) for t in extra}
     for c in checks:
-        if c["zh_target"] is None and c["en_target"] in redir2:
-            c["zh_target"] = en2zh_r.get(redir2[c["en_target"]])
-            c["en_redlink"] = redir2[c["en_target"]] in en_missing
+        nt = norm(c["en_target"])
+        if nt not in extra_norms:
+            continue
+        rt = redir2.get(nt, nt)
+        c["zh_target"] = en2zh_r.get(rt) or en2zh_r.get(nt) or c["zh_target"]
+        c["en_redlink"] = nt in en_missing or rt in en_missing
 
 
 def collect_checks(en_site, pages, en2zh):
     """从 en 页源码提取 prev/next 目标，逐条反查 zh 对应页。"""
-    sub_roots = {subpage_root(i["en"])[0] for i in pages.values() if "/" in i["en"]}
-    en_content, en_redir, en_missing = batch_query(en_site, set(en2zh) | sub_roots)
+    sub_roots = {
+        subpage_root(i["en"])[0]
+        for i in pages.values()
+        if i.get("en") and "/" in i["en"]
+    }
+    initial = set(en2zh) | sub_roots
+    en_content, en_redir, en_missing = batch_query(en_site, initial)
+    initial_norms = {norm(t) for t in initial}
 
     def resolve(t):
-        return en_redir.get(t, t)
+        return en_redir.get(norm(t), norm(t))
 
-    en2zh_r = {resolve(k): v for k, v in en2zh.items()}
+    en2zh_r = {norm(k): v for k, v in en2zh.items()}
+    for k, v in en2zh.items():
+        en2zh_r.setdefault(resolve(k), v)
     checks = [
         _make_check(zh_title, direction, en_target, en2zh_r, resolve, en_missing)
         for zh_title, direction, en_target in iter_prevnext(pages, en_content, resolve)
     ]
-    _resolve_extra_targets(en_site, checks, en2zh_r, en_missing)
+    _resolve_extra_targets(en_site, checks, en2zh_r, en_missing, known=initial_norms)
     return checks
 
 
@@ -227,37 +430,45 @@ RE_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 def link_sets(src: str) -> tuple[set[str], set[str]]:
     """模板源码的 (全量链接集, 活链接集)。
 
-    全量含注释暂存条目（存在性语义：覆盖判定用——占位条目视同目标已在册，
-    激活占位是 tab-sync 的职责）；活链接集剥除注释（可见性语义：检测
-    「已挂 Tab 但自身未被列出」用）。
+    全量含注释暂存条目但不含 nowiki/pre 等禁用区文本（存在性语义：覆盖判定用
+    ——占位条目视同目标已在册，激活占位是 tab-sync 的职责）；活链接集再剥除
+    注释（可见性语义：检测「已挂 Tab 但自身未被列出」用）。
     """
 
     def links(s):
         return {
-            norm(x) for x in RE_LINK.findall(s) if not x.lower().startswith("template:")
+            norm(x)
+            for x in RE_LINK.findall(s)
+            if x.strip() and not norm(x).lower().startswith(("template:", "模板:"))
         }
 
-    return links(src), links(RE_COMMENT.sub("", src))
+    return links(mask_non_comment_disabled(src)), links(active_text(src))
 
 
 def load_tab_links(zh_site, pages):
     """全部 Tab 模板的链接集（zh 重定向归一到最终目标）。
 
     返回 (tab_links, tab_links_live, tab_src)：全量/活链接集（语义见
-    link_sets）与模板源码（标题已归一）。
+    link_sets）与现存模板源码（键为请求模板完整标题的 norm）。
     """
     all_tabs = set().union(*(i["tabs"] for i in pages.values())) if pages else set()
-    tab_src, _, _ = batch_query(zh_site, {f"Template:Tab/{t}" for t in all_tabs})
+    contents, _, _ = batch_query(zh_site, {tab_template_title(t) for t in all_tabs})
+    tab_src = {}
     tab_links, tab_links_live = {}, {}
     for t in all_tabs:
-        src = tab_src.get(norm(f"Template:Tab/{t}"), "")
+        full_n = norm(tab_template_title(t))
+        src = contents.get(full_n)
+        if src is None:
+            tab_links[t], tab_links_live[t] = set(), set()
+            continue
+        tab_src[full_n] = src
         tab_links[t], tab_links_live[t] = link_sets(src)
     all_link_targets = (
         set().union(*tab_links.values(), *tab_links_live.values())
         if tab_links
         else set()
     )
-    _, zh_redir, _ = batch_query(zh_site, all_link_targets - set(pages.keys()))
+    zh_redir = redirect_map(zh_site, all_link_targets - set(pages.keys()))
     for t in all_tabs:
         tab_links[t] = {zh_redir.get(x, x) for x in tab_links[t]}
         tab_links_live[t] = {zh_redir.get(x, x) for x in tab_links_live[t]}
@@ -338,12 +549,18 @@ def resolve_en_bases(groups, zh_en):
     """每组词干的 en 基名（裸页 en 链接优先，否则取成员链接去 Part 后缀）。"""
     group_en_base = {}
     for base, members in groups.items():
-        en_base = zh_en.get(base)
-        if not en_base:
+        raw = norm(zh_en.get(base) or "")
+        m = RE_PART.match(raw)
+        if m:
+            en_base = norm(m.group(1))
+        elif raw:
+            en_base = raw
+        else:
+            en_base = None
             for zh_t in members.values():
-                m = RE_PART.match(zh_en.get(zh_t, ""))
-                if m:
-                    en_base = m.group(1)
+                pm = RE_PART.match(norm(zh_en.get(zh_t) or ""))
+                if pm:
+                    en_base = norm(pm.group(1))
                     break
         group_en_base[base] = en_base
     return group_en_base
@@ -357,7 +574,10 @@ def member_problems(zh_t, suffix, zh_en, en_parts):
     m = RE_PART.match(link)
     if not m:
         return [f"{zh_t} 的 en 链接 {link!r} 不是 Part 页"]
-    expect, part_no = SUFFIX_ORDER[suffix], int(m.group(2))
+    expect = SUFFIX_ORDER.get(suffix)
+    if expect is None:
+        return [f"{zh_t} 未知拆分后缀 {suffix!r}"]
+    part_no = int(m.group(2))
     if expect > 0 and part_no != expect:
         return [f"{zh_t} -> Part {part_no}，期望 Part {expect}"]
     if expect == -1 and en_parts and part_no != max(en_parts):
@@ -369,14 +589,31 @@ def group_problems(base, members, en_base, en_existing, zh_en):
     """单组词干的全部失配问题。"""
     if not en_base:
         return ["整组无 en 链接"]
-    en_parts = sorted(i for i in (1, 2, 3, 4) if f"{en_base} Part {i}" in en_existing)
+    en_base_n = norm(en_base)
+    en_parts = sorted(
+        i
+        for i in (1, 2, 3, 4)
+        if f"{en_base} Part {i}" in en_existing
+        or norm(f"{en_base_n} Part {i}") in en_existing
+    )
     problems = []
     if not en_parts:
         problems.append(f"en 无 Part 页，zh 却拆成 {len(members)} 篇")
     elif len(members) != len(en_parts):
         problems.append(f"zh 拆 {len(members)} 篇 ≠ en 拆 {len(en_parts)} 篇")
+    part_nos = []
     for suffix, zh_t in sorted(members.items()):
         problems.extend(member_problems(zh_t, suffix, zh_en, en_parts))
+        m = RE_PART.match(zh_en.get(zh_t) or "")
+        if m:
+            part_nos.append(int(m.group(2)))
+            if norm(m.group(1)) != en_base_n:
+                problems.append(
+                    f"{zh_t} 的 en Part 基名 {m.group(1)!r} 与本组原作 {en_base_n!r} "
+                    "不一致（不同原作不能算同组）"
+                )
+    if len(part_nos) != len(set(part_nos)):
+        problems.append("多名成员指向同一 Part 序号（拆分后缀重复）")
     return problems
 
 
@@ -441,4 +678,7 @@ def main():
 
 
 if __name__ == "__main__":
+    import argparse
+
+    argparse.ArgumentParser(description=__doc__).parse_args()
     main()

@@ -1,10 +1,18 @@
+import sys
+from pathlib import Path
 from typing import NamedTuple
 
 import regex as re
 
 import pywikibot as pwb
+from pywikibot import config
 from pywikibot.cosmetic_changes import CosmeticChangesToolkit
+from pywikibot.exceptions import EditConflictError
 from pywikibot.pagegenerators import GeneratorFactory
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.wiki_read import page_text, query_pages
+from src.wiki_text import active_text, en_title
 
 # 改编自 pywikibot textlib.NESTED_TEMPLATE_REGEX：去掉命名捕获组（findall 要
 # 取整体匹配串做模板备份/还原）与 unhandled_depth 分支。不换成 textlib 原版
@@ -29,9 +37,6 @@ NESTED_TEMPLATE_REGEX = re.compile(
 GALLERY_REGEX = re.compile(r"<gallery[^>]*>.*?</gallery>", re.DOTALL)
 # 只匹配字面 <tabber> 块（内层嵌套走 {{#tag:tabber}} 解析函数，不会误截）。
 TABBER_REGEX = re.compile(r"<tabber>.*?</tabber>", re.DOTALL)
-# 源码里的 [[en:...]] 语言链接。[[:en:X]]（冒号前缀的内联跨站链接）与
-# [[en:]]（首页空目标特例）均不匹配。
-EN_LINK_REGEX = re.compile(r"\[\[en:([^\]\|#]+)(?:#[^\]\|]*)?(?:\|[^\]]*)?\]\]")
 
 
 def find_en_title(text: str) -> str | None:
@@ -39,10 +44,9 @@ def find_en_title(text: str) -> str | None:
 
     不用 iterlanglinks——langlinks 是 Fandom 派生表，2026-08-08 观测过返回
     源码史上不存在的值与漏报（AGENTS.md 坑节）；源码才是权威。「摘链退出
-    同步」语义不变：源码无 en 链接即返回 None。
+    同步」语义不变：源码无活跃 en 链接（注释/nowiki 内不算）即返回 None。
     """
-    m = EN_LINK_REGEX.search(text)
-    return m[1].strip() if m else None
+    return en_title(text)
 
 
 class MergeResult(NamedTuple):
@@ -51,61 +55,72 @@ class MergeResult(NamedTuple):
     message: str  # 失败原因或过程信息
 
 
-def merge_galleries(zh_raw_text: str, en_raw_text: str) -> MergeResult:
-    """把 zh 页面的 <gallery> 内容替换为 en 对应内容（纯函数，可离线测试）。
+def _blank_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    """以等长空格替换 spans（长度与索引不变），用于在模板外定位块。"""
+    out = []
+    cur = 0
+    for s, e in sorted(spans):
+        if s < cur:
+            continue
+        out.append(text[cur:s])
+        out.append("".join("\n" if c == "\n" else " " for c in text[s:e]))
+        cur = e
+    out.append(text[cur:])
+    return "".join(out)
 
-    zh 侧模板先备份为 \\0 占位符、替换画廊后再还原，避免 en 模板混入。
+
+def _outer_spans(text: str, block_re) -> list[tuple[int, int]]:
+    """不在模板、注释、nowiki 等内部（或跨越其边界）的块区间。"""
+    active = active_text(text)
+    tpl_spans = [m.span() for m in NESTED_TEMPLATE_REGEX.finditer(active)]
+    no_tpl = _blank_spans(active, tpl_spans)
+    return [m.span() for m in block_re.finditer(no_tpl)]
+
+
+def merge_galleries(zh_raw_text: str, en_raw_text: str) -> MergeResult:
+    """把 zh 页面的 <gallery> 块按位置替换为 en 对应块（纯函数，可离线测试）。
+
+    画廊区域外的 zh 源码（含 {{注释列表}} 等模板）逐字保留、不重排；
+    画廊内的 zh 模板随旧画廊一并被替换，en 画廊内的模板（如 {{Ruby}}）保留。
     两侧画廊数量不一致时，用 TABBER_REGEX 把 zh 的 tabber 块整块替换为 en 的
     （只动 tabber 块，zh 页首模板与页尾链接/分类原样保留），再复核数量；
     仍不一致或块数不为 1 则返回 text=None。
     """
-    # Ignore en templates.
-    en_text = NESTED_TEMPLATE_REGEX.sub("", en_raw_text)
+    zh_gal_spans = _outer_spans(zh_raw_text, GALLERY_REGEX)
+    en_gal_spans = _outer_spans(en_raw_text, GALLERY_REGEX)
+    en_galleries = [en_raw_text[s:e] for s, e in en_gal_spans]
 
-    # Backup zh templates.
-    zh_templates = NESTED_TEMPLATE_REGEX.findall(zh_raw_text)
-    zh_text = NESTED_TEMPLATE_REGEX.sub("\0", zh_raw_text)
-
-    # Check galleries counts.
-    zh_galleries: list[str] = GALLERY_REGEX.findall(zh_text)
-    en_galleries: list[str] = GALLERY_REGEX.findall(en_text)
-    is_sync_tabber = False
-    if len(en_galleries) != len(zh_galleries):
-        # Try to sync the tabber block.
-        en_tabbers: list[str] = TABBER_REGEX.findall(en_raw_text)
-        zh_tabbers: list[str] = TABBER_REGEX.findall(zh_raw_text)
-        if len(en_tabbers) != 1 or len(zh_tabbers) != 1:
+    if len(en_galleries) != len(zh_gal_spans):
+        en_tab_spans = _outer_spans(en_raw_text, TABBER_REGEX)
+        zh_tab_spans = _outer_spans(zh_raw_text, TABBER_REGEX)
+        if len(en_tab_spans) != 1 or len(zh_tab_spans) != 1:
             return MergeResult(
                 None,
                 False,
-                f"incorrect tabber format: en tabbers={len(en_tabbers)}, "
-                f"zh tabbers={len(zh_tabbers)}",
+                f"incorrect tabber format: en tabbers={len(en_tab_spans)}, "
+                f"zh tabbers={len(zh_tab_spans)}",
             )
 
-        is_sync_tabber = True
-        # lambda 替换避免 en 内容里的反斜杠被当作转义。
-        zh_text = TABBER_REGEX.sub(lambda _: en_tabbers[0], zh_raw_text, count=1)
-
-        # Check galleries counts again.
-        zh_galleries = GALLERY_REGEX.findall(zh_text)
-        en_galleries = GALLERY_REGEX.findall(en_text)
-        if len(en_galleries) != len(zh_galleries):
+        en_ts, en_te = en_tab_spans[0]
+        ts, te = zh_tab_spans[0]
+        zh_text = zh_raw_text[:ts] + en_raw_text[en_ts:en_te] + zh_raw_text[te:]
+        zh_now = len(_outer_spans(zh_text, GALLERY_REGEX))
+        if zh_now != len(en_galleries):
             return MergeResult(
                 None,
                 True,
-                f"gallery count still mismatch: en={len(en_galleries)}, "
-                f"zh={len(zh_galleries)}",
+                f"gallery count still mismatch: en={len(en_galleries)}, zh={zh_now}",
             )
+        return MergeResult(zh_text, True, "")
 
-    # Replace galleries.
-    it = iter(en_galleries)
-    zh_text = GALLERY_REGEX.sub(lambda _: next(it), zh_text)
-
-    # Restore templates.
-    it = iter(zh_templates)
-    zh_text = re.sub("\0", lambda _: next(it), zh_text)
-
-    return MergeResult(zh_text, is_sync_tabber, "")
+    out = []
+    cur = 0
+    for (s, e), new_gal in zip(zh_gal_spans, en_galleries):
+        out.append(zh_raw_text[cur:s])
+        out.append(new_gal)
+        cur = e
+    out.append(zh_raw_text[cur:])
+    return MergeResult("".join(out), False, "")
 
 
 class GalleryBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
@@ -113,12 +128,28 @@ class GalleryBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
 
     def treat_page(self) -> None:
         zh_raw_text = self.current_page.text
+        revid = self.current_page.latest_revision.revid
 
-        # Get en text.
-        en_title = find_en_title(zh_raw_text)
-        if not en_title:
+        # Get en text（redirects=1 解析 en 重定向到终态，不用派生 langlinks）。
+        en_title_str = find_en_title(zh_raw_text)
+        if not en_title_str:
             return pwb.logging.info("No en page for %s.", self.current_page.title())
-        en_raw_text = pwb.Page(pwb.Site("en", "re0"), en_title).text
+        pages = query_pages(
+            pwb.Site("en", "re0"),
+            [en_title_str],
+            prop="revisions",
+            rvprop="ids|content",
+            rvslots="main",
+            redirects="1",
+        )
+        en_page = pages.get(en_title_str)
+        if en_page is None or "missing" in en_page:
+            return pwb.logging.warning(
+                "en page %s linked from %s is missing.",
+                en_title_str,
+                self.current_page.title(),
+            )
+        en_raw_text = page_text(en_page)
 
         result = merge_galleries(zh_raw_text, en_raw_text)
         if result.is_tabber:
@@ -139,14 +170,23 @@ class GalleryBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
             )
 
         # Check if text changed.
-        if zh_text == self.current_page.text:
+        if zh_text == zh_raw_text:
             return pwb.logging.info("No change for %s.", self.current_page.title())
 
-        self.put_current(
-            zh_text,
-            summary=f"Sync {'tabber' if result.is_tabber else 'galleries'} with [[en:{en_title}]].",
-        )
+        summary = f"Sync {'tabber' if result.is_tabber else 'galleries'} with [[en:{en_title_str}]]."
+        if config.simulate:
+            return pwb.logging.info("将同步图库 %s", self.current_page.title())
 
+        self.current_page.text = zh_text
+        try:
+            self.current_page.save(
+                summary=summary, bot=True, baserevid=revid, nocreate=True
+            )
+        except EditConflictError:
+            pwb.logging.warning(
+                "Edit conflict on %s; skipped without overwriting.",
+                self.current_page.title(),
+            )
         return None
 
 

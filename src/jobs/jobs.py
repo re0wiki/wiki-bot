@@ -85,7 +85,11 @@ jobs: list[Job] = [
     # 内容规范化
     Job("move", ["re0_move", "-start:!"]),
     Job("fix:translation", ["replace", "-automaticsummary", "-fix:translation"]),
-    Job("fix:isbn", ["replace", "-automaticsummary", "-fix:isbn"]),
+    # Fandom 不支持内置 isbn 的 insource:，改用主空间源码过滤。
+    Job(
+        "fix:isbn",
+        ["replace", "-automaticsummary", "-fix:isbn", "-start:!", "-grep:ISBN"],
+    ),
     Job(
         "fix:specialpages",
         ["replace", "-automaticsummary", "-fix:specialpages", *starts_base],

@@ -84,3 +84,100 @@ def test_translation_skips_category_whitespace_and_aliases():
         "{{ Category redirect |精灵}}\n"
     )
     assert apply_fix("translation", text, exceptions) == text
+
+
+def apply_translation_fix(text: str) -> str:
+    inside = user_fixes["translation"]["exceptions"]["inside"]
+    exceptions = ["keep"] + [re.compile(p, re.IGNORECASE) for p in inside]
+    return apply_fix("translation", text, exceptions)
+
+
+def apply_anti_ve(text: str) -> str:
+    fix = user_fixes["anti-ve"]
+    exceptions = [tag for tag in fix["exceptions"]["inside-tags"] if tag != "interwiki"]
+    exceptions += [
+        re.compile(p, re.IGNORECASE) for p in fix["exceptions"].get("inside", [])
+    ]
+    out = text
+    for old, new in fix["replacements"]:
+        out = textlib.replaceExcept(
+            out, re.compile(old, re.IGNORECASE), new, exceptions
+        )
+    return out
+
+
+def test_anti_ve_protects_nested_tables_and_converts_outside():
+    src = (
+        '{| class="outer"\n'
+        "| 外1<br>\n"
+        '{| class="inner"\n'
+        "| 内<br>\n"
+        "|}\n"
+        "| 外2<br>\n"
+        "|}\n"
+        "表外<br>正文\n"
+    )
+    assert apply_anti_ve(src) == (
+        '{| class="outer"\n'
+        "| 外1<br>\n"
+        '{| class="inner"\n'
+        "| 内<br>\n"
+        "|}\n"
+        "| 外2<br>\n"
+        "|}\n"
+        "表外\n\n正文\n"
+    )
+
+
+def test_anti_ve_fake_tables_in_comments_do_not_interfere():
+    src = (
+        "<!--\n{|\n-->\n"
+        "注释外<br>\n"
+        '{| class="outer"\n'
+        "| <!-- |} --> 内1<br>\n"
+        "| <!-- {| --> 内2<br>\n"
+        "|}\n"
+        "表后<br>\n"
+        "<!-- {| -->\n"
+        "尾注外<br>"
+    )
+    want = (
+        "<!--\n{|\n-->\n"
+        "注释外\n\n\n"
+        '{| class="outer"\n'
+        "| <!-- |} --> 内1<br>\n"
+        "| <!-- {| --> 内2<br>\n"
+        "|}\n"
+        "表后\n\n\n"
+        "<!-- {| -->\n"
+        "尾注外\n\n"
+    )
+    assert apply_anti_ve(src) == want
+
+
+def test_anti_ve_keeps_html_table_and_template_exceptions():
+    src = (
+        "<!-- <table> -->"
+        '<table class="wikitable"><tr><td>a<br>b</td></tr></table>'
+        "<br>{{Foo|a<br>b}}<br>"
+    )
+    assert apply_anti_ve(src) == (
+        "<!-- <table> -->"
+        '<table class="wikitable"><tr><td>a<br>b</td></tr></table>'
+        "\n\n{{Foo|a<br>b}}\n\n"
+    )
+
+
+def test_translation_category_protects_only_first_complete_boundary():
+    text = (
+        "[[Category:精灵]] 他召唤了精灵 [[Category:精灵|贝阿托莉丝]] 贝阿托莉丝\n"
+        "[[Category:精灵|{{Foo|贝阿托莉丝}}]] 精灵\n"
+        "{{Category redirect|精灵}} 精灵 {{Category redirect|精靈}}\n"
+        "{{Category redirect|{{Foo|精灵}} 精灵}} 精灵"
+    )
+    assert apply_translation_fix(text) == (
+        "[[Category:精灵]] 他召唤了{{Seirei or Elf}} [[Category:精灵|贝阿托莉丝]] 碧翠丝\n"
+        "[[Category:精灵|{{Foo|贝阿托莉丝}}]] {{Seirei or Elf}}\n"
+        "{{Category redirect|精灵}} {{Seirei or Elf}} {{Category redirect|精靈}}\n"
+        "{{Category redirect|{{Foo|精灵}} 精灵}} {{Seirei or Elf}}"
+    )

@@ -15,9 +15,21 @@ Special:NewFiles「添加视频」按钮的前端调用，是 Nirvana 内部接�
 api.php 上传）。创建的文件页标题与正文自动取自 YouTube 当前值。
 视频标题保持 en 侧原名（外语原文），不做译名归一——re0_move 对 File
 空间无有效扩展名的标题有硬性跳过。
+
+同步约束：
+- 下载/上传按项绑定独占本地路径，不按标题重建路径：as_filename 会合并
+  不同字符，且 Windows 文件名通常不区分大小写。
+- 视频按 YouTube videoId 查重（zh 已有同 videoId 的轮换标题或 -2 页即跳过，
+  同批同 videoId 只导入一次）；导入端点成功回执不等于落库标题，必须独立
+  回读最近上传与 imageinfo metadata 核对实际创建标题与 videoId。
+- POST 前在 .cache/re0_image_pending_videos.json 记投递意图；未确认不重发。
+  只有明确的 edit token 错误才重取 fresh_csrf 重试一次。zh 视频身份清单不完整
+  时不投新视频，其他单项错误记录标题和原因，批末汇总后非零退出。
 """
 
 import hashlib
+import json
+import sys
 import time
 from http import HTTPStatus
 from os import path
@@ -33,7 +45,16 @@ import pywikibot.config
 from pywikibot.comms import http
 from pywikibot.tools import compute_file_hash
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.atomic_json import write_json
+
 YOUTUBE_MIME = "video/youtube"
+PENDING_VIDEOS = (
+    Path(__file__).resolve().parents[2] / ".cache" / "re0_image_pending_videos.json"
+)
+VIDEO_METADATA_BATCH = 25
+READBACK_ATTEMPTS = 4
+READBACK_INTERVAL = 3.0
 
 
 def list_images(site) -> dict[str, dict[str, str]]:
@@ -44,6 +65,7 @@ def list_images(site) -> dict[str, dict[str, str]]:
     """
     out = {}
     cont = {}
+    seen_cursors = set()
     while True:
         data = site.simple_request(
             action="query",
@@ -55,10 +77,16 @@ def list_images(site) -> dict[str, dict[str, str]]:
             **cont,
         ).submit()
         for img in data["query"]["allimages"]:
+            if img["name"] in out:
+                raise ValueError(f"图片清单重复：{img['name']}")
             out[img["name"]] = {"ts": img["timestamp"], "mime": img["mime"]}
         if "continue" not in data:
             break
         cont = data["continue"]
+        token = tuple(sorted(cont.items()))
+        if not token or token in seen_cursors:
+            raise ValueError("图片清单分页游标为空或重复")
+        seen_cursors.add(token)
     return out
 
 
@@ -68,7 +96,8 @@ def calc_diff(
     """(普通文件差量, 视频差量)：en 有而 zh 缺失或过时的标题。
 
     普通文件比时间戳（ISO 字典序即时间序）；视频只补缺失——导入端点
-    不能更新已有视频，且同一标题即同一 YouTube 视频。
+    不能更新已有视频。这里按 en 名称筛出候选缺失视频，导入前再由
+    import_videos 按 videoId 对 zh 实际已有视频（含轮换标题与 -2 页）查重。
     只增不删：en 侧删除/改名的图片不会在 zh 侧清理——残留无害，删除还要
     同步更新引用，不值得（2026-07-31 已决策维持，见 docs/todo.md）。
     """
@@ -81,27 +110,88 @@ def calc_diff(
     return normal, videos
 
 
-def fetch_video_ids(site, titles: list[str]) -> dict[str, str]:
-    """批量取 en 视频标题的 YouTube videoId（imageinfo metadata，匿名可读）。
+def _match_requested_title(page_title: str, batch: list[str]) -> str | None:
+    bare = page_title.split(":", 1)[1] if ":" in page_title else page_title
+    bare_norm = bare.replace("_", " ")
+    for t in batch:
+        if t == bare or t.replace("_", " ") == bare_norm:
+            return t
+    matches = [t for t in batch if t.replace("_", " ").lower() == bare_norm.lower()]
+    return matches[0] if len(matches) == 1 else None
 
-    返回键为 API 规范化后的标题（下划线→空格），仅作日志标签。
+
+def _video_id_from_page(page: dict) -> str:
+    if page.get("missing") or not isinstance(page.get("imageinfo"), list):
+        raise ValueError("missing page or imageinfo")
+    infos = page["imageinfo"]
+    if not infos or not isinstance(infos[0], dict) or infos[0].get("filemissing"):
+        raise ValueError("empty or missing file imageinfo")
+    raw_md = infos[0].get("metadata")
+    if isinstance(raw_md, dict):
+        md = raw_md
+    elif isinstance(raw_md, list):
+        md = {
+            m["name"]: m.get("value")
+            for m in raw_md
+            if isinstance(m, dict) and isinstance(m.get("name"), str)
+        }
+    else:
+        md = {}
+    vid = md.get("videoId")
+    if not isinstance(vid, str) or not vid.strip():
+        raise ValueError("missing or invalid videoId in metadata")
+    return vid.strip()
+
+
+def fetch_video_ids(site, titles: list[str]) -> tuple[dict[str, str], dict[str, str]]:
+    """批量取视频名的 YouTube videoId（imageinfo metadata，匿名可读）。
+
+    返回 (ids, errors)：两者键均为请求时传入的无前缀标题（保证每项可回溯）。
+    单项坏 metadata（缺页、缺 imageinfo、缺/空 videoId）或单批请求异常只记入
+    errors 并打 error 日志，不影响其余项与后续批次取得 videoId。
     """
-    out = {}
-    for i in range(0, len(titles), 50):
-        data = site.simple_request(
-            action="query",
-            titles="|".join(f"File:{t}" for t in titles[i : i + 50]),
-            prop="imageinfo",
-            iiprop="metadata",
-            formatversion="2",
-            format="json",
-        ).submit()
-        for page in data["query"]["pages"]:
-            md = {
-                m["name"]: m["value"] for m in page["imageinfo"][0].get("metadata", [])
-            }
-            out[page["title"].removeprefix("File:")] = md["videoId"]
-    return out
+    out: dict[str, str] = {}
+    errors: dict[str, str] = {}
+    for i in range(0, len(titles), VIDEO_METADATA_BATCH):
+        batch = list(dict.fromkeys(titles[i : i + VIDEO_METADATA_BATCH]))
+        if not batch:
+            continue
+        try:
+            data = site.simple_request(
+                action="query",
+                titles="|".join(f"File:{t}" for t in batch),
+                prop="imageinfo",
+                iiprop="metadata",
+                formatversion="2",
+                format="json",
+            ).submit()
+            pages = data.get("query", {}).get("pages", []) or []
+            if isinstance(pages, dict):
+                pages = list(pages.values())
+        except Exception as e:  # noqa: BLE001 - 本批失败逐项记录后继续后续批次
+            for t in batch:
+                errors[t] = f"metadata query failed: {e}"
+                pwb.logging.error("Bad video metadata for %s: %s", t, errors[t])
+            continue
+
+        for page in pages:
+            if not isinstance(page, dict) or not isinstance(page.get("title"), str):
+                continue
+            req = _match_requested_title(page["title"], batch)
+            if req is None:
+                continue
+            try:
+                out[req] = _video_id_from_page(page)
+                errors.pop(req, None)
+            except Exception as e:  # noqa: BLE001 - 坏 metadata 单项可追踪
+                if req not in out:
+                    errors[req] = str(e)
+                    pwb.logging.error("Bad video metadata for %s: %s", req, e)
+        for t in batch:
+            if t not in out and t not in errors:
+                errors[t] = "page not found in API response"
+                pwb.logging.error("Bad video metadata for %s: %s", t, errors[t])
+    return out, errors
 
 
 def fresh_csrf(site) -> str:
@@ -118,13 +208,246 @@ def fresh_csrf(site) -> str:
     ).submit()["query"]["tokens"]["csrftoken"]
 
 
-def import_videos(site, videos: dict[str, str]) -> None:
-    """经 Fandom 视频导入端点把缺失视频从 YouTube 逐个导入 zh。
+def readback_video(
+    site,
+    video_id: str,
+    *,
+    attempts: int = READBACK_ATTEMPTS,
+    interval: float = READBACK_INTERVAL,
+) -> str | None:
+    """独立回读 zh 最近上传，返回 videoId 匹配的视频实际标题（无命名空间前缀）。
 
-    单个失败记日志继续：未导入的标题留在下轮差量里自动重试，幂等。
+    导入端点创建标题取自 YouTube 当前值，冲突时还会加 -2 另建，不能按 en 名或
+    POST 回执猜标题。找不到时稍作等待再查；只重读 API，绝不重发导入 POST。
     """
+    for attempt in range(attempts):
+        names: list[str] = []
+        try:
+            data = site.simple_request(
+                action="query",
+                list="allimages",
+                aiprop="timestamp|mime",
+                aisort="timestamp",
+                aidir="descending",
+                ailimit="50",
+                formatversion="2",
+                format="json",
+            ).submit()
+            for img in data.get("query", {}).get("allimages", []) or []:
+                if (
+                    isinstance(img, dict)
+                    and img.get("mime") == YOUTUBE_MIME
+                    and isinstance(img.get("name"), str)
+                ):
+                    names.append(img["name"])
+        except Exception as e:  # noqa: BLE001 - 回读暂失败稍后再查
+            pwb.logging.warning("Video readback list failed for %s: %s", video_id, e)
+        if names:
+            found, _ = fetch_video_ids(site, names)
+            for name in names:
+                if found.get(name) == video_id:
+                    return name
+        if attempt + 1 < attempts:
+            time.sleep(interval)
+    return None
+
+
+def _video_response_data(response):
+    """非法状态码、非 JSON 响应等都要交给结果判定，不能据此直接重发。"""
+    try:
+        status = int(response.status_code)
+    except Exception:  # noqa: BLE001
+        status = 0
+    try:
+        raw_text = response.text or ""
+    except Exception:  # noqa: BLE001
+        raw_text = ""
+    try:
+        result = response.json()
+    except Exception:  # noqa: BLE001 - 非 JSON 正文按文本/状态码继续分类
+        result = None
+    return status, raw_text, result
+
+
+def _token_rejected(status, raw_text, result):
+    if status not in (200, 400, 403):
+        return False
+    if isinstance(result, dict):
+        # 只读错误字段，标题或视频介绍中也可能包含 edit token。
+        raw_text = " ".join(
+            str(result[key])
+            for key in ("details", "error", "message", "msg")
+            if result.get(key) is not None
+        )
+    blob = str(raw_text).lower()
+    return "edit token" in blob or "badtoken" in blob
+
+
+def _classify_post_response(response) -> tuple[str, object]:
+    """分类单次导入 POST 响应：token / success / definite_fail / unclear。"""
+    status, raw_text, result = _video_response_data(response)
+    if (
+        200 <= status < 300
+        and isinstance(result, dict)
+        and result.get("success") is True
+    ):
+        return "success", result
+    if _token_rejected(status, raw_text, result):
+        return "token", result if result is not None else raw_text[:300]
+    if 200 <= status < 300:
+        if isinstance(result, dict) and result.get("success") is False:
+            return "definite_fail", result
+        return "unclear", f"unexpected HTTP {status} body: {raw_text[:200] or result}"
+    if (
+        status in (0, HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.TOO_MANY_REQUESTS)
+        or status >= 500
+    ):
+        return (
+            "unclear",
+            f"HTTP {status}: {result if result is not None else raw_text[:300]}",
+        )
+    return "definite_fail", f"HTTP {status}: {raw_text[:300] or result}"
+
+
+def _load_pending(path: Path) -> dict[str, dict]:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:  # 状态损坏时宁可非零停机也不盲发
+        pwb.logging.error("Cannot read pending video state %s: %s", path, e)
+        raise RuntimeError(f"Unreadable pending video state: {path}") from e
+    if not isinstance(data, dict):
+        raise TypeError(f"Invalid pending video state format: {path}")
+    return {
+        str(k): (v if isinstance(v, dict) else {"reason": str(v)})
+        for k, v in data.items()
+    }
+
+
+def _save_pending(path: Path, pending: dict[str, dict]) -> None:
+    if pending:
+        write_json(path, pending, indent=2)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _reconcile_pending(path, known_ids):
+    pending = _load_pending(path)
+    confirmed = pending.keys() & known_ids
+    for vid in confirmed:
+        del pending[vid]
+        pwb.logging.info("Pending video %s confirmed on zh; cleared from pending.", vid)
+    if confirmed or (not pending and path.exists()):
+        _save_pending(path, pending)
+    for vid, rec in pending.items():
+        pwb.logging.error(
+            "Pending video still unverified (not resending): videoId=%s title=%s reason=%s",
+            vid,
+            rec.get("title"),
+            rec.get("reason"),
+        )
+    return pending
+
+
+def _video_queue(videos, known_ids, pending):
+    """每个 ID 只投递第一个标题；未核销的 ID 即使本批没再出现也计入失败。"""
+    queue = {}
+    failed = set(pending)
+    for title, video_id in videos.items():
+        if not isinstance(video_id, str) or not video_id.strip():
+            pwb.logging.error("Invalid videoId for %s: %r", title, video_id)
+            failed.add(f"invalid:{title}")
+        elif video_id in known_ids:
+            pwb.logging.info(
+                "Skip video %s (%s): videoId already exists on zh.", title, video_id
+            )
+        elif video_id not in pending:
+            queue.setdefault(video_id, title)
+    return queue, failed
+
+
+def _post_video(site, uri, video_id, token):
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    try:
+        response = http.request(
+            site, uri, method="POST", data={"url": url, "token": token}
+        )
+        outcome = _classify_post_response(response)
+    except Exception as exc:  # noqa: BLE001 - 超时等结果不明，转入回读而非重发
+        outcome = "unclear", f"{type(exc).__name__}: {exc}"
+    time.sleep(max(pwb.config.put_throttle, 2))
+    return outcome
+
+
+def _submit_video(site, uri, video_id, token):
+    """只有明确的 token 错误才允许重取后重试一次；保留刷新后的会话 token。"""
+    kind, detail = _post_video(site, uri, video_id, token)
+    if kind == "token":
+        try:
+            token = fresh_csrf(site)
+        except Exception as exc:  # noqa: BLE001 - 明确未投递，继续下一项
+            return token, "definite_fail", f"Failed to refresh csrf token: {exc}"
+        kind, detail = _post_video(site, uri, video_id, token)
+    return token, kind, detail
+
+
+def _confirm_video(site, title, video_id, kind, detail, pending):
+    """明确失败可下轮重试；只有独立回读确认或明确失败时才解除待核。"""
+    if kind in ("token", "definite_fail"):
+        del pending[video_id]
+        pwb.logging.error("FAILED to import %s (%s): %s", title, video_id, detail)
+        return False
+    verified_title = readback_video(site, video_id)
+    if verified_title is None:
+        reason = f"{kind}: {detail}"[:500]
+        pending[video_id]["reason"] = reason
+        pwb.logging.error(
+            "UNVERIFIED video import %s (%s), will not resend: %s",
+            title,
+            video_id,
+            reason,
+        )
+        return False
+    del pending[video_id]
+    pwb.logging.info(
+        "Verified video %s (%s) on zh as %s", title, video_id, verified_title
+    )
+    return True
+
+
+def import_videos(
+    site,
+    videos: dict[str, str],
+    *,
+    existing_ids: set[str] | None = None,
+    state_path: Path | None = None,
+) -> int:
+    """把候选视频按 videoId 去重后经 Fandom 端点导入并独立回读核验。
+
+    - existing_ids：zh 当前已有视频的 videoId 集合（由 main 全量取 zh 视频
+      metadata 得到），同 videoId 已存在（含轮换标题、-2 另建页）即跳过。
+    - 返回失败/未解决的视频数（0 表示全部核验成功或无待办）；单项失败不阻断
+      其余项导入，由调用方在批尾汇总非零退出。
+    - 结果不明先回读，仍未确认则持久化到待核 JSON；后续轮次只回读核对、不盲
+      重发 POST，直到 zh 上出现同 videoId 才核销。只有明确 token 错误重取
+      fresh_csrf 重试一次（POST 最多两次）。模拟模式不登录、不发 POST、不写状态。
+    """
+    if pwb.config.simulate:
+        for title, video_id in videos.items():
+            pwb.logging.info("SIMULATE: would import video %s (%s)", title, video_id)
+        return 0
+
+    path = state_path if state_path is not None else PENDING_VIDEOS
+    known_ids = set(existing_ids or ())
+    pending = _reconcile_pending(path, known_ids)
+    queue, failed_keys = _video_queue(videos, known_ids, pending)
+    if not queue:
+        return len(failed_keys)
+
     site.login()
-    assert site.user() == "IchiSanNi", f"unexpected user: {site.user()}"
+    if site.user() != "IchiSanNi":
+        raise RuntimeError("未登录预期的 zh 机器人账号")
     uri = (
         site.scriptpath()
         + "/wikia.php?"
@@ -134,28 +457,23 @@ def import_videos(site, videos: dict[str, str]) -> None:
     )
     token = fresh_csrf(site)
     ok = 0
-    for title, video_id in tqdm(videos.items(), "Importing videos"):
-        yt_url = f"https://www.youtube.com/watch?v={video_id}"
-        for attempt in range(2):
-            try:
-                r = http.request(
-                    site, uri, method="POST", data={"url": yt_url, "token": token}
-                )
-                result = r.json()
-            except Exception as e:  # noqa: BLE001 - 单个失败不阻断整批，交由日志人工复查
-                pwb.logging.error(e)
-                break
-            if result.get("success"):
-                ok += 1
-                break
-            # token 类失败重取一次再试（会话可能刚被互踢轮换）
-            if "edit token" in str(result.get("details")) and attempt == 0:
-                token = fresh_csrf(site)
-                continue
-            pwb.logging.error("FAILED to import %s (%s): %s", title, video_id, result)
-            break
-        time.sleep(max(pwb.config.put_throttle, 2))
-    pwb.logging.info("Imported %d/%d videos.", ok, len(videos))
+    for video_id, title in tqdm(queue.items(), "Importing videos"):
+        # 在 POST 前持久化意图。若回执、回读或核销阶段被打断，下轮不得重发。
+        pending[video_id] = {"title": title, "reason": "已准备投递，结果待回读"}
+        _save_pending(path, pending)
+        token, kind, detail = _submit_video(site, uri, video_id, token)
+        if _confirm_video(site, title, video_id, kind, detail, pending):
+            ok += 1
+        else:
+            failed_keys.add(video_id)
+        _save_pending(path, pending)
+    pwb.logging.info(
+        "Imported %d/%d videos (%d failed or pending).",
+        ok,
+        len(videos),
+        len(failed_keys),
+    )
+    return len(failed_keys)
 
 
 def _restore_jfif_app0(
@@ -229,9 +547,13 @@ def download_original(image: pwb.FilePage, filename: str) -> bool:
     return True
 
 
+def _local_filename(image: pwb.FilePage, directory: str) -> str:
+    return path.join(directory, image.title(with_ns=False, as_filename=True))
+
+
 def download_one(image: pwb.FilePage, tmp_dir: str) -> bool:
     """下载一张图片；失败时删除残留文件并返回 False。"""
-    filename = path.join(tmp_dir, image.title(with_ns=False, as_filename=True))
+    filename = _local_filename(image, tmp_dir)
     try:
         if download_original(image, filename):
             return True
@@ -298,9 +620,9 @@ def _recompress_png(filename: str) -> str | None:
 
 
 def _upload_file(image: pwb.FilePage, filename: str) -> bool:
-    title = image.title()
-    text = f"[[en:{title}]]"
-    return pwb.FilePage(pwb.Site("zh", "re0"), title).upload(
+    text = f"[[en:{image.title()}]]"
+    target = pwb.FilePage(pwb.Site("zh", "re0"), image.title(with_ns=False))
+    return target.upload(
         filename,
         comment=text,
         text=text,
@@ -309,12 +631,11 @@ def _upload_file(image: pwb.FilePage, filename: str) -> bool:
     )
 
 
-def upload_one(image: pwb.FilePage, tmp_dir: str) -> bool:
-    """上传一张图片；原图失败时以逐像素一致的 8 位静态 PNG 重编码文件重试。
+def upload_one(image: pwb.FilePage, filename: str) -> bool:
+    """从绑定的 filename 上传 image；原图失败时以逐像素一致的 8 位静态 PNG 重编码文件重试。
 
     兜底保留像素与 sRGB/gAMA/DPI，但 zh 文件压缩字节和 SHA-1 可与 en 不同。
     """
-    filename = path.join(tmp_dir, image.title(with_ns=False, as_filename=True))
     try:
         if _upload_file(image, filename):
             return True
@@ -333,23 +654,35 @@ def upload_one(image: pwb.FilePage, tmp_dir: str) -> bool:
     except Exception as e:  # noqa: BLE001 - 整批完成后统一非零报告
         pwb.logging.error(e)
         return False
+    finally:
+        Path(recompressed).unlink(missing_ok=True)
 
 
-def download_all(images: list[pwb.FilePage], tmp_dir: str) -> list[pwb.FilePage]:
-    """返回下载成功的图片；失败文件绝不进入上传清单。"""
-    downloaded = []
-    for image in tqdm(images, "Downloading images"):
-        if download_one(image, tmp_dir):
-            downloaded.append(image)
+def download_all(
+    images: list[pwb.FilePage], tmp_dir: str
+) -> list[tuple[pwb.FilePage, str]]:
+    """返回下载成功的 [(FilePage, 独占本地路径)]；失败文件绝不进入上传清单。
+
+    每项写入独立序号子目录：Map.png/MAP.png（大小写不敏感文件系统）与
+    Map A.png/Map?A.png（as_filename 同映射）不会互相覆盖或误删；返回的路径
+    与下载时实际写入的路径一致，上传阶段不再按标题重算。
+    """
+    downloaded: list[tuple[pwb.FilePage, str]] = []
+    for index, image in enumerate(tqdm(images, "Downloading images")):
+        item_dir = Path(tmp_dir) / f"{index:05d}"
+        item_dir.mkdir(parents=True, exist_ok=True)
+        item_dir_str = str(item_dir)
+        if download_one(image, item_dir_str):
+            downloaded.append((image, _local_filename(image, item_dir_str)))
     return downloaded
 
 
-def upload_all(images: list[pwb.FilePage], tmp_dir: str) -> int:
-    """上传图片并返回失败数。"""
+def upload_all(items: list[tuple[pwb.FilePage, str]]) -> int:
+    """按绑定的 (FilePage, 本地路径) 逐项上传并返回失败数；失败项不阻断后续项。"""
     pwb.Site("zh", "re0").login()
     failed = 0
-    for image in tqdm(images, "Uploading images"):
-        if not upload_one(image, tmp_dir):
+    for image, filename in tqdm(items, "Uploading images"):
+        if not upload_one(image, filename):
             failed += 1
     return failed
 
@@ -379,15 +712,38 @@ def main() -> None:
         return
     failed = 0
     if diff_titles:
-        diff = [pwb.FilePage(en, f"File:{title}") for title in diff_titles]
+        diff = []
+        for title in diff_titles:
+            try:
+                diff.append(pwb.FilePage(en, f"File:{title}"))
+            except Exception as e:  # noqa: BLE001 - 单项构造失败可追踪，其余继续
+                pwb.logging.error("FAILED to build FilePage for %s: %s", title, e)
+                failed += 1
         with TemporaryDirectory() as tmp_dir:
             downloaded = download_all(diff, tmp_dir)
             failed += len(diff) - len(downloaded)
-            failed += upload_all(downloaded, tmp_dir)
-    if video_titles:
-        import_videos(zh, fetch_video_ids(en, video_titles))
+            failed += upload_all(downloaded)
+    state_path = PENDING_VIDEOS
+    if video_titles or state_path.exists():
+        en_videos, en_md_errors = (
+            fetch_video_ids(en, video_titles) if video_titles else ({}, {})
+        )
+        zh_video_names = [
+            t for t, info in zh_images.items() if info["mime"] == YOUTUBE_MIME
+        ]
+        zh_videos, zh_md_errors = (
+            fetch_video_ids(zh, zh_video_names) if zh_video_names else ({}, {})
+        )
+        failed += len(en_md_errors) + len(zh_md_errors)
+        failed += import_videos(
+            zh,
+            # zh 清单有缺口时不能排除同 ID 在异名页，仍可核销已确认的待查项。
+            {} if zh_md_errors else en_videos,
+            existing_ids=set(zh_videos.values()),
+            state_path=state_path,
+        )
     if failed:
-        raise RuntimeError(f"{failed} 张图片同步失败")
+        raise RuntimeError(f"{failed} 项图片/视频同步失败")
 
 
 if __name__ == "__main__":

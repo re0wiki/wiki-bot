@@ -2,6 +2,9 @@
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
@@ -150,3 +153,265 @@ def test_self_entry_missing():
     live = {"LN": {"小说:1卷"}}
     assert sna.self_entry_missing(pages, live) == ["小说:2卷"]
     assert sna.self_entry_missing(pages, live, {"小说:2卷"}) == []
+
+
+class FakeSite:
+    """MW fv2 simple_request + allpages 替身，供真实 query_pages/read_namespace 走通。"""
+
+    def __init__(self, store, redirs=None, page_titles=None, broken_content=()):
+        self.store = dict(store)
+        self.redirs = dict(redirs or {})
+        self.page_titles = list(page_titles) if page_titles is not None else list(store)
+        self.broken_content = set(broken_content)
+
+    def allpages(self, namespace=0, **kwargs):
+        assert namespace == 0
+        assert kwargs.get("filterredir") is False
+        return [SimpleNamespace(title=lambda t=t: t) for t in self.page_titles]
+
+    def simple_request(self, **kwargs):
+        assert kwargs["action"] == "query"
+        params = dict(kwargs)
+        requested = params["titles"].split("|")
+        prop = params.get("prop", "")
+        pages, normalized, redirects = [], [], []
+        seen_final = set()
+        for req in requested:
+            cur = sna.norm(req)
+            if cur != req:
+                normalized.append({"from": req, "to": cur})
+            while cur in self.redirs:
+                nxt = self.redirs[cur]
+                redirects.append({"from": cur, "to": nxt})
+                cur = nxt
+            if cur in seen_final:
+                continue  # MW 对解析到同一终态页的多个请求只返回一条 page
+            seen_final.add(cur)
+            if cur not in self.store:
+                pages.append({"title": cur, "missing": True})
+                continue
+            pg = {"title": cur}
+            if "revisions" in prop.split("|"):
+                if cur in self.broken_content:
+                    pg["revisions"] = []
+                else:
+                    pg["revisions"] = [
+                        {
+                            "revid": 1,
+                            "slots": {"main": {"content": self.store[cur]}},
+                        }
+                    ]
+            pages.append(pg)
+        query = {"pages": pages}
+        if normalized:
+            query["normalized"] = normalized
+        if redirects:
+            query["redirects"] = redirects
+        return SimpleNamespace(submit=lambda: {"query": query})
+
+
+def test_prevnext_pairs_exclude_navbox_comment_nowiki():
+    content = (
+        "{{Infobox book\n"
+        "<!--| previous = [[Comment Prev]]-->\n"
+        "<!--\n| next = [[Comment Next]]\n-->\n"
+        "<nowiki>| previous = [[Nowiki Prev]]</nowiki>\n"
+        "<pre>\n| next = [[Pre Next]]\n</pre>\n"
+        "| previous = [[Real Prev|显示]]\n"
+        "| next = [[Real Next]]\n"
+        "}}\n"
+        "{{Navbox\n| previous = [[Nav Prev]]\n| next = [[Nav Next]]\n}}\n"
+        "{{Light Novel Navigation|next = [[LN Nav Next]]}}\n"
+        "{{Series Navbox|previous = [[S Prev]]}}\n"
+        "{{Quote|previous = [[Q Prev]]}}\n"
+    )
+    assert sna._prevnext_pairs(content) == [
+        ("previous", "Real Prev"),
+        ("next", "Real Next"),
+    ]
+
+
+def test_prevnext_pairs_direct_only_inline_and_nested_template_value():
+    content = (
+        "{{Infobox book|previous = [[Inline Prev]]|next = {{Foo|previous = [[Inner P]]}}|"
+        "other = {{Inner\n| next = [[Nested Next]]\n}}}}\n"
+        "{{Other\n| previous = [[Outside Prev]]\n}}"
+    )
+    assert sna._prevnext_pairs(content) == [("previous", "Inline Prev")]
+
+
+def test_prevnext_pairs_bare_fragment_supported():
+    assert sna._prevnext_pairs("| previous = [[A]]\n| next = [[B]]\n") == [
+        ("previous", "A"),
+        ("next", "B"),
+    ]
+
+
+def test_prevnext_pairs_infobox_name_variants():
+    content = (
+        "{{Anime Infobox\n| previous = [[E1]]\n}}\n"
+        "{{Re:Zero Anime\n| next = [[E3]]\n}}\n"
+        "{{Navbox Infobox\n| next = [[N1]]\n}}"
+    )
+    assert sna._prevnext_pairs(content) == [("previous", "E1"), ("next", "E3")]
+
+
+def test_link_sets_nowiki_excluded_comment_placeholder_kept_in_all():
+    src = (
+        "{{Tab\n|[[小说:1卷|1]]\n"
+        "<!--|[[小说:2卷|2]]-->\n"
+        "<nowiki>[[小说:99卷]]</nowiki>\n"
+        "<syntaxhighlight>[[小说:98卷]]</syntaxhighlight>\n}}"
+    )
+    all_links, live = sna.link_sets(src)
+    assert all_links == {"小说:1卷", "小说:2卷"}
+    assert live == {"小说:1卷"}
+
+
+def test_batch_query_multihop_redirect_final_and_missing_and_content_error():
+    site = FakeSite(
+        {"Final Vol": "BODY", "Mid Vol": "MID"},
+        redirs={"Old Vol": "Mid Vol", "Mid Vol": "Final Vol"},
+    )
+    contents, redirs, missing = sna.batch_query(
+        site, ["Old_Vol", "Final Vol", "Gone Vol"]
+    )
+    assert contents["Final Vol"] == "BODY"
+    assert contents["Old Vol"] == "BODY"
+    assert redirs["Old Vol"] == "Final Vol"  # 一步直达终态，非中间跳
+    assert "Gone Vol" in missing and "Gone Vol" not in contents
+
+    broken = FakeSite({"Bad Page": "x"}, broken_content={"Bad Page"})
+    with pytest.raises(ValueError):
+        sna.batch_query(broken, ["Bad Page"])
+
+    def fake_query_pages(site_arg, titles, **params):
+        return {t: {"title": sna.norm(t)} for t in titles}
+
+    orig = sna.query_pages
+    sna.query_pages = fake_query_pages
+    try:
+        with pytest.raises(ValueError):
+            sna.batch_query(site, ["X"])
+    finally:
+        sna.query_pages = orig
+
+
+def test_scan_zh_active_en_title_and_tabs_ignore_disabled():
+    text = (
+        "<!-- [[en:Wrong En]] {{Tab/Fake}} -->\n"
+        "<nowiki>[[en:Nowiki En]] {{Tab/Nowiki}}</nowiki>\n"
+        "{{Init}}\n"
+        "{{Tab/Real LN}}\n"
+        "正文 [[en:Real En#Section|label]]\n"
+    )
+    site = FakeSite({"小说:1卷": text})
+    pages, en2zh, _ = sna.scan_zh(site)
+    assert pages["小说:1卷"]["en"] == "Real En"
+    assert pages["小说:1卷"]["tabs"] == {"Real LN"}
+    assert en2zh == {"Real En": "小说:1卷"}
+
+
+def test_collect_checks_ordinary_en_redlink_and_multihop_target():
+    pages = {
+        "小说:第0卷": {"en": "Vol 0", "tabs": set()},
+        "小说:第1卷": {"en": "Vol 1", "tabs": set()},
+    }
+    en2zh = {i["en"]: t for t, i in pages.items()}
+    infobox = (
+        "{{Re:Zero Light Novel Volumes\n"
+        "|Previous = [[Old_Vol_0]]\n"
+        "|Next = [[Vol 3]]\n"
+        "}}"
+    )
+    site = FakeSite(
+        {"Vol 0": "正文", "Vol 1": infobox, "Mid Vol 0": "mid"},
+        redirs={"Old Vol 0": "Mid Vol 0", "Mid Vol 0": "Vol 0"},
+    )
+    checks = sna.collect_checks(site, pages, en2zh)
+    by_dir = {c["direction"]: c for c in checks}
+    assert by_dir["previous"]["zh_target"] == "小说:第0卷"
+    assert not by_dir["previous"]["en_redlink"]
+    assert by_dir["next"]["en_redlink"] is True
+
+    covered, layered, na, uncovered = sna.classify_checks(pages, checks, {})
+    assert not covered and not layered
+    # previous 目标解析为现存 zh 页且页面无 Tab，属正常未覆盖；next 是 en 红链归 N/A
+    assert len(uncovered) == 1 and uncovered[0][0]["direction"] == "previous"
+    na_reasons = {c["direction"]: reason for c, reason in na}
+    assert na_reasons.get("next") == "en 红链"
+
+
+def test_collect_checks_derived_subpage_en_redlink():
+    pages = {"小说:1卷/梗概": {"en": "Vol 1/Synopsis", "tabs": set()}}
+    en2zh = {"Vol 1/Synopsis": "小说:1卷/梗概"}
+    site = FakeSite(
+        {
+            "Vol 1": "{{Infobox book\n|next = [[Vol 2]]\n}}",
+            "Vol 2": "正文",
+        }
+    )
+    checks = sna.collect_checks(site, pages, en2zh)
+    assert len(checks) == 1 and checks[0]["en_target"] == "Vol 2/Synopsis"
+    assert checks[0]["en_redlink"] is True
+    _, _, na, uncovered = sna.classify_checks(pages, checks, {})
+    assert not uncovered
+    assert len(na) == 1 and na[0][1] == "en 红链"
+
+
+def test_collect_checks_en_redirect_to_missing_is_redlink():
+    pages = {"小说:第1卷": {"en": "Vol 1", "tabs": set()}}
+    en2zh = {"Vol 1": "小说:第1卷"}
+    site = FakeSite(
+        {"Vol 1": "{{Infobox book\n|next = [[Old Gone]]\n}}"},
+        redirs={"Old Gone": "Gone Target"},
+    )
+    checks = sna.collect_checks(site, pages, en2zh)
+    assert len(checks) == 1
+    assert checks[0]["en_redlink"] is True
+    _, _, na, uncovered = sna.classify_checks(pages, checks, {})
+    assert not uncovered and len(na) == 1 and na[0][1] == "en 红链"
+
+
+def test_split_different_part_bases_not_same_group():
+    zh_en = {"X前篇": "Work A Part 1", "X后篇": "Work B Part 2"}
+    members = {"前篇": "X前篇", "后篇": "X后篇"}
+    problems = sna.group_problems(
+        "X", members, "Work A", {"Work A Part 1", "Work A Part 2"}, zh_en
+    )
+    assert problems  # 不同原作的 Part 不能混成同组
+
+    # 正常同原作 3 篇拆分不误伤
+    ok_en = {"前": "Work Part 1", "中": "Work Part 2", "后": "Work Part 3"}
+    ok_members = {"前篇": "前", "中篇": "中", "后篇": "后"}
+    assert (
+        sna.group_problems(
+            "W",
+            ok_members,
+            "Work",
+            {"Work Part 1", "Work Part 2", "Work Part 3"},
+            ok_en,
+        )
+        == []
+    )
+
+
+def test_check_splits_cross_work_and_duplicate_part_mismatch():
+    store = {"Work A Part 1": "a1", "Work A Part 2": "a2"}
+    site = FakeSite(store)
+    pages = {
+        "X前篇": {"en": "Work A Part 1", "tabs": set()},
+        "X后篇": {"en": "Work B Part 2", "tabs": set()},
+    }
+    sg = {"X": {"前篇": "X前篇", "后篇": "X后篇"}}
+    mismatches, n_groups = sna.check_splits(site, pages, sg)
+    assert n_groups == 1 and len(mismatches) == 1
+
+    # 后缀写法不同但都指同一 Part，不能因数量凑对而判正常
+    pages2 = {
+        "Y前篇": {"en": "Work A Part 1", "tabs": set()},
+        "Y（前篇）": {"en": "Work A Part 1", "tabs": set()},
+    }
+    sg2 = {"Y": {"前篇": "Y前篇", "（前篇）": "Y（前篇）"}}
+    mismatches2, _ = sna.check_splits(site, pages2, sg2)
+    assert len(mismatches2) == 1

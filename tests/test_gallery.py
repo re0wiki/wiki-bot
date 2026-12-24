@@ -1,8 +1,6 @@
-"""src/scripts/re0_gallery.py 的纯函数测试（不触碰 wiki）。
+"""src/scripts/re0_gallery.py 的测试（不触碰 wiki、不触网）。"""
 
-merge_galleries 曾是「生产验证稳定，能跑就别动」的无测试代码，
-2026-07 抽为纯函数后补离线回归。
-"""
+from types import SimpleNamespace
 
 from repo_loader import load_module
 
@@ -123,6 +121,152 @@ def test_find_en_title_ignores_empty_target():
 
 def test_find_en_title_takes_first():
     assert g.find_en_title("[[en:A]]\n[[en:B]]") == "A"
+
+
+def test_find_en_title_ignores_comments_and_nowiki():
+    assert g.find_en_title("<!-- [[en:Hidden]] -->\n[[en:Real]]") == "Real"
+    assert g.find_en_title("<nowiki>[[en:Nowiki]]</nowiki>") is None
+    assert g.find_en_title("<!-- [[en:Hidden]] -->") is None
+
+
+# endregion
+
+
+# region merge_galleries 模板保留与禁用区
+def test_template_inside_gallery_does_not_displace_external_template():
+    zh = "{{Init}}\n<gallery>{{Ruby|示例|text}}说明\nold.png</gallery>\n{{注释列表}}"
+    en = "{{Parent Tab}}\n<gallery>new.png</gallery>\n[[Category:Y]]"
+    res = g.merge_galleries(zh, en)
+    assert res.text == "{{Init}}\n<gallery>new.png</gallery>\n{{注释列表}}"
+
+
+def test_en_template_inside_gallery_is_preserved():
+    zh = "<gallery>old.png</gallery>"
+    en = "<gallery>new.png|{{Ruby|示例|text}}</gallery>"
+    res = g.merge_galleries(zh, en)
+    assert res.text == en
+
+
+def test_commented_and_nowiki_galleries_not_counted():
+    zh = (
+        "<!-- <gallery>ghost.png</gallery> -->\n"
+        "<nowiki><gallery>nowiki.png</gallery></nowiki>\n"
+        "<gallery>old.png</gallery>\n{{注释列表}}"
+    )
+    en = "<gallery>new.png</gallery>"
+    res = g.merge_galleries(zh, en)
+    assert res.text is not None
+    assert "<gallery>new.png</gallery>" in res.text
+    assert "old.png" not in res.text
+    assert "<!-- <gallery>ghost.png</gallery> -->" in res.text
+    assert "<nowiki><gallery>nowiki.png</gallery></nowiki>" in res.text
+    assert res.text.endswith("{{注释列表}}")
+
+
+# endregion
+
+
+# region GalleryBot 写入基线与模拟
+class _FakeZhPage:
+    def __init__(self, text, revid=777):
+        self._title = "菜月·昴/图库"
+        self.text = text
+        self.latest_revision = SimpleNamespace(revid=revid)
+        self.latest_revision_id = revid
+        self.saves = []
+
+    def title(self):
+        return self._title
+
+    def save(self, **kwargs):
+        self.saves.append(kwargs)
+
+
+def _run_treat(monkeypatch, page, en_text, simulate=False, en_missing=False):
+    monkeypatch.setattr(g.pwb.config, "simulate", simulate)
+    monkeypatch.setattr(g.pwb, "Site", lambda *a, **k: SimpleNamespace(code="en"))
+    monkeypatch.setattr(
+        g.pwb,
+        "Page",
+        lambda site, title: SimpleNamespace(title=lambda: title, text=en_text),
+    )
+    monkeypatch.setattr(
+        g,
+        "query_pages",
+        lambda site, titles, **params: {
+            t: (
+                {"title": t, "missing": True}
+                if en_missing
+                else {
+                    "title": t,
+                    "revisions": [
+                        {"revid": 1, "slots": {"main": {"content": en_text}}},
+                    ],
+                }
+            )
+            for t in titles
+        },
+        raising=False,
+    )
+    if not en_missing:
+        monkeypatch.setattr(
+            g,
+            "page_text",
+            lambda p: p["revisions"][0]["slots"]["main"]["content"],
+            raising=False,
+        )
+    monkeypatch.setattr(
+        g,
+        "CosmeticChangesToolkit",
+        lambda p: SimpleNamespace(change=lambda text: text),
+    )
+    monkeypatch.setattr(
+        g.GalleryBot,
+        "put_current",
+        lambda self, text, **kwargs: (
+            setattr(self.current_page, "text", text),
+            self.current_page.save(**kwargs),
+        )[1],
+        raising=False,
+    )
+    bot = object.__new__(g.GalleryBot)
+    bot._current_page = page
+    bot.treat_page()
+    return page.saves
+
+
+def test_gallery_bot_save_binds_snapshot_baserevid(monkeypatch):
+    page = _FakeZhPage("<gallery>old.png</gallery>\n[[en:Rem/Image Gallery]]")
+    saves = _run_treat(monkeypatch, page, "<gallery>new.png</gallery>")
+    assert len(saves) == 1
+    assert saves[0].get("baserevid") == 777
+    assert "<gallery>new.png</gallery>" in page.text
+
+
+def test_gallery_bot_simulate_never_saves(monkeypatch):
+    page = _FakeZhPage("<gallery>old.png</gallery>\n[[en:Rem/Image Gallery]]")
+    saves = _run_treat(monkeypatch, page, "<gallery>new.png</gallery>", simulate=True)
+    assert saves == []
+    assert "old.png" in page.text
+
+
+def test_gallery_bot_missing_en_page_does_not_save(monkeypatch):
+    page = _FakeZhPage("<gallery>old.png</gallery>\n[[en:Rem/Image Gallery]]")
+    saves = _run_treat(monkeypatch, page, "", en_missing=True)
+    assert saves == []
+    assert "old.png" in page.text
+
+
+def test_gallery_bot_edit_conflict_does_not_raise(monkeypatch):
+    import pywikibot.exceptions
+
+    page = _FakeZhPage("<gallery>old.png</gallery>\n[[en:Rem/Image Gallery]]")
+
+    def conflict_save(**kwargs):
+        raise pywikibot.exceptions.EditConflictError(0)
+
+    monkeypatch.setattr(page, "save", conflict_save)
+    _run_treat(monkeypatch, page, "<gallery>new.png</gallery>")
 
 
 # endregion

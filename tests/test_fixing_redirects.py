@@ -1,5 +1,7 @@
-"""src/scripts/re0_fixing_redirects.py 的纯函数测试（不触碰 wiki）。"""
+"""src/scripts/re0_fixing_redirects.py 的测试（不触碰 wiki）。"""
 
+import re
+from types import SimpleNamespace
 from typing import ClassVar
 
 from repo_loader import load_module
@@ -11,6 +13,16 @@ class FakeNamespaces:
     @staticmethod
     def lookup_name(name):
         return name in ("category", "分类", "file", "文件", "media") or None
+
+    def __getitem__(self, ns_id):
+        names = {
+            -2: ("Media", None, []),
+            6: ("File", None, ["Image"]),
+            14: ("Category", "分类", []),
+        }[ns_id]
+        return SimpleNamespace(
+            canonical_name=names[0], custom_name=names[1], aliases=names[2]
+        )
 
 
 class FakeFamily:
@@ -189,3 +201,120 @@ def test_linktrail_merge():
 
 
 # endregion
+
+
+# region 跨命名空间前导冒号与禁用区
+def test_text_link_to_category_or_file_target_gets_colon():
+    assert rewrite("[[A]]", {"A": ("Category:B", None)})[0] == "[[:Category:B|A]]"
+    assert rewrite("[[A]]", {"A": ("File:B.png", None)})[0] == "[[:File:B.png|A]]"
+    assert rewrite("[[A|查看]]", {"A": ("分类:B", None)})[0] == "[[:分类:B|查看]]"
+    assert rewrite("[[A|文件:B.png]]", {"A": ("文件:B.png", None)})[0] == (
+        "[[:文件:B.png]]"
+    )
+
+
+def test_bare_file_or_category_membership_still_skipped():
+    assert rewrite("[[Category:A]]", {"Category:A": ("Category:B", None)}) == (
+        "[[Category:A]]",
+        [],
+    )
+    assert rewrite("[[File:A.png]]", {"File:A.png": ("File:B.png", None)}) == (
+        "[[File:A.png]]",
+        [],
+    )
+
+
+def test_leading_colon_kept_for_category_file_links():
+    assert rewrite("[[:File:A.png]]", {"File:A.png": ("File:B.png", None)})[0] == (
+        "[[:File:B.png|File:A.png]]"
+    )
+    assert rewrite("[[:分类:A]]", {"分类:A": ("分类:B", None)})[0] == (
+        "[[:分类:B|分类:A]]"
+    )
+
+
+def test_pre_source_syntaxhighlight_links_untouched():
+    for tag in ("pre", "source", "syntaxhighlight"):
+        text = f"<{tag}>[[A]]</{tag}>"
+        assert rewrite(text) == (text, [])
+
+
+# endregion
+
+
+# region __main__ 写入基线与模拟
+class _FakeFRRedirectPage:
+    def __init__(self, site, title, text):
+        self.site = site
+        self._title = title
+        self.text = text
+
+    def title(self):
+        return self._title
+
+
+class _FakeFRContentPage:
+    def __init__(self, title, text, revid):
+        self._title = title
+        self.text = text
+        self.latest_revision = SimpleNamespace(revid=revid)
+        self.latest_revision_id = revid
+        self.saves = []
+        self.fail_conflict = False
+
+    def title(self):
+        return self._title
+
+    def save(self, **kwargs):
+        if self.fail_conflict:
+            import pywikibot.exceptions
+
+            raise pywikibot.exceptions.EditConflictError(0)
+        self.saves.append((self.text, kwargs))
+
+
+class _MainFRSite(FakeSite):
+    def __init__(self):
+        super().__init__()
+        self.redirect_regex = re.compile(r"#REDIRECT\s*\[\[([^\]]+)\]\]", re.IGNORECASE)
+
+    def allpages(self, **kwargs):
+        return [_FakeFRRedirectPage(self, "A", "#REDIRECT [[B]]")]
+
+
+def _run_fr_main(monkeypatch, pages, simulate=False):
+    site = _MainFRSite()
+
+    class FakeFactory:
+        def handle_args(self, args):
+            return []
+
+        def getCombinedGenerator(self, *args, **kwargs):
+            return iter(pages)
+
+    infos = []
+    monkeypatch.setattr(fr, "GeneratorFactory", FakeFactory)
+    monkeypatch.setattr(fr.pwb, "handle_args", lambda *a, **k: [])
+    monkeypatch.setattr(fr.pwb, "Site", lambda *a, **k: site)
+    monkeypatch.setattr(fr.pwb, "info", lambda *a, **k: infos.append(a))
+    monkeypatch.setattr(fr.pwb, "warning", lambda *a, **k: None)
+    monkeypatch.setattr(fr.config, "simulate", simulate)
+    fr.main()
+    return infos
+
+
+def test_fixing_redirects_binds_baserevid_and_survives_conflict(monkeypatch):
+    p1 = _FakeFRContentPage("P1", "[[A]]", 101)
+    p1.fail_conflict = True
+    p2 = _FakeFRContentPage("P2", "[[A]]", 202)
+    _run_fr_main(monkeypatch, [p1, p2], simulate=False)
+    assert p1.saves == []
+    assert len(p2.saves) == 1
+    assert p2.saves[0][1].get("baserevid") == 202
+
+
+def test_fixing_redirects_simulate_never_saves(monkeypatch):
+    p1 = _FakeFRContentPage("P1", "[[A]]", 101)
+    infos = _run_fr_main(monkeypatch, [p1], simulate=True)
+    assert p1.saves == []
+    assert infos  # 干跑仍输出变更日志

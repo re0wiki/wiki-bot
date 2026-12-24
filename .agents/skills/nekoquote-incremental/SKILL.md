@@ -40,7 +40,7 @@ uv run python -m src.nekoquote.merge "${export_dir:?请指定导出目录}"
 
 核对解析条数、原创 id 和新增范围。新推写入 `tweets.json`，与自动入口走同一条链（见下图）。缺少翻译配置时跳过翻译，不跳过部署；配置就绪后要等再次进入全链才会补译。入库只对 `tweets.json` 查重，构建时再按 `lua_base` 已有 id 去重；导出中显示的库外新推数不等于月表新增数。
 
-自动与手工合流都在写新推前设置 `chain_pending.json`，全链成功才清除。已有 pending 时，即使没有新 id 也会续跑；无新增且无 pending 时不进入全链。同一导出可重跑，`wb_pending.txt` 存在时会划掉命中的新增 id。两入口用 `state.lock` 串行处理，状态 JSON 以同目录临时文件原子替换。
+自动与手工入口都先用既有 `tweets.json` 恢复 `chain_pending.json` 指示的未完成批次，成功清标记后才接纳新推。标记按存在性判断，在写新推前原子创建，全链成功后才清除。无新增且无 pending 时跳过全链。同一导出可重跑，`wb_pending.txt` 存在时划掉命中的新增 id。两入口、独立全链 `uv run python -m src.nekoquote.chain` 及改动共享数据的独立阶段用 `state.lock` 串行处理；全链子进程由父进程持锁。
 
 验收：检查 `verify_rt` 的基线条目多重集无缺失，逐项核对新增内容、线上变更月表与 `/doc`、主模块和本地 `lua_live` 快照；检查 pending 已清。自动入口还要核对 `last_original_id`，手工合流不推进该边界。
 
@@ -48,17 +48,17 @@ uv run python -m src.nekoquote.merge "${export_dir:?请指定导出目录}"
 
 ## 故障处理
 
-- **wiki 改月表后回写**：运行 `uv run python -m src.nekoquote.pull_wiki`，避免重建时覆盖人工修译或消歧。`lua_base` 月份整表刷新；raw 条目回写 `zh.json`（t/q）和 `tweets.json`（jt/jq）。清空或删除译文会写 `zh_deleted`/`qzh_deleted`，阻止自动补回。raw 条目缺失会中止。只有完整重建与线上逐月一致才刷新 `lua_live`；失败时先核对已写的本地源数据，不把旧部署基线当作源数据未改的证明。
+- **wiki 改月表后回写**：运行 `uv run python -m src.nekoquote.pull_wiki`。`lua_base` 月份整表刷新，raw 条目的 t/q 和 jt/jq 分别对应 `zh.json` 和 `tweets.json`。清空或删除译文写入 `zh_deleted`/`qzh_deleted`，阻止自动补回。缺页、条目减少、解析失败、raw 译文无法如实署名或逐月重放不一致均中止。只在暂存区完整重放成功后成组发布本地源数据、构建结果、清单与 `lua_live`；中断后下次加锁按 `.pull-backup` 恢复，不手删备份。
 - **区分已有空表与缺页**：`lua_base` 中已有的标准空月表也要在 `lua` 和 `lua_live` 逐月重放。不要为未来月份预建空占位；没有部署基线的既有页会触发保护。缺页由首条语录部署时走 create-only 创建月表与 `/doc`。`Module:NekoQuoteDoc` 当前年的月签截止当前月（UTC），历史年份显示 12 个月。
-- **部署保护的范围**：`deploy.py` 只对本地构建与 `lua_live` 不同或无快照的月表取线上现文，忽略文件尾换行。线上已等于新稿就只检查 `/doc`；否则线上偏离基线或已有页缺基线均中止。先核对差异，再按需 `pull_wiki`。主模块按 `build.MAIN` 同步；变更月的 `/doc` 缺 `{{NekoQuoteDoc}}` 时写入骨架。两者都没有月表的三方比对，部署前要另核人工改动。已有页保存绑定已读 revid，新页用 create-only；遇冲突停下核对。
-- **模型截断不等于翻译成功**：任何 `finish_reason=length` 都不入库；可拆批次自动二分，单条仍截断则非零终止。不要用已有部分 content 冒充完整译文。
-- **LLM 请求排障日志**：每次请求、HTTP 响应与网络异常追加到 `logs/nekoquote_llm.jsonl`；chain stdout 只保留各阶段末尾 400 字，完整诊断以该文件为准。日志记录 payload SHA-256、输入字符数、逐次耗时、HTTP 状态、request id、CF-Ray、Server、Retry-After、错误摘要，以及成功响应的 `finish_reason`、`usage`、正文/reasoning 字符数；不记录 prompt 或译文正文。
+- **部署保护的范围**：只检查本地构建与 `lua_live` 不同或无快照的月表，忽略文件尾换行。线上已等于新稿时不重复写；否则线上偏离基线、人工删页或既有页缺基线均中止，先核对再按需回写。已有页绑定已读修订并禁止新建，新页用 create-only。逐月独立确认月表与 `/doc` 后才原子更新该月 `lua_live`，故障不影响已确认月份。主模块按 `build.MAIN` 同步；变更月的 `/doc` 缺 `{{NekoQuoteDoc}}` 时保留原文并补骨架。主模块和 `/doc` 没有月表的三方比对，部署前仍须核对人工改动。
+- **翻译请求与断点**：仅 `finish_reason=stop` 可入库。`length` 二分，单条仍截断则非零退出；缺项只重试缺失子集，重试轮数见 `MISSING_RETRIES`。正文、提问、拆分和 HTTP 重试共用实际发送次数预算；每个成功批次或子批次即时落盘。预算用尽或持续缺项时先检查断点，不整批清空重跑。
+- **LLM 请求排障日志**：每次请求、HTTP 响应与网络异常追加到 `logs/nekoquote_llm.jsonl`；chain stdout 只保留各阶段末尾 400 字，完整诊断以该文件为准。日志记录 payload SHA-256、输入字符数、逐次耗时、HTTP 状态、request id、CF-Ray、Server、Retry-After、错误响应字符数，以及成功响应的 `finish_reason`、`usage`、正文/reasoning 字符数；不记录 prompt、译文或错误响应原文。
 - **Kimi 长生成 504 实测（2026-10-27）**：同一 7465 字 prompt 重放，第一次 184.374 秒返回 200（prompt 6632 / completion 9003 tokens，其中 reasoning 5736，`finish_reason=stop`），第二次 300.241 秒返回 nginx 504；本地 1800 秒读超时未触发。该样本支持网关约 300 秒超时路径，不能据此认定固定阈值或归因为 token 上限。
-- **本地基线只认完整发布**：bootstrap 在临时目录抓完所有月表后成对发布 `lua_base`/`lua_live`，发布期间保留旧版本备份，目录或完成标记任一步失败都回滚；`lua_base.complete` 只在两张目录均发布成功后写入。异常退出留下的备份由下次 bootstrap 先恢复或清理；`run_chain` 在完成标记缺失时拒绝启动，先运行 `uv run python -m src.nekoquote.bootstrap`。
-- **翻译过滤与署名**：`content_filter` 逐步二分隔离，核对当次 `zh_blocked.json`，区分作者正文与提问。不要把触发过滤的原文再次带入模型上下文。手工补译或回写新正文时不能只补 `zh`：raw 正文构建还需要真实的 `provider` 和 `model`（`build._add_translation`）。缺署名或人工译文无法如实表示时停下核对，不能借用当前模型署名。提问译文 `qzh` 与正文不是同一字段。
+- **本地基线完整性**：`bootstrap` 严格解析月表并成对发布 `lua_base`/`lua_live`，失败回滚，旧备份在下次重建前恢复或清理。`lua_base.complete` 的 v1 清单记录基线月份与各文件字节的 SHA-256；旧空标记、`{}` 或无标记状态须同时有可解析的非空基线和部署快照。目录损坏、清单不符或基线零条目不能部署，核对现场后再重建。合法的单月空表仍须逐月保留。
+- **翻译过滤与署名**：`content_filter` 二分隔离，`zh_blocked.json` 按 `field`（`zh` 正文、`qzh` 提问）、`key` 和 `text` 记录，旧二元组仍可读；对应记录保留 `zh_blocked`/`qzh_blocked`，后续不再送审。不要把隔离原文再次带入模型。正文同文复用只补缺项并沿用原 `provider` 和 `model`，不能覆盖已有译文或删除、隔离标记。人工增改 raw 正文不能借用旧署名或当前模型名，无法如实表示时停下核对来源。
 - **译名靠注入**：按日文原文检出译名表实体，排除歧义面，将「ja = zh」注入 prompt。不要对 `zh.json` 做全局规则归一；若在线上修正译文，按上述回写流程验收。
 - **FBK 时期的「无库外新推」不等于长月没发原创（长文漏转）**：2026-10-26 对照 X 原创时间线与本地库，确认 `2109591572061020504`、`2109607854743400823`（10-12）和 `2111733988796899816`（10-18）三条 `#リゼロ小話` 长文漏收；回查中文 FBK 频道同时段 400 条消息也无这三个 id，普通短推与转推仍持续到达。当时任务正常报「无库外新推」只代表 FBK 没供稿；手动 Discord 备份排查停更时仍须对照 [X 原创时间线](https://x.com/nezumiironyanko?filter=posts)（可用 teapaw 镜像辅助读取），重跑 FBK 同步或改走 EN 频道都无法补回未转发消息。
-- **导出缺最近内容**：先怀疑解析覆盖——正文可能在新版组件里（递归 walk）或与头部同组件链接之后；`src/nekoquote/parse.py` 的注释有三种格式的完整判例。
+- **导出缺最近内容**：先怀疑解析覆盖——正文可能在新版组件里（递归 walk）或与头部同组件链接之后；核对 `tests/test_nekoquote_parse.py` 的 content、embeds 和组件样例。
 - **部署后 wiki 上没变化**：查 `.cache/nekoquote/lua_live` 快照是否滞后（每次部署后必须同步，deploy 链已自动做）。
 
 ## 数据流备查

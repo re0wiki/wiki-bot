@@ -7,7 +7,7 @@
 
 同步（zh 侧驱动，与 audit_langlinks 同向；每轮全量 diff、幂等、无本地状态）：
 1. zh 主空间非重定向页两阶段取源码 + revid + prop=categories（50/批同一请求）；
-2. 无 [[en:X]] 链接的页不同步（zh 原创页等，见 docs/wiki-structure.md）；
+2. 无有效 [[en:X]] 的页只清理受管残留；en 取数失败、缺页不做删除；
 3. desired = 映射(en 页 prop=categories&redirects=1 的分类) − 不同步集合 −
    Init 覆盖集（INIT_CATS：映射目标属 Init 前缀×后缀矩阵的不写入，逐页检查
    registered、缺失进报告页 == Init 覆盖缺失 == 节——缺失即页面未归位/缺前缀，
@@ -41,13 +41,20 @@ en 分类行。翻译保留 zh 原分类，由本任务按映射更新受管行�
 """
 
 import re
+import sys
 from collections import Counter
 from functools import partial
+from pathlib import Path
+
+import wikitextparser as wtp
 
 import pywikibot as pwb
 from pywikibot import config
 from pywikibot.exceptions import EditConflictError
-from pywikibot.tools import first_upper
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.wiki_read import fetch_categories, page_text, query_pages, read_namespace
+from src.wiki_text import active_text, en_title, en_titles, normalize
 
 SUMMARY = "机器人：自英文站同步分类"
 REPORT_PAGE = "User:IchiSanNi/cat_sync"
@@ -133,37 +140,42 @@ def parse_init_cats(module_title_src: str, module_init_src: str) -> frozenset[st
 # Category 为 canonical，分类/分類 为简繁别名。行首冒号形式（[[:Category:X]]）
 # 是内联链接而非归类，排除；行前有空格是 preformatted 文本，本就不构成归类。
 CAT_LINE_RE = re.compile(
-    r"(?m)^\[\[(?!:)(?:Category|分类|分類):([^\]\|\n]+)(?:\|[^\]\n]*)?\]\][ \t]*\r?\n?"
+    r"(?im)^\[\[(?:Category|分类|分類):([^\]\|\n]+)(?:\|[^\]\n]*)?\]\][ \t]*(?:\x0d?\n|\Z)"
 )
-# 页尾语言链接块的行首语言码（re0 family 11 个外语码，
-# 与 families/re0_family.py 手工同步）。
-LANGLINK_LINE_RE = re.compile(r"(?m)^\[\[(?:pt-br|de|en|es|fr|it|ko|nl|pl|ru|uk):")
-# 与 re0_transferbot 同款（两处手工同步）：取首个 en 链接作为跨站对应。
-EN_LINK_RE = re.compile(r"\[\[en:([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
-EN_CAT_LINK_RE = re.compile(r"\[\[en:Category:([^\]|]+)(?:\|[^\]]*)?\]\]")
+LANGLINK_LINE_RE = re.compile(r"(?im)^\[\[(?:pt-br|de|en|es|fr|it|ko|nl|pl|ru|uk):")
 CAT_RD_RE = re.compile(
     r"\{\{\s*[Cc]ategory[ _]redirect\s*\|\s*([^}|]+?)\s*(?:\|[^}]*)?\}\}"
 )
 
 
-def normalize(title: str) -> str:
-    """归一到 MediaWiki 规范标题（下划线转空格、首字母大写）。
-
-    与 re0_transferbot/re0_fixing_redirects 的同款函数三处手工同步。
-    """
-    return first_upper(title.replace("_", " ").strip())
-
-
 def parse_en_link(text: str) -> str | None:
-    """页面源码里的首个 en 链接目标（归一化）；无则 None。"""
-    m = EN_LINK_RE.search(text)
-    return normalize(m.group(1)) if m else None
+    title = en_title(text)
+    return normalize(title) if title else None
+
+
+def _standalone(text, pattern):
+    """只认顶层原文行，避免删除注释、禁用区或模板参数中的分类。"""
+    if not pattern.search(text):
+        return
+    active = active_text(text)
+    parsed = wtp.parse(active)
+    spans = [
+        obj.span
+        for obj in (*parsed.templates, *parsed.parser_functions, *parsed.parameters)
+    ]
+    for match in pattern.finditer(text):
+        if active[match.start() : match.end()] != match[0]:
+            continue
+        if not any(start <= match.start() < end for start, end in spans):
+            yield match
 
 
 def find_autoempty(cat_pages: dict[str, str]) -> set[str]:
     """挂 [[Category:自动清空分类]] 的分类页名（归一化）：不同步 + 残留清空。"""
     return {
-        normalize(name) for name, text in cat_pages.items() if AUTOEMPTY_RE.search(text)
+        normalize(name)
+        for name, text in cat_pages.items()
+        if AUTOEMPTY_RE.search(active_text(text))
     }
 
 
@@ -175,7 +187,11 @@ def claim_category_mappings(cat_pages):
     conflicts = []
     conflicted = set()
     for name, text in cat_pages.items():
-        en_links = {normalize(x) for x in EN_CAT_LINK_RE.findall(text)}
+        en_links = {
+            normalize(t.partition(":")[2])
+            for t in en_titles(text)
+            if t.lower().startswith("category:") and t.partition(":")[2].strip()
+        }
         if len(en_links) > 1:
             conflicts.append(f"Category:{name} 有多个 en 链接: {sorted(en_links)}")
             conflicted.update(en_links)
@@ -186,7 +202,7 @@ def claim_category_mappings(cat_pages):
                 )
                 conflicted.add(en_name)
             mapping.setdefault(en_name, name)
-        if m := CAT_RD_RE.search(text):
+        if m := CAT_RD_RE.search(active_text(text)):
             redirects[name] = normalize(m.group(1))
     return mapping, redirects, conflicts, conflicted
 
@@ -236,28 +252,6 @@ def build_mapping(
     return mapping, conflicts, hints, conflicted
 
 
-def resolve_en_cats(data: dict, requested: list[str]) -> dict[str, list[str] | None]:
-    """fv=2 prop=categories 响应 → {请求标题: 分类名列表}（页缺失为 None）。
-
-    请求标题经 normalized 与 redirects 两级映射到最终页（redirects=1 时
-    响应页是重定向目标的分类）。
-    """
-    norm = {n["from"]: n["to"] for n in data["query"].get("normalized", [])}
-    redir = {r["from"]: r["to"] for r in data["query"].get("redirects", [])}
-    pages = {p["title"]: p for p in data["query"]["pages"]}
-    out = {}
-    for t0 in requested:
-        t = norm.get(t0, t0)
-        t = redir.get(t, t)
-        p = pages.get(t)
-        out[t0] = (
-            None
-            if p is None or "missing" in p
-            else [c["title"].removeprefix("Category:") for c in p.get("categories", [])]
-        )
-    return out
-
-
 def unmapped_categories(en_cats, mapping, excluded, conflicted):
     """缺映射且未豁免的 en 分类。"""
     return [
@@ -269,7 +263,7 @@ def unmapped_categories(en_cats, mapping, excluded, conflicted):
 
 def source_category_state(text, managed, excluded):
     """收集源码分类、待清空分类及受管行出现次数。"""
-    source_lines = [m.group(1).strip() for m in CAT_LINE_RE.finditer(text)]
+    source_lines = [m.group(1).strip() for m in _standalone(text, CAT_LINE_RE)]
     source_names = set(source_lines)
     current = {n for n in source_names if normalize(n) in managed}
     purged = {n for n in source_names if normalize(n) in excluded}
@@ -310,7 +304,7 @@ def is_synchronized(current, desired, purged, managed_counts) -> bool:
 def insert_category_text(text, insert_text, managed, excluded):
     """删受管/待清空行，在首个删除位或页尾插入目标分类。"""
     parts, cur, placed = [], 0, False
-    for m in CAT_LINE_RE.finditer(text):
+    for m in _standalone(text, CAT_LINE_RE):
         name = normalize(m.group(1).strip())
         if name not in managed and name not in excluded:
             continue
@@ -323,7 +317,7 @@ def insert_category_text(text, insert_text, managed, excluded):
     new_text = "".join(parts)
     if placed:
         return new_text
-    if lm := LANGLINK_LINE_RE.search(new_text):
+    if lm := next(_standalone(new_text, LANGLINK_LINE_RE), None):
         return new_text[: lm.start()] + insert_text + new_text[lm.start() :]
     if not new_text.endswith("\n"):
         new_text += "\n"
@@ -434,17 +428,15 @@ def parse_page_snapshot(page: dict) -> tuple[str, set[str], int]:
 
 def load_page_snapshot(site, title: str) -> tuple[str, set[str], int]:
     """冲突后重读单页的最新源码、registered 分类与 revid。"""
-    data = site.simple_request(
-        action="query",
+    pages = query_pages(
+        site,
+        [title],
         prop="revisions|categories",
-        titles=title,
         rvprop="ids|content",
         rvslots="main",
         cllimit="500",
-        formatversion="2",
-        format="json",
-    ).submit()
-    return parse_page_snapshot(data["query"]["pages"][0])
+    )
+    return parse_page_snapshot(pages[title])
 
 
 def save_category_page(site, title, result, revid, recompute):
@@ -453,7 +445,9 @@ def save_category_page(site, title, result, revid, recompute):
         page = pwb.Page(site, title)
         page.text = result[0]
         try:
-            page.save(summary=SUMMARY, bot=True, baserevid=revid)
+            page.save(summary=SUMMARY, bot=True, baserevid=revid, nocreate=True)
+            if pwb.Page(site, title).text.rstrip("\n") != result[0].rstrip("\n"):
+                raise RuntimeError(f"分类保存后回读不符：{title}")
             return result
         except EditConflictError:
             if attempt:
@@ -466,25 +460,6 @@ def save_category_page(site, title, result, revid, recompute):
                 f"{title}: 编辑冲突，按最新修订重算 +{sorted(result[1])} -{sorted(result[2])}"
             )
     raise AssertionError("unreachable")
-
-
-def batched(site, titles: list[str], **params) -> list[tuple[list[str], dict]]:
-    """titles= 50/批查询（wiki-access 两阶段配方的批内部分）。
-
-    返回 [(本批 titles, 原始响应)]——响应只含本批页面，解析必须按本批对齐。
-    """
-    out = []
-    for i in range(0, len(titles), 50):
-        batch = titles[i : i + 50]
-        data = site.simple_request(
-            action="query",
-            titles="|".join(batch),
-            formatversion="2",
-            format="json",
-            **params,
-        ).submit()
-        out.append((batch, data))
-    return out
 
 
 def recompute_category_snapshot(
@@ -555,65 +530,43 @@ if __name__ == "__main__":
     en = pwb.Site("en", "re0")
 
     # 1. 映射发现（zh 分类命名空间全量源码）+ 报告页的人工不同步清单
-    cat_titles = [p.title() for p in zh.allpages(namespace=14)]
-    cat_pages = {}
-    for _batch, data in batched(
-        zh, cat_titles, prop="revisions", rvprop="content", rvslots="main"
-    ):
-        for p in data["query"]["pages"]:
-            if "revisions" in p:
-                cat_pages[p["title"].removeprefix("Category:")] = p["revisions"][0][
-                    "slots"
-                ]["main"]["content"]
+    cat_pages = {
+        title.removeprefix("Category:"): page_text(page)
+        for title, page in read_namespace(zh, 14).items()
+    }
     mapping, conflicts, hints, conflicted = build_mapping(cat_pages)
     managed = set(mapping) | set(mapping.values())
     excluded = find_autoempty(cat_pages) | TRACKING_CATEGORIES
     # Init 覆盖集：wiki 侧 Module 源码运行时解析（仓库零副本）
-    init_cats: frozenset[str] = frozenset()
-    for _batch, data in batched(
+    modules = query_pages(
         zh,
         ["Module:Title", "Module:Init"],
         prop="revisions",
         rvprop="content",
         rvslots="main",
-    ):
-        mod_srcs = {
-            p["title"]: p["revisions"][0]["slots"]["main"]["content"]
-            for p in data["query"]["pages"]
-            if "revisions" in p
-        }
-        init_cats = parse_init_cats(mod_srcs["Module:Title"], mod_srcs["Module:Init"])
+    )
+    init_cats = parse_init_cats(
+        page_text(modules["Module:Title"]), page_text(modules["Module:Init"])
+    )
     pwb.info(
         f"映射 {len(mapping)} 条，冲突 {len(conflicts)} 条，不同步 {len(excluded)} 条，"
         f"Init 覆盖 {len(init_cats)} 类"
     )
 
     # 2. zh 主空间非重定向页：两阶段取源码 + 已登记分类（同一批请求）
-    zh_titles = [p.title() for p in zh.allpages(namespace=0, filterredir=False)]
-    zh_pages: dict[str, tuple[str, set[str], int]] = {}
-    for _batch, data in batched(
-        zh,
-        zh_titles,
-        prop="revisions|categories",
-        rvprop="ids|content",
-        rvslots="main",
-        cllimit="500",
-    ):
-        for p in data["query"]["pages"]:
-            if "revisions" not in p:
-                continue
-            zh_pages[p["title"]] = parse_page_snapshot(p)
+    zh_pages = {
+        title: parse_page_snapshot(page)
+        for title, page in read_namespace(
+            zh, 0, filterredir=False, categories=True
+        ).items()
+    }
     pwb.info(f"zh 主空间 {len(zh_pages)} 页")
 
     # 3. en 对应页分类（redirects=1 取最终目标）
-    en_titles = sorted(
+    source_titles = sorted(
         {link for text, _, _ in zh_pages.values() if (link := parse_en_link(text))}
     )
-    en_cats: dict[str, list[str] | None] = {}
-    for batch, data in batched(
-        en, en_titles, prop="categories", cllimit="500", redirects="1"
-    ):
-        en_cats.update(resolve_en_cats(data, batch))
+    en_cats = fetch_categories(en, source_titles)
     pwb.info(f"en 对应页 {len(en_cats)} 页")
 
     # 4. 逐页 diff + 写入（无 en 链接的页只做残留清空；保存绑定快照 revid）
@@ -625,10 +578,17 @@ if __name__ == "__main__":
     # 5. 报告页（有变更才编辑）
     report = build_report(unmapped, conflicts, hints, excluded, init_missing)
     report_page = pwb.Page(zh, REPORT_PAGE)
-    if report_page.text != report:
+    if report_page.text.rstrip("\n") != report.rstrip("\n"):
         if config.simulate:
             pwb.info(f"报告页 {REPORT_PAGE} 将更新")
         else:
+            options = (
+                {"baserevid": report_page.latest_revision.revid, "nocreate": True}
+                if report_page.exists()
+                else {"createonly": True}
+            )
             report_page.text = report
-            report_page.save(summary=REPORT_SUMMARY, bot=True)
+            report_page.save(summary=REPORT_SUMMARY, bot=True, **options)
+            if pwb.Page(zh, REPORT_PAGE).text.rstrip("\n") != report.rstrip("\n"):
+                raise RuntimeError(f"报告页回读不符：{REPORT_PAGE}")
             pwb.info(f"报告页 {REPORT_PAGE} 已更新")

@@ -169,6 +169,12 @@ def test_valid_counts_do_not_excuse_wrong_text_or_protected_changes(audit):
             audit.summarize(audit.parse_log(job(text), applied=False))
 
 
+def test_aligned_complete_hunk_rejects_swapped_translations(audit):
+    body = "Working on '甲'\n@@ -7,2 +7,2 @@ ***\n- 大灾\n- 贝阿托莉丝\n+ 碧翠丝\n+ 大灾难\n"
+    with pytest.raises(ValueError, match="甲"):
+        audit.summarize(audit.parse_log(job(body), applied=False))
+
+
 def test_mismatched_page_mapping_content_and_postcheck(audit, tmp_path, capsys):
     dry, applied, after = (tmp_path / name for name in ("dry", "apply", "after"))
     dry.write_text(job(CHANGE), encoding="utf-8")
@@ -186,3 +192,214 @@ def test_mismatched_page_mapping_content_and_postcheck(audit, tmp_path, capsys):
             audit.main(args + options)
         assert exc.value.code != 0
         assert not capsys.readouterr().out
+
+
+# pywikibot.showDiff 对 "* 贝阿托莉丝\n* 碧翠丝\n" -> "* 碧翠丝\n* 碧翠丝\n" 的真实输出：
+# SequenceMatcher 对齐两页共有的 "* 碧翠丝"，拆成纯删除与纯插入两个不等行 hunk。
+UNEQUAL_DIFF = (
+    "Working on '列表'\n"
+    "@@ -1 +0,0 @@ ***\n"
+    "- * 贝阿托莉丝 ***\n"
+    " ***\n"
+    "@@ -2,0 +2 @@ ***\n"
+    "+ * 碧翠丝 ***\n"
+)
+
+
+def test_unequal_delete_insert_hunks_are_verified(audit, tmp_path, capsys):
+    log = job(UNEQUAL_DIFF)
+    pages = audit.parse_log(log, applied=False)
+    report = audit.summarize(pages)
+    assert report["changed_pages"] == 1
+    assert report["manual_review"] == []
+    assert report["line_pairs"] == 1
+    assert report["replacements"] == 1
+    assert report["by_target"] == {"碧翠丝": 1}
+    assert report["partial_hunks"] == []
+
+    path = tmp_path / "dry.log"
+    path.write_text(log, encoding="utf-8")
+    audit.main([str(path)])
+    out = json.loads(capsys.readouterr().out)
+    assert out["changed_pages"] == 1 and out["manual_review"] == []
+
+
+def test_hunk_header_ranges_and_hidden_lines_must_be_consistent(audit):
+    # 段头 old/new 隐藏等行数不一致（old 隐藏 2 行、new 隐藏 0 行）不是真实 pwb 段。
+    bad = page("甲", "大灾", "大灾难").replace("-8 +8", "-8,3 +8")
+    with pytest.raises(ValueError):
+        audit.parse_log(job(bad), applied=False)
+    # 只有一行可见旧行却完全没有可见新行，且段头 old 范围为 0 也不是真实 hunk。
+    bad_empty = UNEQUAL_DIFF.replace("@@ -1 +0,0 @@", "@@ -1,0 +0,0 @@")
+    with pytest.raises(ValueError):
+        audit.parse_log(job(bad_empty), applied=False)
+    # 相邻 hunk 的 old/new 间隔未变行数必须相等。
+    shifted = UNEQUAL_DIFF.replace("@@ -2,0 +2 @@", "@@ -4,0 +2 @@")
+    with pytest.raises(ValueError):
+        audit.parse_log(job(shifted), applied=False)
+
+
+CROSS_ASIS_DIFF = (
+    "Working on '引文'\n"
+    "@@ -2 +2 @@ ***\n"
+    "- 大灾<!--/as-is--> 贝阿托莉丝 ***\n"
+    "+ 大灾<!--/as-is--> 碧翠丝 ***\n"
+)
+
+
+@pytest.mark.parametrize("target_prefix", ["大灾", "大灾难"])
+def test_cross_line_as_is_needs_manual_review_never_fake_pass(
+    audit, tmp_path, capsys, target_prefix
+):
+    body = CROSS_ASIS_DIFF.replace(
+        "+ 大灾<!--/as-is-->", f"+ {target_prefix}<!--/as-is-->"
+    )
+    log = job(body)
+    pages = audit.parse_log(log, applied=False)
+    report = audit.summarize(pages)
+    assert report["manual_review"]
+    assert any("引文" in item for item in report["manual_review"])
+    assert report["replacements"] == 0
+
+    path = tmp_path / "dry.log"
+    path.write_text(log, encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        audit.main([str(path)])
+    assert exc.value.code != 0
+    assert not capsys.readouterr().out
+
+
+def test_balanced_cross_line_as_is_inside_hunk_is_verified(audit):
+    body = (
+        "Working on '引文'\n"
+        "@@ -3,2 +3,2 @@ ***\n"
+        "- 贝阿托莉丝<!--as-is-->大灾 ***\n"
+        "- 大灾<!--/as-is--> 贝阿托莉丝 ***\n"
+        "+ 碧翠丝<!--as-is-->大灾 ***\n"
+        "+ 大灾<!--/as-is--> 碧翠丝 ***\n"
+    )
+    report = audit.summarize(audit.parse_log(job(body), applied=False))
+    assert report["manual_review"] == []
+    assert report["line_pairs"] == 2
+    assert report["replacements"] == report["by_target"]["碧翠丝"] == 2
+    assert report["by_target"] == {"碧翠丝": 2}
+
+
+def test_simulate_save_receipts_supported_without_relaxing_applied(audit):
+    body = (
+        page("甲", "大灾", "大灾难")
+        + "Edit summary: 译名\nSIMULATION: edit action blocked. ***\nPage [[甲]] saved\n"
+        + page("乙", "邊境伯", "边境伯爵")
+    )
+    pages = audit.parse_log(job(body, 2), applied=False)
+    report = audit.summarize(pages)
+    assert report["read_pages"] == 2 and report["changed_pages"] == 2
+
+    # 正式日志混入模拟写回标记必须拒绝（即使页数和保存回执看似吻合）。
+    applied_body = (
+        page("甲", "大灾", "大灾难")
+        + "SIMULATION: edit action blocked. ***\nPage [[甲]] saved\n"
+    )
+    with pytest.raises(ValueError):
+        audit.parse_log(job(applied_body, applied=True), applied=True)
+
+    # 干跑保存回执未出现在变更页（未变更页）仍须拒绝。
+    bad = "No changes were necessary in [[zh:甲]]\nSIMULATION: edit action blocked. ***\nPage [[甲]] saved"
+    with pytest.raises(ValueError):
+        audit.parse_log(job(bad), applied=False)
+
+
+@pytest.mark.parametrize("applied", [False, True])
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "User quit ReplaceRobot bot run...",
+        "KeyboardInterrupt during ReplaceRobot bot run...",
+        "pywikibot.bot_choice.QuitKeyboardInterrupt",
+    ],
+)
+def test_quit_or_keyboard_interrupt_rejected_even_with_success_line(
+    audit, applied, marker
+):
+    body = CHANGE
+    if applied:
+        body += "Page [[甲]] saved\n"
+    body += marker + "\n"
+    with pytest.raises(ValueError, match="中断|退出"):
+        audit.parse_log(job(body, applied=applied), applied=applied)
+
+
+def test_interrupt_strings_inside_diff_body_are_content(audit):
+    body = page(
+        "甲",
+        "User quit ReplaceRobot bot run... 大灾 KeyboardInterrupt",
+        "User quit ReplaceRobot bot run... 大灾难 KeyboardInterrupt",
+    )
+    report = audit.summarize(audit.parse_log(job(body), applied=False))
+    assert report["changed_pages"] == report["replacements"] == 1
+    assert report["manual_review"] == []
+
+
+def test_move_target_collisions_and_verify_keyset(audit, tmp_path, capsys):
+    change_a = page("甲", "大灾", "大灾难")
+    change_b = page("乙", "邊境伯", "边境伯爵")
+    dry, applied, after = (
+        tmp_path / name for name in ("dry.log", "apply.log", "after.log")
+    )
+    dry.write_text(job(change_a + change_b, 2), encoding="utf-8")
+    applied.write_text(
+        job(
+            change_a + "Page [[甲]] saved\n" + change_b + "Page [[乙]] saved\n",
+            2,
+            applied=True,
+        ),
+        encoding="utf-8",
+    )
+    clean_after = job(
+        "No changes were necessary in [[zh:甲]]\nNo changes were necessary in [[zh:乙]]",
+        2,
+    )
+    after.write_text(clean_after, encoding="utf-8")
+
+    # 正对照：目标集合一致且复跑无差异时通过。
+    audit.main([str(dry), "--applied", str(applied), "--verify", str(after)])
+    assert json.loads(capsys.readouterr().out)["remaining_pages"] == 0
+
+    for extra in (
+        ["--move", "甲", "丙", "--move", "乙", "丙"],
+        ["--move", "甲", "乙"],
+        ["--move", "甲", "丙", "--move", "甲", "丁"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            audit.main([str(dry), *extra])
+        assert exc.value.code != 0
+        assert not capsys.readouterr().out
+
+    # verify 所有页都显示 No changes（values 全空），但键集少一个或多一个，均不得通过。
+    for body, reads in (
+        ("No changes were necessary in [[zh:甲]]", 1),
+        (
+            (
+                "No changes were necessary in [[zh:甲]]\n"
+                "No changes were necessary in [[zh:乙]]\n"
+                "No changes were necessary in [[zh:丙]]"
+            ),
+            3,
+        ),
+    ):
+        after.write_text(job(body, reads), encoding="utf-8")
+        with pytest.raises(SystemExit) as exc:
+            audit.main([str(dry), "--applied", str(applied), "--verify", str(after)])
+        assert exc.value.code != 0
+        assert not capsys.readouterr().out
+
+
+def test_replace_rules_loading_not_shadowed_by_pwb_py(audit, monkeypatch, tmp_path):
+    shadow = tmp_path / "pwb.py"
+    shadow.write_text('raise RuntimeError("pwb.py shadowed")\n', encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for name in ("pwb", "pwb.scripts", "pwb.scripts.replace"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    pages = audit.parse_log(job(page("甲", "大灾", "大灾难")), applied=False)
+    report = audit.summarize(pages)
+    assert report["replacements"] == 1
