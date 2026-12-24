@@ -15,6 +15,8 @@ raw 推文条目——tweets.json 从空起步，既有条目的推 id 都在 sr
 import hashlib
 import json
 import shutil
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -316,94 +318,82 @@ def _check_backfill_provenance(
     )
 
 
-def _prepare_incremental_baseline(
-    data: Path,
+def _row_index(rows: list[list]) -> dict[str, list[list]]:
+    by_id: dict[str, list[list]] = {}
+    for row in rows:
+        if tid := _row_tid(row):
+            by_id.setdefault(tid, []).append(row)
+    return by_id
+
+
+def _stage_base_tables(
     base_stage: Path,
     online_tables: dict[str, str],
-) -> int:
-    """重建 lua_base 时保留本地 raw 增量身份，并预演验证补译与署名不丢不错复活。
-
-    lua_live 始终写线上实际文本；已有自动水位的本地 raw 增量全部由 lua_base
-    剔除，继续由 tweets.json + zh.json 构建与补译；无自动水位的旧种子仍只在
-    承载补译、删除标记或在途身份时剔除。
-    """
-    from .verify_rt import live_losses
-
-    tw = _load_local_dict(data / "tweets.json")
-    zh = _load_local_dict(data / "zh.json")
-    raw_ids = {
-        tid
-        for tid, rec in tw.items()
-        if isinstance(rec, dict) and rec.get("author") == "nezumiironyanko"
-    }
-    base_ids = _known_base_ids(_targets()[0])
-    pending_path = data / PENDING.name
-    has_pending = pending_path.exists()
-    p_ids = pending_ids(pending_path)
-    auto_tracked = _auto_watermarked(data)
-
-    # 先写暂存基线，再按最终构建器预演结果核对。
+    drop_row: Callable[[list], bool],
+) -> list[list]:
+    """写入去除本地增量的暂存基线，保留完整线上行供后续核对。"""
+    online_rows: list[list] = []
     for month, text in online_tables.items():
-        entries = parse_table(text)
-        kept = [
-            fields
-            for fields, _ in entries
-            if not (
-                _is_local_raw_row(fields, raw_ids, base_ids)
-                and (auto_tracked or _needs_incremental_identity(fields, tw, zh, p_ids))
-            )
-        ]
+        rows = [fields for fields, _ in parse_table(text)]
+        kept = [fields for fields in rows if not drop_row(fields)]
         out = (
             text
-            if len(kept) == len(entries)
+            if len(kept) == len(rows)
             else build.emit_table([{"fields": f} for f in kept])
         )
         (base_stage / f"{month}.lua").write_text(out, encoding="utf-8")
+        online_rows.extend(rows)
+    return online_rows
 
-    if not raw_ids:
-        return len(online_tables)
 
+@dataclass(frozen=True)
+class _ConfirmedEvidence:
+    """已确认快照中的条目 id、带正文译文的 id 与已确认提问译文 id。"""
+
+    ids: set[str]
+    t_ids: set[str]
+    q_ids: set[str]
+
+
+def _load_confirmed_evidence(data: Path, tw: dict[str, Any]) -> _ConfirmedEvidence:
+    """回执月份以已读回回执为准，覆盖同月 lua_live 旧快照；缺失 live 视为空。"""
     rcpts = receipts.load(data)
     receipt_months = set(rcpts)
-    # 回执月份以已读回回执为准，覆盖同月 lua_live 旧快照。
-    live_rows: list[list] = []
-    if _targets()[1].is_dir():
-        for path in sorted((_targets()[1]).glob("*.lua")):
+    live_dir = _targets()[1]
+    confirmed_rows: list[list] = []
+    if live_dir.is_dir():
+        for path in sorted(live_dir.glob("*.lua")):
             if path.stem in receipt_months:
                 continue
             try:
                 entries = parse_table(path.read_text(encoding="utf-8"))
             except OSError, TypeError, ValueError:
                 continue
-            live_rows.extend(fields for fields, _ in entries)
-    confirmed_rows: list[list] = []
+            confirmed_rows.extend(fields for fields, _ in entries)
+    # 回执本身必须严格解析；损坏的 live 月表才按缺证据跳过。
     for text in rcpts.values():
         confirmed_rows.extend(fields for fields, _ in parse_table(text))
 
-    all_confirmed_rows = live_rows + confirmed_rows
-    confirmed_ids: set[str] = set()
-    confirmed_t_ids: set[str] = set()
-    confirmed_qids: set[str] = set()
-    for f in all_confirmed_rows:
+    ids: set[str] = set()
+    t_ids: set[str] = set()
+    q_ids: set[str] = set()
+    for f in confirmed_rows:
         tid = _row_tid(f)
         if not tid:
             continue
-        confirmed_ids.add(tid)
+        ids.add(tid)
         if field_value(f, "t"):
-            confirmed_t_ids.add(tid)
+            t_ids.add(tid)
         if field_value(f, "q") and tid in tw:
             qid = tw[tid].get("reply_to")
             if isinstance(qid, str):
-                confirmed_qids.add(qid)
+                q_ids.add(qid)
+    return _ConfirmedEvidence(ids, t_ids, q_ids)
 
-    online_rows: list[list] = []
-    online_by_id: dict[str, list[list]] = {}
-    for month, text in online_tables.items():
-        for fields, _ in parse_table(text):
-            online_rows.append(fields)
-            if tid := _row_tid(fields):
-                online_by_id.setdefault(tid, []).append(fields)
 
+def _zh_guard_for_online(
+    zh: dict[str, Any], tw: dict[str, Any], online_rows: list[list]
+) -> dict[str, dict[str, Any]]:
     # 线上已有非空译文的字段不允许借 zh_deleted 在重建产物里消失。
     zh_guard = {k: dict(v) for k, v in zh.items() if isinstance(v, dict)}
     for fields in online_rows:
@@ -418,7 +408,20 @@ def _prepare_incremental_baseline(
             q_guard = zh_guard.get(qid)
             if q_guard is not None:
                 q_guard.pop("qzh_deleted", None)
+    return zh_guard
 
+
+def _preview_base_merge(
+    data: Path,
+    base_stage: Path,
+    tw: dict[str, Any],
+    zh: dict[str, Any],
+    online_rows: list[list],
+) -> dict[str, list[tuple[str, list]]]:
+    """在临时目录预演构建，核对线上内容无丢失并返回按月与 ID 索引的构建行。"""
+    from .verify_rt import live_losses
+
+    zh_guard = _zh_guard_for_online(zh, tw, online_rows)
     with TemporaryDirectory(prefix=".boot-check-", dir=data) as tmp:
         check_root = Path(tmp)
         shutil.copytree(base_stage, check_root / "lua_base")
@@ -439,88 +442,144 @@ def _prepare_incremental_baseline(
                     built_pairs_by_id.setdefault(row_tid, []).append((f.stem, fields))
     if losses := live_losses(online_rows, built_rows, zh_guard, tw):
         raise ValueError(f"重建基线合并后无法保留线上月表内容：{losses[:3]}")
+    return built_pairs_by_id
 
-    intents = receipts.load_intents(data)
-    intent_baselines = receipts.load_intent_baselines(data)
-    pending_doc_months = receipts.pending_docs(data)
-    intent_cache: dict[str, dict[str, list[list]]] = {}
 
-    def intent_baseline_intact(month: str) -> bool:
-        """确有当前 pending 与未完文档回执，且线上整表仍等于保存前已核基线。"""
-        if not has_pending or month not in pending_doc_months or month not in intents:
-            return False
-        baseline = intent_baselines.get(month)
-        online = online_tables.get(month)
-        return (
-            baseline is not None
-            and online is not None
-            and baseline.rstrip("\n") == online.rstrip("\n")
-        )
+class _IntentProofs:
+    """当前在途批次的送存意图凭据；缓存按 ID 索引避免重复解析。"""
 
-    def intent_rows_for(month: str) -> dict[str, list[list]]:
-        if month not in intent_cache:
-            by_id: dict[str, list[list]] = {}
-            for row, _ in parse_table(intents[month]):
-                if row_tid := _row_tid(row):
-                    by_id.setdefault(row_tid, []).append(row)
-            intent_cache[month] = by_id
-        return intent_cache[month]
+    def __init__(
+        self, data: Path, online_tables: dict[str, str], has_pending: bool
+    ) -> None:
+        self._intents = receipts.load_intents(data)
+        intent_baselines = receipts.load_intent_baselines(data)
+        pending_doc_months = receipts.pending_docs(data)
+        self._rows_cache: dict[str, dict[str, list[list]]] = {}
+        self._intact_months: set[str] = set()
+        if has_pending:
+            for month in self._intents.keys() & pending_doc_months:
+                baseline = intent_baselines.get(month)
+                online = online_tables.get(month)
+                if (
+                    baseline is not None
+                    and online is not None
+                    and baseline.rstrip("\n") == online.rstrip("\n")
+                ):
+                    self._intact_months.add(month)
 
-    def intent_proves(
-        month: str, tid: str, field: str, value: str, src: str | None = None
+    def rows_for(self, month: str, tid: str) -> list[list]:
+        """仅在本批未完且线上整表与保存前已核基线一致时采信意图。"""
+        if month not in self._intact_months:
+            return []
+        if month not in self._rows_cache:
+            rows = [row for row, _ in parse_table(self._intents[month])]
+            self._rows_cache[month] = _row_index(rows)
+        return self._rows_cache[month].get(tid, [])
+
+    def proves(
+        self, month: str, tid: str, field: str, value: str, src: str | None = None
     ) -> bool:
-        return intent_baseline_intact(month) and any(
+        return any(
             field_value(row, field) == value
             and (src is None or field_value(row, "src") == src)
-            for row in intent_rows_for(month).get(tid, [])
+            for row in self.rows_for(month, tid)
         )
 
+
+def _check_missing_online_row(
+    tid: str,
+    pairs: list[tuple[str, list]],
+    confirmed: _ConfirmedEvidence,
+    intents: _IntentProofs,
+    is_pending: bool,
+) -> None:
+    # 已确认上线过的条目缺失直接拒绝；未上线的条目仍须有同一 ID 的在途证据。
+    if tid in confirmed.ids or not (
+        is_pending or any(intents.rows_for(m, tid) for m, _ in pairs)
+    ):
+        raise ValueError(
+            f"线上月表缺少本地条目 {tid}，疑似人工删推；"
+            "拒绝从本地缓存复活，请先核对线上或运行 pull_wiki"
+        )
+
+
+def _check_online_backfill(
+    tid: str,
+    qid: Any,
+    online_list: list[list],
+    pairs: list[tuple[str, list]],
+    confirmed: _ConfirmedEvidence,
+    intents: _IntentProofs,
+) -> None:
+    t_pairs = [(m, r) for m, r in pairs if field_value(r, "t")]
+    if t_pairs and not any(field_value(r, "t") for r in online_list):
+        intent_ok = any(
+            intents.proves(m, tid, "t", field_value(r, "t"), field_value(r, "src"))
+            for m, r in t_pairs
+        )
+        _check_backfill_provenance(
+            f"{tid} zh", tid in confirmed.t_ids, tid in confirmed.ids, intent_ok
+        )
+    if isinstance(qid, str):
+        q_pairs = [(m, r) for m, r in pairs if field_value(r, "q")]
+        if q_pairs and not any(field_value(r, "q") for r in online_list):
+            intent_ok = any(
+                intents.proves(m, tid, "q", field_value(r, "q")) for m, r in q_pairs
+            )
+            _check_backfill_provenance(
+                f"{qid} qzh", qid in confirmed.q_ids, tid in confirmed.ids, intent_ok
+            )
+
+
+def _prepare_incremental_baseline(
+    data: Path,
+    base_stage: Path,
+    online_tables: dict[str, str],
+) -> int:
+    """重建 lua_base 时保留本地 raw 增量身份，并预演验证补译与署名不丢不错复活。
+
+    lua_live 始终写线上实际文本；已有自动水位的本地 raw 增量全部由 lua_base
+    剔除，继续由 tweets.json + zh.json 构建与补译；无自动水位的旧种子仍只在
+    承载补译、删除标记或在途身份时剔除。
+    """
+    tw = _load_local_dict(data / "tweets.json")
+    zh = _load_local_dict(data / "zh.json")
+    raw_ids = {
+        tid
+        for tid, rec in tw.items()
+        if isinstance(rec, dict) and rec.get("author") == "nezumiironyanko"
+    }
+    base_ids = _known_base_ids(_targets()[0])
+    pending_path = data / PENDING.name
+    has_pending = pending_path.exists()
+    p_ids = pending_ids(pending_path)
+    auto_tracked = _auto_watermarked(data)
+
+    def drop_row(fields: list) -> bool:
+        return _is_local_raw_row(fields, raw_ids, base_ids) and (
+            auto_tracked or _needs_incremental_identity(fields, tw, zh, p_ids)
+        )
+
+    online_rows = _stage_base_tables(base_stage, online_tables, drop_row)
+    if not raw_ids:
+        return len(online_tables)
+
+    online_by_id = _row_index(online_rows)
+    confirmed = _load_confirmed_evidence(data, tw)
+    built_pairs_by_id = _preview_base_merge(data, base_stage, tw, zh, online_rows)
+    intents = _IntentProofs(data, online_tables, has_pending)
     for tid in sorted(raw_ids - base_ids):
         pairs = built_pairs_by_id.get(tid, [])
         if not pairs:
             continue
         online_list = online_by_id.get(tid, [])
         if not online_list:
-            if tid in confirmed_ids or not (
-                (has_pending and tid in p_ids)
-                or any(
-                    intent_baseline_intact(m) and intent_rows_for(m).get(tid)
-                    for m, _ in pairs
-                )
-            ):
-                raise ValueError(
-                    f"线上月表缺少本地条目 {tid}，疑似人工删推；"
-                    "拒绝从本地缓存复活，请先核对线上或运行 pull_wiki"
-                )
+            _check_missing_online_row(
+                tid, pairs, confirmed, intents, is_pending=has_pending and tid in p_ids
+            )
             continue
-
-        t_pairs = [(m, r) for m, r in pairs if field_value(r, "t")]
-        online_t = any(field_value(r, "t") for r in online_list)
-        if t_pairs and not online_t:
-            intent_ok = any(
-                intent_proves(m, tid, "t", field_value(r, "t"), field_value(r, "src"))
-                for m, r in t_pairs
-            )
-            _check_backfill_provenance(
-                f"{tid} zh",
-                tid in confirmed_t_ids,
-                tid in confirmed_ids,
-                intent_ok,
-            )
         qid = tw.get(tid, {}).get("reply_to")
-        if isinstance(qid, str):
-            q_pairs = [(m, r) for m, r in pairs if field_value(r, "q")]
-            online_q = any(field_value(f, "q") for f in online_list)
-            if q_pairs and not online_q:
-                intent_ok = any(
-                    intent_proves(m, tid, "q", field_value(r, "q")) for m, r in q_pairs
-                )
-                _check_backfill_provenance(
-                    f"{qid} qzh",
-                    qid in confirmed_qids,
-                    tid in confirmed_ids,
-                    intent_ok,
-                )
+        _check_online_backfill(tid, qid, online_list, pairs, confirmed, intents)
     return len(online_tables)
 
 

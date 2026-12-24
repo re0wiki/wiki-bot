@@ -68,11 +68,11 @@ def _inside_spans(pos: int, spans: list[tuple[int, int]]) -> bool:
     return any(s <= pos < e for s, e in spans)
 
 
-def _compute_spans(masked: str) -> list[tuple[int, int]]:
+def _gallery_filename_spans(
+    masked: str, gallery_contents: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """图库每条目首字段（首个同层 | 之前，无 | 则整行；不靠扩展名）。"""
     spans: list[tuple[int, int]] = []
-
-    # 1. 图库每条目首字段（首个同层 | 之前，无 | 则整行；不靠扩展名）
-    gallery_contents = _gallery_content_spans(masked)
     for cs, ce in gallery_contents:
         pos = cs
         while pos <= ce:
@@ -92,8 +92,12 @@ def _compute_spans(masked: str) -> list[tuple[int, int]]:
             if nl == -1:
                 break
             pos = nl + 1
+    return spans
 
-    # 2. [[File:...]] / [[Image:...]] 链接目标（仅 | 前目标，图片参数与说明文字不保护）
+
+def _file_link_spans(masked: str) -> list[tuple[int, int]]:
+    """[[File:...]] / [[Image:...]] 链接目标（仅 | 前目标，图片参数与说明文字不保护）。"""
+    spans: list[tuple[int, int]] = []
     link_stack: list[int] = []
     for m in _LINK_TOKEN.finditer(masked):
         if m.group() == "[[":
@@ -114,8 +118,14 @@ def _compute_spans(masked: str) -> list[tuple[int, int]]:
                 end -= 1
             if end > start and masked[start] != "<":
                 spans.append((start, end))
+    return spans
 
-    # 3. 信息框/模板中 image、cover（含 image_xxx 等）参数的裸文件名值
+
+def _bare_param_spans(
+    masked: str, gallery_contents: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """信息框/模板中 image、cover（含 image_xxx 等）参数的裸文件名值。"""
+    spans: list[tuple[int, int]] = []
     for m in _BARE_FILENAME_PARAM.finditer(masked):
         if _inside_spans(m.start(), gallery_contents):
             continue
@@ -126,7 +136,11 @@ def _compute_spans(masked: str) -> list[tuple[int, int]]:
             e -= 1
         if e > s:
             spans.append((s, e))
+    return spans
 
+
+def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """排序并合并重叠或首尾相接的区间。"""
     if not spans:
         return []
     spans.sort()
@@ -137,6 +151,16 @@ def _compute_spans(masked: str) -> list[tuple[int, int]]:
         else:
             merged.append([s, e])
     return [(s, e) for s, e in merged]
+
+
+def _compute_spans(masked: str) -> list[tuple[int, int]]:
+    gallery_contents = _gallery_content_spans(masked)
+    spans = [
+        *_gallery_filename_spans(masked, gallery_contents),
+        *_file_link_spans(masked),
+        *_bare_param_spans(masked, gallery_contents),
+    ]
+    return _merge_spans(spans)
 
 
 @lru_cache(maxsize=64)

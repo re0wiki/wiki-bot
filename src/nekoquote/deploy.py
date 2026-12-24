@@ -170,6 +170,124 @@ def _align_rule_drift(data: Path, month: str, online: str, baseline: str) -> boo
     return True
 
 
+def _select_stage_content(
+    online: str,
+    local_content: str,
+    *,
+    p_exists: bool,
+    confirmed: str | None,
+    transfer: str | None,
+    final_text: str | None,
+) -> str:
+    """选择本阶段目标稿，已完成的月份不回退到迁移中间稿。"""
+    # 线上已是迁移终稿或其纯规则归一（含二次中断后的归一回执现场）时，不再因
+    # 阶段循环把临时副本或未归一本地稿写回；直接走下方回读与回执确认。
+    final_online = (
+        final_text is not None
+        and p_exists
+        and (
+            same_wiki_text(online, final_text)
+            or rule_only_tq_replay(final_text, online)
+        )
+    )
+    if final_online:
+        return online
+    # 迁移已进入撤旧阶段时，不因最后一次回执丢失而倒退到中间稿。
+    if (
+        transfer is not None
+        and not same_wiki_text(online, local_content)
+        and (confirmed is None or not same_wiki_text(confirmed, local_content))
+    ):
+        return transfer
+    return local_content
+
+
+def _merge_stage_drift(
+    month: str,
+    online: str,
+    content: str,
+    *,
+    rule_base: str | None,
+    unchanged_from_base: bool,
+) -> str | None:
+    """跨月阶段稿的三方核对；返回确认后的目标稿，无法确认或合并时返回 None。"""
+    # 跨月阶段稿：线上已是本阶段目标稿的整表规则重放时，保留线上归一稿
+    # 而不写回旧译名；成员完全相等的证据仅来自 rule_only_tq_replay。
+    if rule_only_tq_replay(content, online):
+        print(
+            f"  {month} 线上为本阶段稿的 fix:translation 归一结果，保留并继续确认",
+            flush=True,
+        )
+        return online
+    if rule_base is not None and rule_only_tq_replay(rule_base, online):
+        # 中间副本稿已被归一且线上含待撤出的副本外条目：撤旧稿仍须并入归一。
+        changes = only_tq_changes(rule_base, online)
+        merged = apply_row_changes(content, changes) if changes is not None else None
+        if merged is None:
+            print(f"  {month} 跨月迁移归一合并失败，中止", flush=True)
+            return None
+        return merged
+    if unchanged_from_base:
+        # 正常迁移推进：线上仍是已确认回执或原基线，写本阶段目标稿。
+        return content
+    print(f"  {month} 跨月迁移期间线上已变，请核对现场，中止", flush=True)
+    return None
+
+
+def _align_online_drift(
+    site, title: str, month: str, online: str, refs: list[str | None]
+) -> str | None:
+    """普通月线上漂移：从候选来源找纯 t/q 规则归一并合入本地源数据，返回新本地稿。"""
+    for cand in dict.fromkeys(refs):
+        if cand is None or not rule_only_tq_replay(cand, online):
+            continue
+        # 在持久化对本地译文和基线的改动前，再独立核实线上整表。
+        ok, back = _readback(site, title)
+        if not ok or not same_wiki_text(back, online):
+            print(f"  {month} 归一稿回读时已变化，保留现场，中止", flush=True)
+            return None
+        if _align_rule_drift(DATA, month, online, cand):
+            content = (DATA / "lua" / f"{month}.lua").read_text(encoding="utf-8")
+            print(f"  {month} 已合并 fix:translation 的 t/q 归一", flush=True)
+            return content
+    print(
+        f"  {month} 线上内容与上次部署快照不一致；先运行 pull_wiki 合并，中止",
+        flush=True,
+    )
+    return None
+
+
+def _ordinary_refs(
+    confirmed: str | None,
+    intent: str | None,
+    live: str | None,
+    local: str,
+    doc_pending: bool,
+) -> list[str | None]:
+    """确切回执优先；已有送存意图时，不能用后来改写的本地稿解释线上变化。"""
+    if confirmed is not None:
+        return [confirmed]
+    if intent is None and doc_pending and live is not None:
+        # 兼容仅登记文档待办、尚未保存精确送存稿的旧现场。
+        return [live, local]
+    return [intent, live]
+
+
+def _save_month(page, month: str, content: str, *, createonly: bool) -> bool:
+    """保存前登记送存意图；是否落账必须由调用方独立回读。"""
+    receipts.require_doc(DATA, month)
+    receipts.record_intent(DATA, month, content)
+    page.text = content
+    t0 = time.perf_counter()
+    try:
+        save_guarded(page, summary="语录月表增量更新", createonly=createonly)
+    except EditConflictError:
+        print(f"  {month} 保存冲突；线上已变化，未覆盖，中止", flush=True)
+        return False
+    print(f"  {month} ✓ ({time.perf_counter() - t0:.1f}s)", flush=True)
+    return True
+
+
 def _deploy_month(
     site,
     month: str,
@@ -193,132 +311,59 @@ def _deploy_month(
             flush=True,
         )
         return False
-    content = (DATA / "lua" / f"{month}.lua").read_text(encoding="utf-8")
-    local_content = content
-    # 线上已是迁移终稿或其纯规则归一（含二次中断后的归一回执现场）时，不再因
-    # 阶段循环把临时副本或未归一本地稿写回；直接走下方回读与回执确认。
-    final_online = (
-        final_text is not None
-        and p_exists
-        and (
-            same_wiki_text(online, final_text)
-            or rule_only_tq_replay(final_text, online)
-        )
+    local_content = (DATA / "lua" / f"{month}.lua").read_text(encoding="utf-8")
+    content = _select_stage_content(
+        online,
+        local_content,
+        p_exists=p_exists,
+        confirmed=confirmed,
+        transfer=transfer,
+        final_text=final_text,
     )
-    if final_online:
-        content = online
-    # 迁移已进入撤旧阶段时，不因最后一次回执丢失而倒退到中间稿。
     if (
-        not final_online
-        and transfer is not None
+        p_exists
         and not same_wiki_text(online, content)
-        and (confirmed is None or not same_wiki_text(confirmed, content))
-    ):
-        content = transfer
-    needs_save = not same_wiki_text(online, content)
-    if (
-        not final_online
-        and needs_save
-        and p_exists
         and (live.exists() or confirmed is not None or authorized_intent is not None)
     ):
         live_text = live.read_text(encoding="utf-8") if live.exists() else None
         base_ref = confirmed if confirmed is not None else live_text
-        unchanged_from_base = base_ref is not None and same_wiki_text(online, base_ref)
+        unchanged = base_ref is not None and same_wiki_text(online, base_ref)
         if transfer is not None:
-            # 跨月阶段稿：线上已是本阶段目标稿的整表规则重放时，保留线上归一稿
-            # 而不写回旧译名；成员完全相等的证据仅来自 rule_only_tq_replay。
-            if rule_only_tq_replay(content, online):
-                content = online
-                needs_save = False
-                print(
-                    f"  {month} 线上为本阶段稿的 fix:translation 归一结果，保留并继续确认",
-                    flush=True,
-                )
-            elif rule_base is not None and rule_only_tq_replay(rule_base, online):
-                # 中间副本稿已被归一且线上含待撤出的副本外条目：撤旧稿仍须并入归一。
-                changes = only_tq_changes(rule_base, online)
-                merged = (
-                    apply_row_changes(content, changes) if changes is not None else None
-                )
-                if merged is None:
-                    print(f"  {month} 跨月迁移归一合并失败，中止", flush=True)
-                    return False
-                content = merged
-                needs_save = not same_wiki_text(online, content)
-            elif unchanged_from_base:
-                # 正常迁移推进：线上仍是已确认回执或原基线，写本阶段目标稿。
-                pass
-            else:
-                print(f"  {month} 跨月迁移期间线上已变，请核对现场，中止", flush=True)
-                return False
-        elif not unchanged_from_base:
-            # 普通月：只把整表可重放且仅 t/q 变化的线上稿并入本地源数据。持久意图
-            # 仅证明曾提交的准确目标稿，不充当回执；本地另有改译时对齐会拒绝。
-            # 已有确切回执时只认回执自身的归一；持久意图存在时不拿本地后改稿冒充，
-            # 仅兼容无持久意图且有基线的旧 pending_docs 现场。
-            refs: list[str | None]
-            if confirmed is not None:
-                refs = [confirmed]
-            else:
-                refs = [authorized_intent, base_ref]
-                if (
-                    authorized_intent is None
-                    and month in pending_docs
-                    and base_ref is not None
-                ):
-                    refs.append(local_content)
-            aligned = False
-            for cand in dict.fromkeys(refs):
-                if cand is None or not rule_only_tq_replay(cand, online):
-                    continue
-                # 在持久化对本地译文和基线的改动前，再独立核实线上整表。
-                ok, back = _readback(site, title)
-                if not ok or not same_wiki_text(back, online):
-                    print(f"  {month} 归一稿回读时已变化，保留现场，中止", flush=True)
-                    return False
-                if _align_rule_drift(DATA, month, online, cand):
-                    content = (DATA / "lua" / f"{month}.lua").read_text(
-                        encoding="utf-8"
-                    )
-                    aligned = True
-                    print(f"  {month} 已合并 fix:translation 的 t/q 归一", flush=True)
-                    break
-            if not aligned:
-                print(
-                    f"  {month} 线上内容与上次部署快照不一致；先运行 pull_wiki 合并，中止",
-                    flush=True,
-                )
-                return False
-            needs_save = not same_wiki_text(online, content)
-    if not needs_save:
-        # 快照滞后导致的「假变更」：内容已与线上一致，省一次写请求；
-        # /doc 仍需检查，覆盖上次月表成功而 /doc 失败的重试。
-        print(f"  {month} ≡（与线上一致，仅快照滞后或已写入）", flush=True)
-    else:
-        if (
-            p_exists
-            and not live.exists()
-            and confirmed is None
-            and authorized_intent is None
-        ):
-            print(
-                f"  {month} 线上页面已存在但无部署基线；人工核对后再部署，中止",
-                flush=True,
+            content = _merge_stage_drift(
+                month,
+                online,
+                content,
+                rule_base=rule_base,
+                unchanged_from_base=unchanged,
             )
+        elif not unchanged:
+            refs = _ordinary_refs(
+                confirmed,
+                authorized_intent,
+                live_text,
+                local_content,
+                month in pending_docs,
+            )
+            content = _align_online_drift(site, title, month, online, refs)
+        if content is None:
             return False
-        # 意图先于请求持久化，即使已落账而月表回执缺失，pull 也不能漏掉 /doc；
-        # 同时记下本次送存的确切目标稿，供后续 fix:translation 插单时核验来源。
-        receipts.require_doc(DATA, month)
-        receipts.record_intent(DATA, month, content)
-        p.text = content
-        t0 = time.perf_counter()
-        try:
-            save_guarded(p, summary="语录月表增量更新", createonly=not p_exists)
-        except EditConflictError:
-            print(f"  {month} 保存冲突；线上已变化，未覆盖，中止", flush=True)
-            return False
-        print(f"  {month} ✓ ({time.perf_counter() - t0:.1f}s)", flush=True)
+
+    if same_wiki_text(online, content):
+        # 月表已写而快照滞后时，仍要独立回读并补查 /doc。
+        print(f"  {month} ≡（与线上一致，仅快照滞后或已写入）", flush=True)
+    elif (
+        p_exists
+        and not live.exists()
+        and confirmed is None
+        and authorized_intent is None
+    ):
+        print(
+            f"  {month} 线上页面已存在但无部署基线；人工核对后再部署，中止",
+            flush=True,
+        )
+        return False
+    elif not _save_month(p, month, content, createonly=not p_exists):
+        return False
     ok, back = _readback(site, title)
     if not ok or not same_wiki_text(back, content):
         print(f"  {month} 独立回读与目标月表不一致；未确认部署，中止", flush=True)

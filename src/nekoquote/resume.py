@@ -128,26 +128,116 @@ def _backup_blob(backup: Path, rel: Path, expected_sha: str) -> bytes:
     return raw
 
 
-def _restore(data: Path) -> None:
+def _read_restore_manifest(data: Path) -> tuple[Path, dict] | None:
     backup = data / BACKUP_NAME
     if not backup.exists():
-        return
+        return None
     if not backup.is_dir():
         raise RuntimeError(f"迁移恢复备份不是目录；保留 {backup} 待核对")
     manifest = _read_manifest(backup)
     if manifest is None:
         # manifest 最后原子落盘；没有 manifest 说明尚未开始换入。
         shutil.rmtree(backup)
-        return
+        return None
+    return backup, manifest
 
+
+def _merge_stripped_fields(
+    original: dict, merged: dict, stripped: dict[str, list[str]], backup: Path
+) -> None:
+    # 只合回换入时剥离的字段。若对应译文、署名或删除标记已变，不能把
+    # 原署名嫁接到人工译文上，也不能把故障期间的删除当作尚未翻译。
+    for owner, fields in stripped.items():
+        saved, current = original.get(owner), merged.get(owner)
+        if owner not in original or owner not in merged:
+            raise RuntimeError(f"迁移恢复缺少 {owner} 的记录；保留 {backup}")
+        if not isinstance(saved, dict) or not isinstance(current, dict):
+            raise TypeError(f"迁移恢复 {owner} 的记录格式无效；保留 {backup}")
+        for field in fields:
+            if (
+                field not in saved
+                or (field in current and current[field] != saved[field])
+                or (field in ("zh", "qzh") and current.get(f"{field}_deleted"))
+            ):
+                raise RuntimeError(f"迁移恢复 {owner} 的 {field} 冲突；保留 {backup}")
+            current[field] = saved[field]
+
+
+def _plan_zh_restore(
+    backup: Path, zh_path: Path, manifest: dict
+) -> tuple[bytes | None, bool]:
     orig_zh_sha: str = manifest["orig_zh"]
     frozen_zh_sha: str = manifest["frozen_zh"]
+    stripped: dict[str, list[str]] = manifest.get("stripped", {})
+    zh_cur_sha = _sha256(zh_path.read_bytes()) if zh_path.is_file() else None
+    if zh_cur_sha == orig_zh_sha:
+        # 已是原稿：不重复写，也不依赖可能已被半清理删除的备份 blob。
+        return None, False
+    if zh_cur_sha == frozen_zh_sha:
+        return _backup_blob(backup, Path("zh.json"), orig_zh_sha), False
+
+    orig_zh_raw = _backup_blob(backup, Path("zh.json"), orig_zh_sha)
+    try:
+        original = json.loads(orig_zh_raw.decode("utf-8"))
+        merged = json.loads(zh_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"迁移恢复 zh.json 读取失败；保留 {backup} 待核对") from exc
+    if not isinstance(original, dict) or not isinstance(merged, dict) or not stripped:
+        raise RuntimeError(f"迁移恢复缺少可核对的译文记录；保留 {backup}")
+    _merge_stripped_fields(original, merged, stripped, backup)
+    zh_out = (
+        orig_zh_raw
+        if merged == original
+        else json.dumps(merged, ensure_ascii=False).encode("utf-8")
+    )
+    return zh_out, True
+
+
+def _plan_lua_restore(
+    backup: Path, lua_cur: dict[str, bytes], manifest: dict, rebuild: bool
+) -> tuple[dict[str, bytes], bool]:
     orig_lua: dict[str, str] = manifest["orig_lua"]
     frozen_lua: dict[str, str] = manifest["frozen_lua"]
-    stripped: dict[str, list[str]] = manifest.get("stripped", {})
+    if not rebuild:
+        for name, raw in lua_cur.items():
+            allowed = {orig_lua.get(name), frozen_lua.get(name)} - {None}
+            if _sha256(raw) not in allowed:
+                rebuild = True
+                break
+    lua_writes: dict[str, bytes] = {}
+    if not rebuild:
+        for name, expected in orig_lua.items():
+            cur_sha = _sha256(lua_cur[name]) if name in lua_cur else None
+            if cur_sha != expected:
+                lua_writes[name] = _backup_blob(backup, Path("lua") / name, expected)
+    return lua_writes, rebuild
 
-    zh_path = data / "zh.json"
-    zh_cur_sha = _sha256(zh_path.read_bytes()) if zh_path.is_file() else None
+
+def _write_restored_lua(
+    data: Path,
+    lua_cur: dict[str, bytes],
+    orig_lua: dict[str, str],
+    rebuild: bool,
+    lua_writes: dict[str, bytes],
+) -> None:
+    if rebuild:
+        # deploy 已更新 lua_base/zh 或 lua 产物；按恢复后的源数据重建一致派生月表。
+        build.main(data)
+        return
+    lua_dir = data / "lua"
+    lua_dir.mkdir(parents=True, exist_ok=True)
+    for name, raw in lua_writes.items():
+        _atomic_write_bytes(lua_dir / name, raw)
+    for name in lua_cur:
+        if name not in orig_lua:
+            (lua_dir / name).unlink(missing_ok=True)
+
+
+def _restore(data: Path) -> None:
+    loaded = _read_restore_manifest(data)
+    if loaded is None:
+        return
+    backup, manifest = loaded
     lua_dir = data / "lua"
     lua_cur = (
         {p.name: p.read_bytes() for p in sorted(lua_dir.glob("*.lua")) if p.is_file()}
@@ -156,78 +246,11 @@ def _restore(data: Path) -> None:
     )
 
     # 先在内存备齐并校验所有需要的备份字节，全部哈希正确后才开始写现场。
-    lua_rebuild = False
-    zh_out: bytes | None = None
-    if zh_cur_sha == orig_zh_sha:
-        # 已是原稿：不重复写，也不依赖可能已被半清理删除的备份 blob。
-        zh_out = None
-    elif zh_cur_sha == frozen_zh_sha:
-        zh_out = _backup_blob(backup, Path("zh.json"), orig_zh_sha)
-    else:
-        orig_zh_raw = _backup_blob(backup, Path("zh.json"), orig_zh_sha)
-        try:
-            original = json.loads(orig_zh_raw.decode("utf-8"))
-            merged = json.loads(zh_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise RuntimeError(
-                f"迁移恢复 zh.json 读取失败；保留 {backup} 待核对"
-            ) from exc
-        if (
-            not isinstance(original, dict)
-            or not isinstance(merged, dict)
-            or not stripped
-        ):
-            raise RuntimeError(f"迁移恢复缺少可核对的译文记录；保留 {backup}")
-        # 只合回换入时剥离的字段。若对应译文、署名或删除标记已变，不能把
-        # 原署名嫁接到人工译文上，也不能把故障期间的删除当作尚未翻译。
-        for owner, fields in stripped.items():
-            saved, current = original.get(owner), merged.get(owner)
-            if owner not in original or owner not in merged:
-                raise RuntimeError(f"迁移恢复缺少 {owner} 的记录；保留 {backup}")
-            if not isinstance(saved, dict) or not isinstance(current, dict):
-                raise TypeError(f"迁移恢复 {owner} 的记录格式无效；保留 {backup}")
-            for field in fields:
-                if (
-                    field not in saved
-                    or (field in current and current[field] != saved[field])
-                    or (field in ("zh", "qzh") and current.get(f"{field}_deleted"))
-                ):
-                    raise RuntimeError(
-                        f"迁移恢复 {owner} 的 {field} 冲突；保留 {backup}"
-                    )
-                current[field] = saved[field]
-        zh_out = (
-            orig_zh_raw
-            if merged == original
-            else json.dumps(merged, ensure_ascii=False).encode("utf-8")
-        )
-        lua_rebuild = True
-
-    lua_writes: dict[str, bytes] = {}
-    if not lua_rebuild:
-        for name, raw in lua_cur.items():
-            allowed = {orig_lua.get(name), frozen_lua.get(name)} - {None}
-            if _sha256(raw) not in allowed:
-                lua_rebuild = True
-                break
-    if not lua_rebuild:
-        for name, expected in orig_lua.items():
-            cur_sha = _sha256(lua_cur[name]) if name in lua_cur else None
-            if cur_sha != expected:
-                lua_writes[name] = _backup_blob(backup, Path("lua") / name, expected)
-
+    zh_out, lua_rebuild = _plan_zh_restore(backup, data / "zh.json", manifest)
+    lua_writes, lua_rebuild = _plan_lua_restore(backup, lua_cur, manifest, lua_rebuild)
     if zh_out is not None:
-        _atomic_write_bytes(zh_path, zh_out)
-    if lua_rebuild:
-        # deploy 已更新 lua_base/zh 或 lua 产物；按恢复后的源数据重建一致派生月表。
-        build.main(data)
-    else:
-        lua_dir.mkdir(parents=True, exist_ok=True)
-        for name, raw in lua_writes.items():
-            _atomic_write_bytes(lua_dir / name, raw)
-        for name in lua_cur:
-            if name not in orig_lua:
-                (lua_dir / name).unlink(missing_ok=True)
+        _atomic_write_bytes(data / "zh.json", zh_out)
+    _write_restored_lua(data, lua_cur, manifest["orig_lua"], lua_rebuild, lua_writes)
     # 恢复已完成；若随后清理中断，下次只需清理残留文件。
     (backup / "manifest.json").unlink()
     shutil.rmtree(backup)

@@ -63,6 +63,89 @@ def _gallery_body(text: str) -> str:
     return m.group(1).strip() if m else ""
 
 
+class _GallerySite(Wiki):
+    """zh 站点替身：内存页表，editpage 写入账本并更新内存修订。"""
+
+    maxlimit = 50
+
+    def __init__(self, harness):
+        super().__init__()
+        self.harness = harness
+
+    @staticmethod
+    def _build_namespaces():
+        return Namespace.builtin_namespaces() | {
+            828: Namespace(828, "Module", case="first-letter")
+        }
+
+    def allpages(self, *, start="!", namespace=0, filterredir=None, **kw):
+        for t, (_rev, txt) in list(self.pages.items()):
+            pg = pwb.Page(self, t)
+            if int(namespace) == int(pg.namespace()) and (
+                filterredir is None
+                or bool(self.redirect_regex.match(txt)) == bool(filterredir)
+            ):
+                yield pg
+
+    def login(self):
+        pass
+
+    def editpage(self, page, **kw):
+        name = page.title()
+        assert page.site is self and page.site.code == "zh"
+        old_rev, old_text = self.pages.get(name, (0, ""))
+        new_text = page.text.rstrip("\n")
+        if "baserevid" in kw:
+            assert kw["baserevid"] == old_rev, (name, kw, old_rev)
+        if kw.get("nocreate"):
+            assert old_rev != 0
+        if kw.get("createonly"):
+            assert old_rev == 0
+        harness = self.harness
+        harness.ledger.append((harness.turn, harness.job, name, old_text, new_text))
+        self.pages[name] = (old_rev + 1, new_text)
+        return True
+
+    def preloadpages(self, pages, **kw):
+        return super().preloadpages(pages)
+
+    def mediawiki_message(self, key):
+        return ", "
+
+    def linktrail(self):
+        return ""
+
+    def getmagicwords(self, word):
+        return [word]
+
+    def has_extension(self, name):
+        return False
+
+    def _interwiki_urls(self, only_article_suffixes=False):
+        return []
+
+    def interwiki(self, prefix):
+        raise KeyError(prefix)
+
+    def isInterwikiLink(self, text):
+        return text.partition(":")[0].lower() in ("en", "de", "fr", "es")
+
+    @property
+    def siteinfo(self):
+        return {
+            "case": "first-letter",
+            "articlepath": "/zh/wiki/$1",
+            "linktrail": "/^()(.*)$/sD",
+            "interwikimap": [{"prefix": "en"}],
+        }
+
+    def user(self):
+        return "IchiSanNi"
+
+    def logged_in(self):
+        return True
+
+
 class _Pipeline:
     def __init__(self, monkeypatch, zh_pages, en_sources, cat_members):
         self.turn = 0
@@ -70,86 +153,7 @@ class _Pipeline:
         self.ledger: list[tuple[int, str, str, str, str]] = []
         self.en_sources = dict(en_sources)
         self.cat_members = list(cat_members)
-        harness = self
-
-        class Site(Wiki):
-            maxlimit = 50
-
-            @staticmethod
-            def _build_namespaces():
-                return Namespace.builtin_namespaces() | {
-                    828: Namespace(828, "Module", case="first-letter")
-                }
-
-            def allpages(self, *, start="!", namespace=0, filterredir=None, **kw):
-                for t, (_rev, txt) in list(self.pages.items()):
-                    pg = pwb.Page(self, t)
-                    if int(namespace) == int(pg.namespace()) and (
-                        filterredir is None
-                        or bool(self.redirect_regex.match(txt)) == bool(filterredir)
-                    ):
-                        yield pg
-
-            def login(self):
-                pass
-
-            def editpage(self, page, **kw):
-                name = page.title()
-                assert page.site is self and page.site.code == "zh"
-                old_rev, old_text = self.pages.get(name, (0, ""))
-                new_text = page.text.rstrip("\n")
-                if "baserevid" in kw:
-                    assert kw["baserevid"] == old_rev, (name, kw, old_rev)
-                if kw.get("nocreate"):
-                    assert old_rev != 0
-                if kw.get("createonly"):
-                    assert old_rev == 0
-                harness.ledger.append(
-                    (harness.turn, harness.job, name, old_text, new_text)
-                )
-                self.pages[name] = (old_rev + 1, new_text)
-                return True
-
-            def preloadpages(self, pages, **kw):
-                return super().preloadpages(pages)
-
-            def mediawiki_message(self, key):
-                return ", "
-
-            def linktrail(self):
-                return ""
-
-            def getmagicwords(self, word):
-                return [word]
-
-            def has_extension(self, name):
-                return False
-
-            def _interwiki_urls(self, only_article_suffixes=False):
-                return []
-
-            def interwiki(self, prefix):
-                raise KeyError(prefix)
-
-            def isInterwikiLink(self, text):
-                return text.partition(":")[0].lower() in ("en", "de", "fr", "es")
-
-            @property
-            def siteinfo(self):
-                return {
-                    "case": "first-letter",
-                    "articlepath": "/zh/wiki/$1",
-                    "linktrail": "/^()(.*)$/sD",
-                    "interwikimap": [{"prefix": "en"}],
-                }
-
-            def user(self):
-                return "IchiSanNi"
-
-            def logged_in(self):
-                return True
-
-        self.site = Site()
+        self.site = _GallerySite(self)
         self.site.pages = {k: (10, v) for k, v in zh_pages.items()}
         self.gallery = load_module("re0_gallery_pipe", "src/scripts/re0_gallery.py")
         self.fr = load_module("re0_fr_pipe", "src/scripts/re0_fixing_redirects.py")
@@ -157,7 +161,9 @@ class _Pipeline:
         self.noref = load_module("noref_pipe", "pwb/scripts/noreferences.py")
         self.replace = _load_replace_module()
         self.en_site = BaseSite("en", "re0")
+        self._patch_runtime(monkeypatch)
 
+    def _patch_runtime(self, monkeypatch):
         install_site(self.site, monkeypatch)
         monkeypatch.setattr(pwb.Page, "has_permission", lambda pg: True)
         monkeypatch.setattr(pwb.Page, "isDisambig", lambda pg: False)

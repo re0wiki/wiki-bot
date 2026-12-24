@@ -117,21 +117,26 @@ def _isolate_filter(
     )
 
 
+def _filter_blocked(pending, is_blocked, on_blocked):
+    # 每次付费调用前重查隔离文本：前序子批刚落盘的同文隔离对后续递归同样生效。
+    # 被跳过的 ID 补记隔离处置（不重发原文），也不计入缺项重试。
+    if is_blocked is not None:
+        skipped = [(k, t) for k, t in pending if is_blocked(t)]
+        if skipped:
+            pending = [(k, t) for k, t in pending if not is_blocked(t)]
+            if on_blocked is not None:
+                for k, t in skipped:
+                    on_blocked(k, t)
+    return pending
+
+
 def _solve_batch(items, prompt_prefix, budget, on_blocked, on_result, is_blocked=None):
     if not items:
         return {}
     solved = {}
     pending = list(items)
     for _ in range(1 + MISSING_RETRIES):
-        # 每次付费调用前重查隔离文本：前序子批刚落盘的同文隔离对后续递归同样生效。
-        # 被跳过的 ID 补记隔离处置（不重发原文），也不计入缺项重试。
-        if is_blocked is not None:
-            skipped = [(k, t) for k, t in pending if is_blocked(t)]
-            if skipped:
-                pending = [(k, t) for k, t in pending if not is_blocked(t)]
-                if on_blocked is not None:
-                    for k, t in skipped:
-                        on_blocked(k, t)
+        pending = _filter_blocked(pending, is_blocked, on_blocked)
         if not pending:
             break
         try:
