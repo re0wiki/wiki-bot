@@ -27,6 +27,7 @@ from src.nekoquote import (
     deploy,
     fxtwitter,
     merge,
+    resume,
     translate,
     verify_rt,
 )
@@ -1554,3 +1555,63 @@ def test_manual_invalid_id_never_creates_an_unpublishable_pending(tmp_path):
         merge._store_new_tweets(tw, {}, {"99999999999999999999": "异常 ID"})
     assert not (tmp_path / "chain_pending.json").exists()
     assert _read_json(tw) == {}
+
+
+def test_chain_non_full_stages_keep_order_with_move_journal(monkeypatch, tmp_path):
+    data = tmp_path / "data"
+    _chain_baseline(monkeypatch, data)
+    (data / "month_moves.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(chain, "DATA", data)
+    stages = []
+
+    def fake_run(cmd, **kwargs):
+        stages.append(cmd[2].rsplit(".", 1)[-1])
+        return CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(chain.subprocess, "run", fake_run)
+    chain.run_chain(stages=("build", "verify_rt"))
+    assert stages == ["build", "verify_rt"]
+
+
+def test_chain_move_journal_deploy_failure_never_starts_translate(
+    monkeypatch, tmp_path
+):
+    data = tmp_path / "data"
+    _chain_baseline(monkeypatch, data)
+    (data / "month_moves.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(chain, "DATA", data)
+    stages = []
+
+    def fake_run(cmd, **kwargs):
+        stage = cmd[2].rsplit(".", 1)[-1]
+        stages.append(stage)
+        return CompletedProcess(cmd, 1, stdout="", stderr="journal mismatch")
+
+    monkeypatch.setattr(chain.subprocess, "run", fake_run)
+    with pytest.raises(SystemExit, match="nekoquote.deploy 失败"):
+        chain.run_chain()
+    assert stages == ["deploy"]
+
+
+def test_state_lock_recovers_interrupted_only_outermost_not_nested_or_inherited(
+    monkeypatch, tmp_path
+):
+    data = tmp_path / "data"
+    calls = []
+    monkeypatch.setattr(resume, "recover_interrupted", lambda d: calls.append(Path(d)))
+
+    with nq_state.state_lock(data):
+        assert calls == [data]
+        with nq_state.state_lock(data):
+            pass
+        with nq_state.stage_lock(data):
+            pass
+        monkeypatch.setenv("NEKOQUOTE_LOCKED_DATA", str(data.resolve()))
+        with nq_state.stage_lock(data):
+            pass
+        assert calls == [data]
+    assert calls == [data]
+
+    monkeypatch.delenv("NEKOQUOTE_LOCKED_DATA", raising=False)
+    with nq_state.stage_lock(data):
+        assert calls == [data, data]

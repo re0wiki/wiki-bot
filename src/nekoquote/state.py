@@ -68,15 +68,24 @@ def pending_ids(path: Path = PENDING) -> set[str]:
 
 @contextmanager
 def state_lock(data: Path = DATA):
-    """串行化共享缓存的读改写、全链和状态提交；同线程嵌套可重入。"""
+    """串行化共享缓存的读改写、全链和状态提交；同线程嵌套可重入。
+
+    仅最外层获锁时在调用方读数据前恢复上次硬中断遗留的暂存换入；同线程嵌套
+    与继承锁的子阶段（stage_lock 空上下文）不提前恢复。
+    """
     data.mkdir(parents=True, exist_ok=True)
-    with FileLock(str(data / "state.lock"), is_singleton=True):
+    lock = FileLock(str(data / "state.lock"), is_singleton=True)
+    with lock:
         recover(data)
+        if lock.lock_counter == 1:
+            from . import resume
+
+            resume.recover_interrupted(data)
         yield
 
 
 def stage_lock(data: Path):
-    """独立运行时持锁。全链子进程由等待其退出的父进程持有同一把锁。"""
+    """独立运行时持锁（经 state_lock 在外层先恢复中断现场）。全链子进程由等待其退出的父进程持有同一把锁，不恢复。"""
     if os.environ.get("NEKOQUOTE_LOCKED_DATA") == str(data.resolve()):
         return nullcontext()
     return state_lock(data)
