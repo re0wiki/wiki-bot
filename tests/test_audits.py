@@ -351,6 +351,100 @@ def test_dump_modules_fetch_failure_preserves_old_snapshot(
     assert (outdir / "manifest.json").read_text(encoding="utf-8") == '{"old": 1}'
 
 
+@pytest.mark.parametrize("exc_factory", [OSError, KeyboardInterrupt])
+def test_dump_modules_manifest_commit_failure_keeps_old_manifest_targets(
+    tmp_path, monkeypatch, wiki_stubs, exc_factory
+):
+    import src.atomic_json
+
+    mod = load_tool("dump_modules")
+    outdir = tmp_path / "snap"
+    wiki_stubs["set_pages"](
+        {828: {"Module:A": "A-OLD", "Module:B": "B-OLD", "Module:A/doc": "doc"}}
+    )
+    first = mod.main(outdir=outdir, site=object())
+    manifest_before = (outdir / "manifest.json").read_bytes()
+    (outdir / "new").mkdir()
+    (outdir / "new" / "keep.lua").write_text("STAGED", encoding="utf-8")
+    (outdir / "notes.txt").write_text("KEEP", encoding="utf-8")
+    sub = outdir / "sub"
+    sub.mkdir()
+    (sub / "keep.lua").write_text("SUBKEEP", encoding="utf-8")
+
+    wiki_stubs["set_pages"]({828: {"Module:A": "A-NEW", "Module:C": "C-NEW"}})
+    real_write_json = src.atomic_json.write_json
+
+    def fail_manifest(path, *args, **kwargs):
+        if Path(path).name == "manifest.json":
+            # 即使进程在清单提交前被强杀，旧索引也必须仍能读出完整旧批次。
+            assert (outdir / "A.lua").read_text(encoding="utf-8") == "A-OLD"
+            assert (outdir / "B.lua").read_text(encoding="utf-8") == "B-OLD"
+            raise exc_factory("manifest commit interrupted")
+        return real_write_json(path, *args, **kwargs)
+
+    monkeypatch.setattr(src.atomic_json, "write_json", fail_manifest)
+
+    with pytest.raises(exc_factory):
+        mod.main(outdir=outdir, site=object())
+
+    # 旧清单原封不动，且清单引用的文件仍是旧内容、未被删或混批
+    assert (outdir / "manifest.json").read_bytes() == manifest_before
+    assert first["modules"] == {"A": "A.lua", "B": "B.lua"}
+    assert (outdir / first["modules"]["A"]).read_text(encoding="utf-8") == "A-OLD"
+    assert (outdir / first["modules"]["B"]).read_text(encoding="utf-8") == "B-OLD"
+    top_lua = {p.name for p in outdir.iterdir() if p.is_file() and p.suffix == ".lua"}
+    assert top_lua == {"A.lua", "B.lua"}
+
+    # new/、非 .lua 文件和子目录内文件均不受影响
+    assert (outdir / "new" / "keep.lua").read_text(encoding="utf-8") == "STAGED"
+    assert (outdir / "notes.txt").read_text(encoding="utf-8") == "KEEP"
+    assert (sub / "keep.lua").read_text(encoding="utf-8") == "SUBKEEP"
+
+    # 恢复后重跑可正常提交完整新快照并清理过期 B.lua
+    monkeypatch.setattr(src.atomic_json, "write_json", real_write_json)
+    second = mod.main(outdir=outdir, site=object())
+    assert (outdir / second["modules"]["A"]).read_text(encoding="utf-8") == "A-NEW"
+    assert (outdir / second["modules"]["C"]).read_text(encoding="utf-8") == "C-NEW"
+    assert "B" not in second["modules"]
+    assert not (outdir / "B.lua").exists()
+    assert mod.main(outdir=outdir, site=object()) == second
+    assert (outdir / "new" / "keep.lua").read_text(encoding="utf-8") == "STAGED"
+
+
+def test_dump_modules_partial_lua_failure_rolls_back_live_files(
+    tmp_path, monkeypatch, wiki_stubs
+):
+    import os
+
+    mod = load_tool("dump_modules")
+    outdir = tmp_path / "snap"
+    wiki_stubs["set_pages"]({828: {"Module:A": "A-OLD", "Module:B": "B-OLD"}})
+    mod.main(outdir=outdir, site=object())
+    manifest_before = (outdir / "manifest.json").read_bytes()
+
+    wiki_stubs["set_pages"]({828: {"Module:A": "A-NEW", "Module:B": "B-NEW"}})
+    real_replace = os.replace
+    seen = []
+
+    def flaky_replace(src, dst):
+        # A 已另存，B 写入失败时不得改变旧批次。
+        if Path(dst).parent == outdir and Path(dst).name.startswith("B-"):
+            seen.append(Path(dst))
+            raise OSError("simulated replace failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(mod.os, "replace", flaky_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        mod.main(outdir=outdir, site=object())
+
+    assert seen  # 确认故障注入确实触发过写入尝试
+    assert (outdir / "manifest.json").read_bytes() == manifest_before
+    assert (outdir / "A.lua").read_text(encoding="utf-8") == "A-OLD"
+    assert (outdir / "B.lua").read_text(encoding="utf-8") == "B-OLD"
+    top_lua = {p.name for p in outdir.iterdir() if p.is_file() and p.suffix == ".lua"}
+    assert top_lua == {"A.lua", "B.lua"}
+
+
 # ── redlinks_audit ───────────────────────────────────────────
 
 rl = load_module("redlinks_audit", "src/tools/redlinks_audit.py")
@@ -485,6 +579,107 @@ def test_redlinks_full_success_overwrites_and_clears_partial(tmp_path, monkeypat
     rl.main()
     assert json.loads(out_json.read_text(encoding="utf-8"))["pages_scanned"] == 0
     assert not partial_json.exists()
+
+
+@pytest.mark.parametrize(
+    "exc_kind", ["builtin_conn", "req_conn", "ssl", "read_timeout"]
+)
+def test_redlinks_transport_error_saves_partial_and_keeps_formal_report(
+    tmp_path, monkeypatch, exc_kind
+):
+    import requests.exceptions as rex
+
+    errors = {
+        "builtin_conn": lambda: ConnectionError("connection reset"),
+        "req_conn": lambda: rex.ConnectionError("requests conn"),
+        "ssl": lambda: rex.SSLError("ssl handshake failed"),
+        "read_timeout": lambda: rex.ReadTimeout("read timed out"),
+    }
+    exc_factory = errors[exc_kind]
+
+    out_json = tmp_path / "logs" / "redlinks_audit.json"
+    out_md = tmp_path / "logs" / "redlinks_audit.md"
+    out_json.parent.mkdir(parents=True)
+    out_json.write_text('{"good": true}', encoding="utf-8")
+    out_md.write_text("GOOD MD", encoding="utf-8")
+    monkeypatch.setattr(rl, "OUT_JSON", str(out_json))
+    monkeypatch.setattr(rl, "OUT_MD", str(out_md))
+
+    class NetFailSite:
+        def simple_request(self, **params):
+            if params.get("list") == "allpages":
+                ns = params["apnamespace"]
+                titles = ["PageA", "PageB", "PageC"] if ns == "0" else []
+                return _FakeReq(
+                    lambda: {"query": {"allpages": [{"title": t} for t in titles]}}
+                )
+            if params.get("action") == "parse":
+                page = params["page"]
+
+                def do(page=page):
+                    if page == "PageB":
+                        raise exc_factory()
+                    return {
+                        "parse": {
+                            "text": f'<span class="new" title="Target_{page}（页面不存在）">x</span>',
+                            "categorieshtml": "",
+                        }
+                    }
+
+                return _FakeReq(do)
+            raise AssertionError(f"unexpected request {params}")
+
+    monkeypatch.setattr(rl.pywikibot, "Site", lambda *a, **kw: NetFailSite())
+
+    with pytest.raises(SystemExit) as exc:
+        rl.main()
+    assert exc.value.code == 1
+
+    assert out_json.read_text(encoding="utf-8") == '{"good": true}'
+    assert out_md.read_text(encoding="utf-8") == "GOOD MD"
+
+    partial_json = tmp_path / "logs" / "redlinks_audit.partial.json"
+    partial_md = tmp_path / "logs" / "redlinks_audit.partial.md"
+    data = json.loads(partial_json.read_text(encoding="utf-8"))
+    assert data["pages_attempted"] == 3
+    assert data["pages_scanned"] == 2
+    assert len(data["pages_failed"]) == 1
+    assert "PageB" in data["pages_failed"][0]
+    assert data["body_redlinks"] == {
+        "Target_PageA": ["PageA"],
+        "Target_PageC": ["PageC"],
+    }
+    assert "PageB" in partial_md.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("code_exc", [AttributeError, IndexError])
+def test_redlinks_code_bug_is_not_swallowed_as_page_failure(
+    tmp_path, monkeypatch, code_exc
+):
+    out_json = tmp_path / "redlinks_audit.json"
+    out_md = tmp_path / "redlinks_audit.md"
+    out_json.write_text('{"good": true}', encoding="utf-8")
+    out_md.write_text("GOOD MD", encoding="utf-8")
+    monkeypatch.setattr(rl, "OUT_JSON", str(out_json))
+    monkeypatch.setattr(rl, "OUT_MD", str(out_md))
+
+    class BugSite:
+        def simple_request(self, **params):
+            if params.get("list") == "allpages":
+                ns = params["apnamespace"]
+                titles = ["PageA"] if ns == "0" else []
+                return _FakeReq(
+                    lambda: {"query": {"allpages": [{"title": t} for t in titles]}}
+                )
+            return _FakeReq(lambda: (_ for _ in ()).throw(code_exc("code bug")))
+
+    monkeypatch.setattr(rl.pywikibot, "Site", lambda *a, **kw: BugSite())
+
+    with pytest.raises(code_exc, match="code bug"):
+        rl.main()
+    assert out_json.read_text(encoding="utf-8") == '{"good": true}'
+    assert out_md.read_text(encoding="utf-8") == "GOOD MD"
+    assert not (tmp_path / "redlinks_audit.partial.json").exists()
 
 
 # ── recheck_template_usage ───────────────────────────────────
@@ -815,6 +1010,42 @@ def test_complexity_max_depth_ignores_triple_braces():
     assert mod.max_depth("{{A|{{{p|}}}{{B}}}}") == 2
 
 
+def test_complexity_max_depth_sibling_after_nested_close():
+    mod = load_tool("template_complexity")
+    assert mod.max_depth("{{A|{{B|{{C|1}}}}}}{{D}}") == 3
+    assert mod.max_depth("{{A|{{B|{{C|1}}}}}}") == 3
+    assert mod.max_depth("{{A}} {{B}} {{C}}") == 1
+    assert mod.max_depth("{{{p|{{A}}}}}{{B}}") == 1
+    assert mod.max_depth("{{A|{{{p|{{B}}}}}}}{{C}}") == 2
+    assert mod.max_depth("plain text {{{p}}}") == 0
+
+
+def test_complexity_zero_nesting_wording_matches_depth_filter(
+    tmp_path, monkeypatch, wiki_stubs, capsys
+):
+    wiki_stubs["set_pages"](
+        {
+            10: {
+                "Template:Plain": "no template here",
+                "Template:One": "{{A}}",
+                "Template:Two": "{{A|{{B}}}}",
+                "Template:Three": "{{A|{{B|{{C}}}}}}",
+            }
+        }
+    )
+    mod = load_tool("template_complexity")
+    rows = mod.main(site=object(), out_path=tmp_path / "c.json")
+    assert {r["title"]: r["max_depth"] for r in rows} == {
+        "Template:Plain": 0,
+        "Template:One": 1,
+        "Template:Two": 2,
+        "Template:Three": 3,
+    }
+    out = capsys.readouterr().out
+    assert "零 parser function 且嵌套深度不超过 2 的简单模板数: 3" in out
+    assert "零嵌套" not in out
+
+
 def test_complexity_failure_preserves_existing_report(
     tmp_path, monkeypatch, wiki_stubs
 ):
@@ -827,6 +1058,63 @@ def test_complexity_failure_preserves_existing_report(
     with pytest.raises(ValueError):
         mod.main(site=object(), out_path=out)
     assert out.read_text(encoding="utf-8") == "[]"
+
+
+# ── scan_ringa_nested ────────────────────────────────────────
+
+
+def test_scan_ringa_nested_real_refs_aliases_and_masking(monkeypatch, capsys):
+    pages = {
+        "N1_plain_ref": "<ref>正文 {{Ringa|音}} 尾</ref>",
+        "N2_template_prefix": '<ref name="a">说明 {{Template:Ringa}} 尾</ref>',
+        "N3_space_after_open": "<ref>说明 {{ Ringa|1 }}</ref>",
+        "N4_param_ref": '<ref group="注">引用 {{ringa}} 和 {{Ringa2}}</ref>',
+        "R1_selfclose_then_ringa": '<ref name="a"/>前文 {{Ringa}} <ref name="b">普通注脚</ref>',
+        "R2_outside_ref": "<ref>普通脚注</ref> {{Template:Ringa}}",
+        "R3_other_tpl_in_ref": "<ref>引用 {{RingaX}} 而非 Ringa</ref> 正文 {{Ringa}}",
+        "C1_comment_ref_and_real_ringa": "<!-- <ref>{{Ringa}}</ref> --> 正文 {{Ringa}}",
+        "C2_nowiki_ref_and_real_ringa": "<nowiki><ref>{{Ringa}}</ref></nowiki>{{Ringa}}",
+        "C3_only_comment_ringa": "<!-- <ref>{{Ringa}}</ref> -->",
+        "C4_only_nowiki_ringa": "<nowiki>{{Ringa}}</nowiki>",
+        "C5_only_code_ringa": "<code><ref>{{Ringa}}</ref></code>",
+        "C6_other_title": "<ref>{{Ringa extra}}</ref>",
+    }
+
+    class FakeTpl:
+        def embeddedin(self, namespaces=0):
+            assert namespaces == 0
+            return [
+                types.SimpleNamespace(text=text, title=lambda t=t: t)
+                for t, text in pages.items()
+            ]
+
+    mod = load_module("scan_ringa_nested", "src/oneoff/scan_ringa_nested.py")
+    monkeypatch.setattr(mod.pywikibot, "Site", lambda *a, **kw: object())
+    monkeypatch.setattr(mod.pywikibot, "Page", lambda site, title: FakeTpl())
+    monkeypatch.setattr(sys, "argv", ["scan_ringa_nested.py"])
+
+    mod.main()
+    out = capsys.readouterr().out
+    head = out.split("\n未检出嵌套", 1)[0]
+    nested_titles = {line[4:] for line in head.splitlines() if line.startswith("  - ")}
+    expected_nested = {
+        "N1_plain_ref",
+        "N2_template_prefix",
+        "N3_space_after_open",
+        "N4_param_ref",
+    }
+    assert nested_titles == expected_nested
+    assert f"嵌套在 <ref> 内（脚注失效 + 引用错误）: {len(expected_nested)} 页" in out
+    expected_normal = {
+        "R1_selfclose_then_ringa",
+        "R2_outside_ref",
+        "R3_other_tpl_in_ref",
+        "C1_comment_ref_and_real_ringa",
+        "C2_nowiki_ref_and_real_ringa",
+    }
+    assert f"未检出嵌套: {len(expected_normal)} 页" in out
+    assert "C3_only_comment_ringa" not in out
+    assert "C4_only_nowiki_ringa" not in out
 
 
 # ── audit_wikipedia_links ────────────────────────────────────

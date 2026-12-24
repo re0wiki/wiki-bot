@@ -2,23 +2,33 @@
 
 import argparse
 import re
+import sys
+from pathlib import Path
 
 import pywikibot
+
+# 排除自闭合 <ref ... />，防止跨正文匹配到下一个 </ref>
+_REF = r"<ref\b(?:[^>\"']|\"[^\"]*\"|'[^']*')*?(?<!/)>(.*?)</ref\s*>"
+_RINGA = r"(?<!\{)\{\{\s*(?:(?:Template|模板)\s*:\s*)?Ringa\s*(?=[|}])"
 
 
 def main():
     argparse.ArgumentParser(description=__doc__).parse_args()
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from src.wiki_text import active_text
+
     site = pywikibot.Site("zh", "re0")
 
     tpl = pywikibot.Page(site, "Template:Ringa")
-    REF_RE = re.compile(r"<ref[^>]*>.*?</ref>", re.DOTALL)
 
+    ref = re.compile(_REF, re.IGNORECASE | re.DOTALL)
+    ringa = re.compile(_RINGA, re.IGNORECASE)
     nested, normal = [], []
     for p in tpl.embeddedin(namespaces=0):
-        text = p.text
-        if "{{Ringa" not in text:
+        text = active_text(p.text)
+        if not ringa.search(text):
             continue
-        in_ref = any("{{Ringa" in m.group(0) for m in REF_RE.finditer(text))
+        in_ref = any(ringa.search(m[1]) for m in ref.finditer(text))
         (nested if in_ref else normal).append(p.title())
 
     print(f"嵌套在 <ref> 内（脚注失效 + 引用错误）: {len(nested)} 页")

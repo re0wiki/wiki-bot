@@ -14,7 +14,7 @@ Scribunto 无免登记探测 API，源头改不掉；且 querypage API 封顶 10
 做法：内容命名空间（0/4/10/14）非重定向页逐页 action=parse&prop=text|categorieshtml，
 按红链目标聚合显示位置，正文红链与页脚分类红链分开统计。输出
 logs/redlinks_audit.json + logs/redlinks_audit.md。
-全量约 2800 次 parse 请求，~25 分钟；解析失败的页非零退出并重跑即可。
+全量约 2800 次 parse 请求，~25 分钟；解析或单页网络传输失败的页非零退出并重跑即可。
 部分页面解析失败时，不覆盖既有完整报告 OUT_JSON/OUT_MD，改写同目录
 *.partial.json / *.partial.md 并退出码 1。
 
@@ -35,6 +35,7 @@ if __package__ in (None, ""):
     if _root not in sys.path:
         sys.path.insert(0, _root)
 
+import requests
 from tqdm import tqdm
 
 import pywikibot
@@ -171,6 +172,8 @@ def main():
             footer_targets = red_targets(_html_text(parsed["categorieshtml"]))
         except (
             pywikibot.exceptions.Error,
+            OSError,
+            requests.exceptions.RequestException,
             KeyError,
             TypeError,
             ValueError,
