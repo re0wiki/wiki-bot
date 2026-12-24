@@ -13,7 +13,11 @@ version: 1.0.0
 ## 定制行为清单
 
 - 全库 `import re` → `import regex as re`（setup.py 除外）+ requirements.txt 加 regex：译名合并 alternation（1000+ 分支）靠 regex 的 trie 优化（stdlib re 逐位置顺序试探，167KB 页 8.9s → 0.03s）。regex 默认 VERSION0 与 re 行为对齐。
-- `replace.py`：`generate_summary` 支持 callable 替换的 `take_summary_pairs()` 协议——回读本页实际命中的（原文，目标）对并清空；合并 alternation 的编辑摘要打印真实转换（如 `-艾米莉亚 +爱蜜莉雅`）而非整条 pattern。
+- `replace.py`：`generate_summary` 用 callable 的 `take_summary_pairs()` 回读本页实际命中的（原文，目标）对并清空，摘要打印真实转换而非整条 pattern。每页开始替换前丢弃上一页因交互拒绝或无净改动遗留的命中，同一页多轮替换之间不清空。
+- `bot.py`：`handle_args(init_site=False)` 只解析全局参数，不隐式构造默认 Site；自定义脚本通过 `src/wiki_cli.py` 先校验目标和脚本参数。默认行为不变。入口测试见 `tests/test_wiki_cli.py`。
+- `scripts/redirect.py`：`br -delete -always` 必须能自动删除真正失效的重定向，也必须能沿多跳移动记录修复到有效同命名空间目标。复核目标、源页与修订；修复带基线，失败不转删除，遇环或跨命名空间不删。见 `tests/test_fork_redirect.py`。
+- `scripts/interwiki.py`：预建断点目录，逐行保存待处理标题，`-restore:all` 识别带数字的家族名；异常或中断必须保留断点（包括恢复时尚未读完的部分）并向外传播，只有正式成功才清理已恢复的文件，模拟不改断点。与逐页编辑摘要一起用 `tests/test_fork_maintenance.py` 验证。
+- `site/_apisite.py`：`movepage` 以页面的规范标题判同名、提交目标（不能按 `Namespace` 真值拼接，主空间对象也为真）。`missingtitle`、`titleblacklist-forbidden` 分别映射到源页 `NoPageError` 和目标页 `TitleblacklistError`，使 `re0_move` 区分单页失败和站点故障。见 `tests/test_move.py`。
 - `textlib.py`：`replaceExcept` 的快速路径（marker 为空且不 allowoverlap）合并排序异常区间，编辑后随 delta 平移，避免逐候选全文重扫。快慢路径都要拒绝与任一非空保护区部分重叠的匹配，即使起点在保护区外；跳过时不调用替换函数、不占 count。行为锚点测试在主仓 `tests/test_fork_replaceexcept.py`。
 - `textlib.py` + `fixes.py`：新增 `keep` 标签 = `<!--as-is-->...<!--/as-is-->` 注释对，textlib 加 regex，HTML/syntax/isbn/specialpages fixes 的 exceptions 里加 `keep` —— wiki 上可以用这对注释保护内容不被启用了 `keep` 的规则修改。注释零渲染、可行内使用，行内内容整词包裹即可（如 `<!--as-is-->精灵<!--/as-is-->`）。标记不配平时该区域失去保护（静默失效，扫描时可查配平）。
 - `fixes.py`：HTML fix 把 `<br>` 归一到不闭合形式（MediaWiki 渲染等价，不闭合是本 wiki 惯例）。

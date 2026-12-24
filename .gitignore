@@ -11,6 +11,7 @@ logs/
 scratch/
 *apicache*
 autonomous_problems.dat
+/data/interwiki-dumps/
 throttle.ctrl
 pywikibot*.lwp
 
