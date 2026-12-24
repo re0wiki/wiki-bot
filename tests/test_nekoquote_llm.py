@@ -8,10 +8,16 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+import requests
+import requests.adapters
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
+sys.path.insert(0, str(Path(__file__).parent))
+from test_nekoquote_pull_wiki import OCT_TITLE, TID, TID2, make_world
+
 import src.nekoquote as pkg
-from src.nekoquote import build, llm
+from src.nekoquote import build, deploy, llm, translate, verify_rt
+from src.nekoquote import state as nq_state
 
 
 class FakeResponse:
@@ -44,8 +50,6 @@ def _isolate_llm_log(tmp_path, monkeypatch):
     monkeypatch.setattr(
         llm, "KEYS_FILE", tmp_path / "missing-secrets.json", raising=False
     )
-    if hasattr(llm, "set_request_budget"):
-        monkeypatch.setattr(llm, "_ACTIVE_BUDGET", None, raising=False)
 
 
 class DiagnosticResponse:
@@ -139,7 +143,7 @@ def test_kimi_length_at_cap_does_not_retry(monkeypatch):
     monkeypatch.setattr(llm, "get_config", _config)
     calls = []
 
-    def post(url, headers, json, timeout):
+    def post(url, headers, json, timeout, **kwargs):
         calls.append(json["max_tokens"])
         return FakeResponse("", "length")
 
@@ -154,7 +158,7 @@ def test_length_does_not_escalate_token_limit(monkeypatch):
     monkeypatch.setattr(llm, "get_config", _config)
     calls = []
 
-    def post(url, headers, json, timeout):
+    def post(url, headers, json, timeout, **kwargs):
         calls.append(json["max_tokens"])
         return FakeResponse("", "length")
 
@@ -171,6 +175,7 @@ def test_run_batch_splits_length_errors(monkeypatch, tmp_path):
     monkeypatch.setattr(pkg, "DATA", tmp_path)
     monkeypatch.setattr(llm, "get_config", _config)
     monkeypatch.setattr(build, "base_status_ids", lambda data: set(), raising=False)
+    monkeypatch.delitem(sys.modules, "src.nekoquote.translate", raising=False)
     ns = runpy.run_module("src.nekoquote.translate")
     run_batch = ns["run_batch"]
     calls = []
@@ -723,3 +728,393 @@ def test_baseline_ids_use_contract_base_status_ids(monkeypatch, tmp_path):
     done = json.loads((tmp_path / "zh.json").read_text(encoding="utf-8"))
     assert tid_base not in done
     assert done[tid_mentioned]["zh"] == f"译:{tw[tid_mentioned]['text']}"
+
+
+def _offline_session(monkeypatch):
+    monkeypatch.setattr(requests.sessions.Session, "trust_env", False, raising=False)
+    monkeypatch.setattr(requests.sessions, "get_netrc_auth", lambda *a: None)
+
+
+def _adapter_response(req, message, *, status=200, headers=None, finish="stop"):
+    r = requests.Response()
+    r.request = req
+    r.url = req.url
+    r._content_consumed = True
+    r.status_code = status
+    r.headers["Content-Type"] = "application/json"
+    for k, v in (headers or {}).items():
+        r.headers[k] = v
+    payload = {"choices": [{"finish_reason": finish, "message": message}]}
+    r._content = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return r
+
+
+_LLM_PY = Path(llm.__file__).resolve()
+
+
+@pytest.mark.parametrize(
+    "argv_tail", [["--help"], ["--unknown-option"], ["--self"], []]
+)
+def test_llm_cli_help_unknown_and_no_args_never_touch_service(monkeypatch, argv_tail):
+    class Reached(Exception):
+        pass
+
+    calls = []
+    watched = {
+        "get_config",
+        "_log_event",
+        "translate_ja2zh",
+        "chat",
+        "_chat_openai",
+    }
+
+    def trace(frame, event, arg):
+        if (
+            event == "call"
+            and Path(frame.f_code.co_filename).resolve() == _LLM_PY
+            and frame.f_code.co_name in watched
+        ):
+            calls.append(frame.f_code.co_name)
+            raise Reached(frame.f_code.co_name)
+
+    def no_http(self, req, **kwargs):
+        raise AssertionError("CLI 入口未授权发出 HTTP 请求")
+
+    monkeypatch.setattr(sys, "argv", ["llm", *argv_tail])
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", no_http)
+    code = None
+    monkeypatch.delitem(sys.modules, "src.nekoquote.llm", raising=False)
+    sys.setprofile(trace)
+    try:
+        runpy.run_module("src.nekoquote.llm", run_name="__main__")
+    except Reached as exc:
+        pytest.fail(f"未授权 CLI 入口调用了 {exc}")
+    except SystemExit as exc:
+        code = exc.code
+    finally:
+        sys.setprofile(None)
+    assert code == (2 if argv_tail and argv_tail != ["--help"] else 0)
+    assert calls == []
+
+
+def test_llm_cli_explicit_self_test_reaches_model(monkeypatch):
+    class Reached(Exception):
+        pass
+
+    calls = []
+
+    def trace(frame, event, arg):
+        if (
+            event == "call"
+            and Path(frame.f_code.co_filename).resolve() == _LLM_PY
+            and frame.f_code.co_name in ("get_config", "_chat_openai")
+        ):
+            calls.append(frame.f_code.co_name)
+            raise Reached
+
+    monkeypatch.setattr(sys, "argv", ["llm", "--self-test"])
+    monkeypatch.delitem(sys.modules, "src.nekoquote.llm", raising=False)
+    sys.setprofile(trace)
+    try:
+        with pytest.raises(Reached):
+            runpy.run_module("src.nekoquote.llm", run_name="__main__")
+    finally:
+        sys.setprofile(None)
+    assert calls and calls[0] in ("get_config", "_chat_openai")
+
+
+def test_redirect_does_not_bypass_http_budget(monkeypatch):
+    monkeypatch.setattr(llm, "get_config", _config)
+    monkeypatch.setattr(llm.time, "sleep", lambda _: None)
+    _offline_session(monkeypatch)
+
+    attempts = []
+
+    def send_redirect(self, req, **kwargs):
+        attempts.append((req.method, req.url))
+        if len(attempts) == 1:
+            return _adapter_response(
+                req,
+                {},
+                status=307,
+                headers={"Location": "https://example.invalid/routed"},
+            )
+        return _adapter_response(req, {"content": "跳转后译文"})
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send_redirect)
+    budget = llm.RequestBudget(1)
+    with pytest.raises(RuntimeError, match="307"):
+        llm.chat("原文", provider="kimi", budget=budget)
+    assert attempts == [("POST", "https://example.invalid/chat/completions")]
+    assert budget.used == 1
+
+    # 不跳转正例：适配器一次 POST，预算计 1，正常译文可用；下一次预算耗尽不发请求
+    plain_attempts = []
+
+    def send_ok(self, req, **kwargs):
+        plain_attempts.append(req.url)
+        return _adapter_response(req, {"content": "正常译文"})
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send_ok)
+    budget2 = llm.RequestBudget(1)
+    assert llm.chat("原文", provider="kimi", budget=budget2) == "正常译文"
+    assert len(plain_attempts) == 1 and budget2.used == 1
+    with pytest.raises(llm.BudgetExceededError):
+        llm.chat("原文", provider="kimi", budget=budget2)
+    assert len(plain_attempts) == 1
+
+
+def test_same_question_text_quarantine_rechecked_across_splits_and_restart(
+    monkeypatch, tmp_path
+):
+    t0, t1, q1, q2 = _tids(4)
+    tw = {
+        t0: {"text": "", "author": "nezumiironyanko", "reply_to": q1},
+        t1: {"text": "", "author": "nezumiironyanko", "reply_to": q2},
+        q1: {"text": "@a 原始提问", "author": "reader1"},
+        q2: {"text": "@b 原始提问", "author": "reader2"},
+    }
+    _setup_translate(monkeypatch, tmp_path, tw, zh={}, base_ids=set())
+    monkeypatch.setattr(translate, "DATA", tmp_path)
+    monkeypatch.setattr(
+        translate,
+        "get_config",
+        lambda provider="kimi": ("https://example.invalid", "key", "k3.1-pro"),
+    )
+
+    calls = []
+
+    def fake_chat(prompt, **kwargs):
+        blocked_file = tmp_path / "zh_blocked.json"
+        blocked = (
+            json.loads(blocked_file.read_text(encoding="utf-8"))
+            if blocked_file.exists()
+            else []
+        )
+        blocked_texts = {e["text"] for e in blocked}
+        texts = [t for _, t in re.findall(r"(?m)^(\d+)\t(.*)$", prompt)]
+        calls.append((texts, blocked_texts))
+        raise llm.ContentFilterError("content_filter")
+
+    monkeypatch.setattr(translate, "chat", fake_chat)
+    translate._run_translation()
+
+    # 首次同批触线 + 左半单条触线落盘后，右半同文不得再交给 chat
+    assert len(calls) == 2
+    for texts, already_blocked in calls:
+        assert not (set(texts) & already_blocked)
+
+    blocked_after_first = json.loads(
+        (tmp_path / "zh_blocked.json").read_text(encoding="utf-8")
+    )
+    assert any(
+        e["field"] == "qzh" and e["text"] == "原始提问" for e in blocked_after_first
+    )
+    done = json.loads((tmp_path / "zh.json").read_text(encoding="utf-8"))
+    assert not done.get(q1, {}).get("qzh") and not done.get(q2, {}).get("qzh")
+
+    # 重启后再跑：隔离文本零重发、隔离清单不重复增长
+    def forbidden_chat(*args, **kwargs):
+        raise AssertionError("重启后已隔离提问不得重发")
+
+    monkeypatch.setattr(translate, "chat", forbidden_chat)
+    translate._run_translation()
+    assert json.loads((tmp_path / "zh_blocked.json").read_text(encoding="utf-8")) == (
+        blocked_after_first
+    )
+
+
+def _make_world_with_adapter(monkeypatch, tmp_path, responder):
+    """以合成 HTTPAdapter.send 驱动真实解包、批量解析、落盘、构建、校验与内存部署。"""
+    data, _, wiki = make_world(monkeypatch, tmp_path, {}, {})
+    tw = {
+        TID: {"text": "甲原文", "author": "nezumiironyanko"},
+        TID2: {"text": "乙原文", "author": "nezumiironyanko"},
+    }
+    nq_state.write_json(data / "tweets.json", tw)
+    monkeypatch.setattr(translate, "DATA", data)
+    cfg = ("https://offline.invalid", "key", "fixture-model")
+    monkeypatch.setattr(llm, "get_config", lambda *a, **k: cfg)
+    monkeypatch.setattr(translate, "get_config", lambda *a, **k: cfg)
+    _offline_session(monkeypatch)
+
+    budgets = []
+    real_budget_cls = translate.RequestBudget
+
+    def make_budget(limit):
+        b = real_budget_cls(limit)
+        budgets.append(b)
+        return b
+
+    monkeypatch.setattr(translate, "RequestBudget", make_budget)
+
+    adapter_calls = []
+
+    def send(self, req, **kwargs):
+        body = json.loads(req.body.decode("utf-8"))
+        prompt = body["messages"][-1]["content"]
+        pairs = re.findall(r"(?m)^(\d+)\t(.*)$", prompt)
+        adapter_calls.append(pairs)
+        message, finish = responder(pairs, len(adapter_calls))
+        if isinstance(message, str):
+            message = {"content": message}
+        return _adapter_response(req, message, finish=finish)
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    return data, wiki, adapter_calls, budgets
+
+
+def _remote_fields_by_tid(wiki_text):
+    out = {}
+    for fields, _ in build.parse_table(wiki_text):
+        m = build.STATUS_RE.search(build.fget(fields, "src") or "")
+        if m:
+            out[m.group(1)] = fields
+    return out
+
+
+def _deploy_and_verify(data, wiki):
+    build.main(data)
+    assert verify_rt.main(data) == 0
+    assert deploy.main() == 0
+    return _remote_fields_by_tid(wiki[OCT_TITLE])
+
+
+def test_pipeline_accepts_unique_ids_and_deploys_correct_fields_and_credit(
+    monkeypatch, tmp_path
+):
+    def responder(pairs, n):
+        return "0\t译甲\n1\t译乙", "stop"
+
+    data, wiki, adapter_calls, budgets = _make_world_with_adapter(
+        monkeypatch, tmp_path, responder
+    )
+    translate._run_translation()
+    assert len(adapter_calls) == 1 and budgets[0].used == 1
+
+    saved = json.loads((data / "zh.json").read_text(encoding="utf-8"))
+    assert saved[TID] == {"zh": "译甲", "provider": "kimi", "model": "fixture-model"}
+    assert saved[TID2] == {"zh": "译乙", "provider": "kimi", "model": "fixture-model"}
+
+    remote = _deploy_and_verify(data, wiki)
+    assert build.fget(remote[TID], "t") == "译甲"
+    assert "译甲" not in (build.fget(remote[TID], "src") or "")
+    assert (build.fget(remote[TID], "src") or "").endswith(" · 译：Kimi fixture-model")
+    assert build.fget(remote[TID2], "t") == "译乙"
+    assert (build.fget(remote[TID2], "src") or "").endswith(" · 译：Kimi fixture-model")
+
+
+@pytest.mark.parametrize(
+    ("content", "forbidden"),
+    [
+        ("0\t译甲\n1\t译乙\n0\t冲突行", ["译甲", "译乙", "冲突行"]),
+        ("0\t译甲\n5\t越界行", ["越界行"]),
+        ("0\t译甲\n以下是翻译说明", ["以下是翻译说明"]),
+    ],
+)
+def test_pipeline_rejects_structural_errors_without_paid_retry_or_partial_write(
+    monkeypatch, tmp_path, content, forbidden
+):
+    def responder(pairs, n):
+        return content, "stop"
+
+    data, wiki, adapter_calls, budgets = _make_world_with_adapter(
+        monkeypatch, tmp_path, responder
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        translate._run_translation()
+    assert exc_info.value.code
+
+    # 结构错误不得触发缺项补试、二分拆分等新付费请求
+    assert len(adapter_calls) == 1
+    assert budgets[0].used == 1
+    saved = json.loads((data / "zh.json").read_text(encoding="utf-8"))
+    assert "zh" not in saved.get(TID, {}) and "zh" not in saved.get(TID2, {})
+
+    remote = _deploy_and_verify(data, wiki)
+    assert build.fget(remote[TID], "t") is None
+    assert build.fget(remote[TID2], "t") is None
+    assert " · 译：" not in (build.fget(remote[TID], "src") or "")
+    assert " · 译：" not in (build.fget(remote[TID2], "src") or "")
+    for text in forbidden:
+        assert text not in wiki[OCT_TITLE]
+
+
+def test_structural_error_keeps_confirmed_prior_batch_checkpoint(monkeypatch, tmp_path):
+    def responder(pairs, n):
+        if n == 1:
+            return "0\t译甲", "stop"
+        return "0\t乙译\n0\t乙冲突", "stop"
+
+    data, wiki, adapter_calls, budgets = _make_world_with_adapter(
+        monkeypatch, tmp_path, responder
+    )
+    monkeypatch.setattr(translate, "BATCH", 1)
+    with pytest.raises(SystemExit) as exc_info:
+        translate._run_translation()
+    assert exc_info.value.code
+    assert len(adapter_calls) == 2 and budgets[0].used == 2
+
+    saved = json.loads((data / "zh.json").read_text(encoding="utf-8"))
+    assert saved[TID] == {"zh": "译甲", "provider": "kimi", "model": "fixture-model"}
+    assert "zh" not in saved.get(TID2, {})
+
+    remote = _deploy_and_verify(data, wiki)
+    assert build.fget(remote[TID], "t") == "译甲"
+    assert (build.fget(remote[TID], "src") or "").endswith(" · 译：Kimi fixture-model")
+    assert build.fget(remote[TID2], "t") is None
+    assert "乙译" not in wiki[OCT_TITLE] and "乙冲突" not in wiki[OCT_TITLE]
+
+
+def test_pipeline_rejects_reasoning_fallback_when_content_empty(monkeypatch, tmp_path):
+    def responder(pairs, n):
+        return (
+            {
+                "content": "",
+                "reasoning_content": "</final>0\t非正文甲\n1\t非正文乙",
+            },
+            "stop",
+        )
+
+    data, wiki, adapter_calls, budgets = _make_world_with_adapter(
+        monkeypatch, tmp_path, responder
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        translate._run_translation()
+    assert exc_info.value.code
+    assert len(adapter_calls) == 1 and budgets[0].used == 1
+    saved = json.loads((data / "zh.json").read_text(encoding="utf-8"))
+    assert "zh" not in saved.get(TID, {}) and "zh" not in saved.get(TID2, {})
+
+    remote = _deploy_and_verify(data, wiki)
+    assert build.fget(remote[TID], "t") is None
+    assert build.fget(remote[TID2], "t") is None
+    assert "非正文甲" not in wiki[OCT_TITLE] and "非正文乙" not in wiki[OCT_TITLE]
+
+
+def test_normal_missing_item_retries_only_missing_subset_then_restarts_clean(
+    monkeypatch, tmp_path
+):
+    def responder(pairs, n):
+        if n == 1:
+            assert [t for _, t in pairs] == ["甲原文", "乙原文"]
+            return "0\t译甲", "stop"
+        return "0\t译乙", "stop"
+
+    data, wiki, adapter_calls, budgets = _make_world_with_adapter(
+        monkeypatch, tmp_path, responder
+    )
+    translate._run_translation()
+    assert len(adapter_calls) == 2 and budgets[0].used == 2
+    # 第二次请求只含缺失的第 2 条（子批内编号重排为 0）
+    assert adapter_calls[1] == [("0", "乙原文")]
+
+    saved = json.loads((data / "zh.json").read_text(encoding="utf-8"))
+    assert saved[TID]["zh"] == "译甲" and saved[TID2]["zh"] == "译乙"
+    _deploy_and_verify(data, wiki)
+    assert build.fget(_remote_fields_by_tid(wiki[OCT_TITLE])[TID], "t") == "译甲"
+    assert build.fget(_remote_fields_by_tid(wiki[OCT_TITLE])[TID2], "t") == "译乙"
+
+    # 重启后两条均已确认，零新增付费请求
+    translate._run_translation()
+    assert len(adapter_calls) == 2

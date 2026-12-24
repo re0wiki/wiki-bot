@@ -17,7 +17,7 @@ from itertools import batched
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[2]))
-from src.nekoquote import DATA, build, llm
+from src.nekoquote import DATA, build
 from src.nekoquote.build import is_valid_tweet_month
 from src.nekoquote.llm import (
     SYSTEM_PROMPT,
@@ -46,42 +46,92 @@ def batch_prompt(items, prompt_prefix):
     )
 
 
+class BatchStructureError(ValueError):
+    """模型响应含越界编号、冲突重复编号或非正文行：先验后写，不自动重试。"""
+
+
 def parse_batch_output(out, items):
-    """解析编号<TAB>译文，忽略越界、空译文与不完整行。"""
+    """解析并校验「编号<TAB>译文」，只接纳完整合法的响应行集合。
+
+    - 缺项：未返回的合法索引不在结果 dict 中，由调用方按 MISSING_RETRIES 补试；
+    - 越界（编号不在 [0, len(items))）、冲突（同编号不同译文）与非正文行
+      （非「编号<TAB>非空译文」的输出行）抛 BatchStructureError，不返回部分结果。
+    """
     res = {}
-    for line in (out or "").splitlines():
-        m = re.match(r"^(\d+)\t(.+)$", line.strip())
-        if m and int(m.group(1)) < len(items):
-            zh = m.group(2).strip()
-            if zh:
-                res[int(m.group(1))] = zh
+    out_of_range, conflicts = set(), set()
+    non_content = 0
+    for raw_line in (out or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = re.match(r"^(-?\d+)\t(.*)$", line)
+        if not m or not m.group(2).strip():
+            non_content += 1
+            continue
+        idx = int(m.group(1))
+        if idx < 0 or idx >= len(items):
+            out_of_range.add(idx)
+            continue
+        zh = m.group(2).strip()
+        if idx in res and res[idx] != zh:
+            conflicts.add(idx)
+            continue
+        res[idx] = zh
+    problems = []
+    if out_of_range:
+        problems.append(f"越界编号 {sorted(out_of_range)}")
+    if conflicts:
+        problems.append(f"冲突编号 {sorted(conflicts)}")
+    if non_content:
+        problems.append(f"非正文行 {non_content} 行")
+    if problems:
+        raise BatchStructureError("；".join(problems))
     return res
 
 
-def _split_and_solve(items, prompt_prefix, label, budget, on_blocked, on_result):
+def _split_and_solve(
+    items, prompt_prefix, label, budget, on_blocked, on_result, is_blocked=None
+):
     half = len(items) // 2
     print(f"  {label}二分（{len(items)}→{half}+{len(items) - half}）", flush=True)
-    left = _solve_batch(items[:half], prompt_prefix, budget, on_blocked, on_result)
-    right = _solve_batch(items[half:], prompt_prefix, budget, on_blocked, on_result)
+    left = _solve_batch(
+        items[:half], prompt_prefix, budget, on_blocked, on_result, is_blocked
+    )
+    right = _solve_batch(
+        items[half:], prompt_prefix, budget, on_blocked, on_result, is_blocked
+    )
     return {**left, **right}
 
 
-def _isolate_filter(items, prompt_prefix, budget, on_blocked, on_result):
+def _isolate_filter(
+    items, prompt_prefix, budget, on_blocked, on_result, is_blocked=None
+):
     """content_filter 二分隔离；单条触线记录并立即持久化，绝不重发其原文。"""
     if len(items) == 1:
         print("  !! 单条触发内容过滤，已隔离", flush=True)
         if on_blocked is not None:
             on_blocked(items[0][0], items[0][1])
         return {}
-    return _split_and_solve(items, prompt_prefix, "触线", budget, on_blocked, on_result)
+    return _split_and_solve(
+        items, prompt_prefix, "触线", budget, on_blocked, on_result, is_blocked
+    )
 
 
-def _solve_batch(items, prompt_prefix, budget, on_blocked, on_result):
+def _solve_batch(items, prompt_prefix, budget, on_blocked, on_result, is_blocked=None):
     if not items:
         return {}
     solved = {}
     pending = list(items)
     for _ in range(1 + MISSING_RETRIES):
+        # 每次付费调用前重查隔离文本：前序子批刚落盘的同文隔离对后续递归同样生效。
+        # 被跳过的 ID 补记隔离处置（不重发原文），也不计入缺项重试。
+        if is_blocked is not None:
+            skipped = [(k, t) for k, t in pending if is_blocked(t)]
+            if skipped:
+                pending = [(k, t) for k, t in pending if not is_blocked(t)]
+                if on_blocked is not None:
+                    for k, t in skipped:
+                        on_blocked(k, t)
         if not pending:
             break
         try:
@@ -92,6 +142,7 @@ def _solve_batch(items, prompt_prefix, budget, on_blocked, on_result):
                 max_tokens=32768,
                 timeout=1800,
                 provider="kimi",
+                budget=budget,
             )
             got = parse_batch_output(out, pending)
         except LengthError as e:
@@ -99,18 +150,31 @@ def _solve_batch(items, prompt_prefix, budget, on_blocked, on_result):
                 raise SystemExit(f"译文截断且无法拆分: {pending[0][0]}") from e
             solved.update(
                 _split_and_solve(
-                    pending, prompt_prefix, "截断", budget, on_blocked, on_result
+                    pending,
+                    prompt_prefix,
+                    "截断",
+                    budget,
+                    on_blocked,
+                    on_result,
+                    is_blocked,
                 )
             )
             pending = []
             break
+        except BatchStructureError as e:
+            # 结构错误（冲突/越界/非正文）不是缺项或截断，绝不自动转为付费重试
+            raise SystemExit(
+                f"模型响应结构错误，保留既有断点并停止（{len(pending)} 条）：{e}"
+            ) from e
         except BudgetExceededError as e:
             raise SystemExit(f"LLM HTTP 请求预算耗尽：{e}") from e
         except Exception as e:
             if not isinstance(e, ContentFilterError) and "content_filter" not in str(e):
                 raise SystemExit(f"批次翻译请求失败（{len(pending)} 条）：{e}") from e
             solved.update(
-                _isolate_filter(pending, prompt_prefix, budget, on_blocked, on_result)
+                _isolate_filter(
+                    pending, prompt_prefix, budget, on_blocked, on_result, is_blocked
+                )
             )
             pending = []
             break
@@ -124,16 +188,18 @@ def _solve_batch(items, prompt_prefix, budget, on_blocked, on_result):
     return {k: solved[k] for k, _ in items if k in solved}
 
 
-def run_batch(items, prompt_prefix, budget=None, on_blocked=None, on_result=None):
+def run_batch(
+    items, prompt_prefix, budget=None, on_blocked=None, on_result=None, is_blocked=None
+):
     """items: [(key, text)]；返回 {key: zh}。
 
     length 二分（单条仍截断非零 SystemExit）；content_filter 二分隔离（单条跳过）。
     所有拆分与缺项补试共享同一 budget（实际 HTTP 预算），禁止单条重置预算。
+    is_blocked(text) 在每次请求前重查文本是否已被隔离，已隔离项不再发出。
     """
     if budget is None:
         budget = RequestBudget(max(20, 20 * max(1, len(items))))
-    with llm.use_request_budget(budget):
-        return _solve_batch(items, prompt_prefix, budget, on_blocked, on_result)
+    return _solve_batch(items, prompt_prefix, budget, on_blocked, on_result, is_blocked)
 
 
 PROMPT_T = "把以下作者推文逐条翻译成简体中文（编号与推文一一对应，推内换行已折叠为空格，译文保持单条一段）。"
@@ -330,6 +396,7 @@ def _run_translation():
             budget=budget,
             on_blocked=cache.block_body,
             on_result=cache.record_bodies,
+            is_blocked=lambda text: ("zh", text) in cache.blocked_keys,
         )
         print(
             f"正文 {bi + 1}/{len(batches)} 批，{(time.time() - t0) / 60:.1f}min",
@@ -343,6 +410,7 @@ def _run_translation():
             budget=budget,
             on_blocked=cache.block_question,
             on_result=cache.record_questions,
+            is_blocked=lambda text: text in cache.blocked_questions,
         )
         print(f"提问 {bi + 1}/{len(qbatches)} 批", flush=True)
     print(
