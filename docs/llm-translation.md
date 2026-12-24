@@ -16,19 +16,19 @@ refresh（重建选页队列）→ prepare（选页、机械转换备料）→ a
 - **prepare**：先处理遗留工作文件，再从队列选页，拉取 en 源码与版本、zh 现文与版本，生成骨架和 `.cache/llm_translate/work/` 下的备料。**不是只读命令**：会移出重定向与已删除页（出队）、回写队列，并可能在正式条目上自动打标记（无 en 源或 en 仅标题骨架）。候选级单页失败会隔离该页并继续选其他页（见「单页隔离与重排」）。
 - 有候选时，脚本将完整骨架、zh 现文、译名线索和本文件的 agent 规则写到 stdout。正常执行不必重复读工作文件；输入缺段时核对工作文件和实际注入内容，不凭残缺输入发布。脚本未截短两份正文不代表调度器和模型一定能接收。2026-09-12 的 1648 页样本中，en 正文与 zh 现文合计约 p50 3k、p90 21k、p99 78k、最大 226k 字符。
 - **agent**：以骨架为基础产出整页新源码，裁决并登记表外专名。成稿写入 `work/<slug>.new.txt`，不写分类与同步标记。
-- **publish**：拒绝去除框架、分类、标记并遮蔽注释与 `nowiki` 等失效块后无正文的成稿（纯 HTML 注释不算正文；Quote、Infobox 等内容模板计为正文）；比对最新 zh 源码与 prepare 基线。`std_summary`（含积压统计）与执行模型核对、登录全部在最后一次基线复核之前完成；保存前再读一次最新 zh，确认仍存在、非重定向且 revid 与文本仍等于本次基线，然后以 `baserevid` 和 `nocreate=True` 保存。保存后从 wiki 独立回读最新正文与 revid（不信先前 `Page` 对象或仅看保存回执），核对文本、唯一标记与 revid 全部一致后，才把实际发布 revid 与回读文本 SHA-256 写进 meta 的 `published`；回读不一致则非零退出并保留全部 WIP 现场。
+- **publish**：仅允许未发布过的 WIP——meta 已有 `published` 一律拒绝再次 `publish`（即使线上已被人工回退成与 prepare 基线逐字相同的新修订）。成稿须通过去除框架、分类、标记并遮蔽注释与 `nowiki` 等失效块后的非空正文检查；最终定稿源码（`finalize_new_text` 产出）若为有效重定向行（按 `active_text` 遮蔽注释与 nowiki 后判断，注释内的 `#REDIRECT` 不算）也在保存前直接拒绝。这里保留直接发布契约：页首/语言链接尾块/内链/模板等结构白名单仍由 `done` 事后核验、失败后用 `republish` 修正，不在保存前按 `done` 全量收紧（尤其不强制要求 `.conv.txt` 骨架在场）。随后比对最新 zh 源码与 prepare 基线，`std_summary`（含积压统计）与执行模型核对、登录全部在最后一次基线复核之前完成；保存前再读一次最新 zh，确认仍存在、非重定向且 revid 与文本仍等于本次基线，然后以 `baserevid` 和 `nocreate=True` 保存。保存后从 wiki 独立回读最新正文与 revid（不信先前 `Page` 对象或仅看保存回执），核对文本、唯一标记与 revid 全部一致后，才把实际发布 revid 与回读文本 SHA-256 写进 meta 的 `published`；回读不一致则非零退出并保留全部 WIP 现场（报错提示核对后按情况 `done` 或 `requeue`，不引导直接重跑发布）。
 - **分类**：`split_categories` 分离独占一行的归类声明（含简繁命名空间、排序键），不把 `[[:Category:X]]`、注释或 nowiki 里的示例当作分类。嵌套或无法独立拆分的归类停止核对。备料保留完整 `.zh.txt`；首次发布和修正都丢弃成稿分类，按这份 zh 基线逐行重建分类段，仅将机翻待校对保留首条或缺时补一条。分类段放在标记和语言链接前。`re0_category` 另按映射更新受管行，不能恢复人工分类或新搬运待整理。
-- **republish**：done 失败后的受控修正入口。仅当 wiki 的 revid 与文本哈希仍等于 meta 记录的上次发布稿时，才走与 publish 相同的保存前最后复核、`baserevid` + `nocreate=True` 保存、独立回读确认并更新发布元数据；任何发布后漂移都中止。无发布元数据的 WIP 拒绝重发布，报错会指明 `done` 或 `requeue` + `prepare` 恢复路径。
+- **republish**：done 失败后的受控修正入口。仅当 wiki 的 revid 与文本哈希仍等于 meta 记录的上次发布稿时，才走与 publish 相同的保存前最后复核、`baserevid` + `nocreate=True` 保存、独立回读确认并更新发布元数据；任何发布后漂移都中止。线上已偏离 `meta.published`（含保存后、写入新 `published` 元数据前中断，或回读不一致未记新元数据）时，`republish` 必然不再匹配，报错会引导先保留现场并人工核对 wiki 最新修订，需放弃当前稿重备时运行 `requeue <slug>` 归档并按最新 zh 重排，而非反复重发。无发布元数据的 WIP 拒绝重发布，报错会指明 `done` 或 `requeue` + `prepare` 恢复路径。
 - **done**：对 wiki 只读——以 prepare 时的 zh 现文与骨架为基线做事后机械核验（摘要/标记/页首/语言链接尾块/内链/模板/分类，且已有 `published` 时还要求最新 revid 与正文哈希恰为已确认发布稿），通过才清场完成（并清除该页隔离记录）。脚本对 wiki 的内容写入统一走 publish/republish；skip/auto-skip 只做机械打标记，且共用同一套打标护栏（见「同步标记」）。
 - **requeue**：本地恢复/重排命令，**不写 wiki**。接受 slug 或准确页面标题：把该页 `work/<slug>.*` 活动文件全部移入 `work/archive/` 归档（不删除证据），清除 `work/_quarantine.json` 中的隔离记录，并在 `work/_requeue.json` 登记一次性强制重备。下一次 `prepare`/`daily` 对该页评估时绕过 `<!-- LLM: revid ... -->` 标记与当前 en revid 相等的「已同步」跳过判断，按最新 zh 基线重新备料；仅评估但未获选时保留请求，实际备料、打标、出队或重新隔离后清除。`recover` 是 `requeue` 的 CLI 别名。
 
 ## 机械转换层（prepare 的 en→zh 骨架生成）
 
-`convert_en_body` 把 en 正文离线转成 zh 半成品骨架，本地复刻 replace.py 的应用路径（fix 表规则不经 wiki、不碰沙盒）：
+`convert_en_body` 把 en 正文离线转成 zh 半成品骨架。`apply_fix` 复用 fix 表，按规则编译 `inside` 并应用 `inside-tags`，不改原表。`CosmeticChangesToolkit` 和跨语言例外使用独立的本地 `BaseSite`，不创建登录会话。站点信息按本地命名空间、语言和伪前缀处理，不代表线上扩展和魔术字的完整配置。
 
 1. `split_en_body` 剥离 en 分类行、明确的页首/页尾框架模板（Construction、Parent Tab、References 与 Navbox/Navigation 系；Quote、Infobox 等内容模板保留）、页尾语言链接和 `==Navigation==` 导航区（zh 系列导航由 Tab/* 承担）。框架模板按实际模板调用边界剥离而非整行贪心匹配：`{{Parent Tab}}{{Quote|…}}` 只剥 Parent Tab 调用，同行的 Quote 完整保留；纯模板行混有导航与内容模板时也只剥其中的框架调用；
 2. 模板名映射（`src/jobs/jobs.py` 的 `_template_replacements`，唯一事实源）；
-3. `cosmetic_changes` 本地复用（`CosmeticChangesToolkit` 以真实页名的惰性 Page 构造，不拉取内容）：标题等号内侧空格归一（`cleanUpSectionHeaders`，fix:heading 的前置）、列表空格、空段清理等，与循环任务同套件同语义（`ignore=METHOD`）；
+3. `cosmetic_changes` 本地复用（`CosmeticChangesToolkit` 以真实页名的 Page 构造于上述无网 `BaseSite` 上，不拉取内容）：标题等号内侧空格归一（`cleanUpSectionHeaders`，fix:heading 的前置）、列表空格、空段清理等，与循环任务同套件同语义（`ignore=METHOD`）；
 4. fix 表规则依次应用：para（参数名归一 + 多语言堆积拆分）→ heading（标题归一）→ date（日期 ISO 化）→ misc（间隔号/引号等）→ anti-ve（prose `<br>` 转段落；模板内受例外保护）；随后按 zh 标题前缀分派 heading_char/heading_term（`==History==` 章节名：角色页→经历、术语页→历史，wiki 侧由 fix 的 `-cat` 限定同一作用域）；
 5. 内链目标替换：resolve_links 映射（en 标题 → zh 同名页 → 按 API normalized 归一并跟随多跳重定向，循环目标列为未解析——与 fixing-redirects 同链路等效，此处离线单遍完成）把 `[[X]]` 改写为 `[[zh 最终目标|X]]`，显示文字留 agent 翻译；映射查找带首字母大小写回退（前置 cosmetic 的 cleanUpLinks 会把 `[[Meteor|meteor]]` 折叠成 `[[meteor]]`，映射键是 en 原标题大小写）；解析失败（en 有 zh 无）保留 en 原名并列进报告；
 6. **信息框字段级合并**（`merge_structure`）：zh 同名参数值含中文→ 保留 zh 行，英文残留/空值 → 用 en 转换值；zh 独有参数行（isbn_ko/painter/voice_zh_* 等）块尾保留；`parse_params` 对单行与多行统一按顶层 `|` 与模板收尾 `}}` 切分（粘在头/尾行的内联参数、位置参数如 `|1=` 同样解析），跳过嵌套 `{{…|…}}`、`[[…|…]]`、注释与 `<gallery>`/`<tabber>` 内的 `|` 并把续行留在所属参数内，因此单行×单行、单行 en×多行 zh、多行 en×单行 zh 三种组合都合并成**恰好一个**规范多行信息框，不产生重复块或游离参数行；zh 有 image_a/n/g/c 分媒介图库时丢弃 en 的单 image 参数；previous/next 与 character 的 name_ja_romaji（fix:para 删除对象）永不带回；zh 独有的整个信息框（en 无对应）整块前置保留。
@@ -69,7 +69,7 @@ en 源识别与打标护栏：
 - en 源链接取 `src.wiki_text.en_title(zh_text)`：只看有效源码中的首个 `[[en:…]]`，忽略 HTML 注释、`nowiki` 等失效块与 `[[:en:…]]` 内联链，剥掉 `#` 锚点、管道与首尾空白。含锚点链接请求的是裸标题而非带 `#` 的非法标题。
 - **只有 en 源查询传 `redirects="1"`**：zh 链到 en 重定向时跟随至最终目标页，正文与 `en_revid` 都取最终目标的版本，目标正文后续更新（或再次改名重定向）会改变 revid 从而触发追更复活。zh 读取不跟随重定向，遇到 `#REDIRECT`/`#重定向`（按遮蔽注释后的源码判断）出队或拒绝打标。en 跟随重定向后仍返回重定向源码的，作为单页数据异常隔离，不当骨架或正文处理。
 - **invalid 不打标**：API 返回 `invalid`/跨站条目，或页面非 `missing` 却缺修订/正文/revid 时，`get_page` 抛 `CandidatePageError`，绝不返回 `(None, None, None)` 伪装成「en 无源」，绝不写 `revid -` 标记。
-- `stamp_page`（skip 与 auto-skip 共用）必须显式接收决策时的 zh 基线 `base_revid`（及 `base_text`）：拒绝无基线调用；核对线上页面存在、非重定向、`revid` 与文本等于基线；登录后保存前再复核一次；以 `baserevid=base_revid, nocreate=True` 保存（已删页不会被重建成只有标记的空页）；保存后独立回读核对全文、唯一标记与 revid 一致才返回。auto-skip 遇到打标基线竞争变化时暂缓本轮（不打标、不更新冷度），下轮按最新基线重评。
+- `stamp_page`（skip 与 auto-skip 共用）必须显式接收决策时的 zh 基线 `base_revid`（及 `base_text`）：拒绝无基线调用；核对线上页面存在、非重定向、`revid` 与文本等于基线；登录后保存前再复核一次；以 `baserevid=base_revid, nocreate=True` 保存（已删页不会被重建成只有标记的空页）；保存后独立回读核对全文、唯一标记与 revid 一致才返回。auto-skip 遇到打标基线竞争变化（`StampBaselineError`）时暂缓本轮（不打标、不更新冷度），下轮按最新基线重评；无 en 源的 auto-skip 在打标成功（或本就挂有 `revid -` 标记无需重写）后才消费一次性强制 `requeue` 请求，`StampBaselineError` 暂缓时保留该请求。
 
 prepare 的 walk 逐页读 zh 源码解析标记（源码本来必读）：
 
@@ -80,15 +80,16 @@ prepare 的 walk 逐页读 zh 源码解析标记（源码本来必读）：
 
 1. 未发布（无 `published`）WIP 页面已删除、版本仍是备料基线、最新编辑来自其他账号或为无管线摘要的非管线 bot 编辑：清除旧备料。这不代表有人复核过译文，也不保证本次重新选中该页。
 2. 本账号的管线编辑：用 `PIPELINE_SUMMARY` 识别稳定前缀和历史格式。摘要与唯一同步标记都必须匹配备料 en 版本；内容发布还须通过 `verify_edit`。只打标记的 skip 不算翻译。核验失败保留现场。
-3. **发布后异常 WIP 单页隔离**：凡 meta 已有 `published` 记录而线上页面被删、出现其他账号编辑、同账号非管线摘要编辑、与已确认发布稿不符的修订/正文或 `verify_edit` 未通过，不全局退出也不删现场——把该标题与原因写入 `work/_quarantine.json` 隔离，保留全部 WIP 文件，继续处理其余 WIP 与队列候选，退出码正常。后续 `prepare`/`daily` 在 `resolve_wip` 与 walk 中跳过隔离标题并打印 `requeue <slug>` 恢复提示。已隔离页面若人工修好，可直接 `done`（通过核验即清场并解除隔离）或在基线仍匹配时 `republish` 后 `done`；若要放弃当前稿按最新 zh 重备，运行 `requeue <slug>`（归档旧 WIP、清隔离、下次 `prepare` 绕过旧标记）。
+3. **发布后异常 WIP 单页隔离**：凡 meta 已有 `published` 记录而线上页面被删、出现其他账号编辑、同账号非管线摘要编辑、与已确认发布稿不符的修订/正文或 `verify_edit` 未通过，不全局退出也不删现场——把该标题与原因写入 `work/_quarantine.json` 隔离，保留全部 WIP 文件，继续处理其余 WIP 与队列候选，退出码正常。后续 `prepare`/`daily` 在 `resolve_wip` 与 walk 中跳过隔离标题并打印恢复提示。只有线上仍等于 `meta.published` 且通过 `verify_edit` 时 `done` 才能清场并解除隔离（未漂移内容修正才可 `republish` 后 `done`）；线上已偏离 `meta.published`（此时 `republish` 必拒）或需放弃当前稿按最新 zh 重备时，人工核对线上后运行 `requeue <slug>`（归档旧 WIP、清隔离、下次 `prepare` 绕过旧标记）。
 4. 写入和记录 `published` 之间也可能中断。未记录 `published` 但有管线摘要、且摘要或标记不符或 `verify_edit` 失败的 WIP 同样隔离，不能判成功。备料和归档不得覆盖相同 slug 下其他标题的现场。
+5. **WIP 基线文件缺失单页隔离**：`resolve_wip` 需要调用 `verify_edit` 核验时，若该 slug 的 `.zh.txt` 或 `.conv.txt` 缺失，`done` 会报错，自动收尾只把该页按原因记入隔离并保留其余现场，继续处理后续 WIP 与队列候选，不让单页缺文件中断整轮 `prepare`。
 
 ### 单页隔离与重排
 
 区分**单页不可自动处理**与**系统性故障**：
 
-- **单页失败隔离**：候选评估（`evaluate_candidate`）或备料（`write_work_files`）抛 `CandidatePageError`（含分类非独立整行的 `CategoryLayoutError`、`get_page` 的 invalid/缺修订数据、en 重定向异常、`noun_clues` 页面级线索错误——不含其网络/HTTP 传输异常）时，`prepare` 把标题、原因、阶段与时间记入 `work/_quarantine.json`，保留既有现场，不给该页打同步标记，继续评估后续候选；随后 `write_work_files` 或其余候选仍可正常产出备料与完整 agent 规则 stdout，`prepare`/`daily` 正常退出。隔离项保留在 `queue.json` 中但后续 walk 跳过，不会每轮反复首选重试，也不会因每周 refresh 重建队列而自动丢隔离。线索失败不会留下半成品 `.meta.json`（备料全部在内存算完才写文件，`.meta.json` 最后原子写入）。`status` 额外列出隔离与待重排标题。
-- **系统性错误仍非零传播**：`queue.json` 读写/格式错误、`get_json` 的 HTTP 429/5xx 长退避与网络/MediaWiki 错误等传输异常、`agent_rules` 小节缺失或为空（在选页 walk 前预检）、`pywikibot` 登录/配置错误、断言与代码异常均不被候选隔离捕获，`daily` 保持非零失败（队列刷新失败降级规则不变）。
+- **单页失败隔离**：候选评估（`evaluate_candidate`）或备料（`write_work_files`）抛 `CandidatePageError`（含分类非独立整行的 `CategoryLayoutError`、`get_page` 的 invalid/缺修订数据、en 重定向异常、`noun_clues` 显式抛出的 `CandidatePageError` 单页线索错误）时，`prepare` 把标题、原因、阶段与时间记入 `work/_quarantine.json`，保留既有现场，不给该页打同步标记，继续评估后续候选；随后 `write_work_files` 或其余候选仍可正常产出备料与完整 agent 规则 stdout，`prepare`/`daily` 正常退出。隔离项保留在 `queue.json` 中但后续 walk 跳过，不会每轮反复首选重试，也不会因每周 refresh 重建队列而自动丢隔离。线索失败不会留下半成品 `.meta.json`（备料全部在内存算完才写文件，`.meta.json` 最后原子写入）。`status` 额外列出隔离与待重排标题。
+- **系统性错误仍非零传播**：`queue.json` 读写/格式错误、`get_json` 的 HTTP 429/5xx 长退避、网络 `requests` 异常以及 HTTP 200 但响应含 `error` 的 MediaWiki API 错误（`get_json` 抛出的 `RuntimeError`）、`agent_rules` 小节缺失或为空（在选页 walk 前预检）、`pywikibot` 登录/配置错误、断言（`AssertionError`）与代码异常均不被候选隔离捕获（`noun_clues` 不再做宽泛异常包装），`daily` 保持非零失败（队列刷新失败降级规则不变）。
 - **`requeue <slug|标题>`**：见「职责划分」。只动本地状态、不写 wiki，解决「旧 WIP 已带当前 en revid 标记，直接移走 meta 后 `prepare` 又因标记匹配跳过」的死结。
 
 ## agent 规则（prepare 注入）

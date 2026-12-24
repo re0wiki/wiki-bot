@@ -602,7 +602,7 @@ def resolve_links(body):
 # 结构转换不靠 LLM 注意力。划分标准见 AGENTS.md「新增自动化」节。
 
 _UF = None  # user-fixes.py 模块（lazy）
-_SITE = None  # zh site 对象（lazy，仅供 interwiki 例外正则取 family 语言列表）
+_SITE = None  # 离线 zh BaseSite（lazy，仅供本地 cosmetic 与 interwiki 例外正则）
 
 
 def _uf():
@@ -621,22 +621,93 @@ def _uf():
 
 
 def _zh_site():
+    """无网 zh BaseSite：注入本地命名空间与基础 siteinfo 元数据，不构造 APISite、不登录。
+
+    CosmeticChangesToolkit 与 replace.py 例外正则只用本地 namespace 名称、语言代码、
+    linktrail/magicwords 与 articlepath；interwiki 相关判断只按本地前缀表解析。
+    family.interface 指向同一离线类，故 textlib.getLanguageLinks 经 pywikibot.Site
+    取同族其他语言站点时同样命中离线实例（走 pywikibot 原生缓存，不改全局配置），
+    绝不构造 APISite（避免 Link.parse_site / isInterwikiLink / userinfo 触发跨站请求）。
+    """
     global _SITE
     if _SITE is None:
-        import pywikibot
+        from pywikibot import family as family_mod
+        from pywikibot.site import BaseSite
 
-        _SITE = pywikibot.Site("zh", "re0")  # 惰性构造，不触网
+        class _OfflineZhSite(BaseSite):
+            @property
+            def siteinfo(self):
+                path = self.family.scriptpath(self.code) + "/wiki/$1"
+                return {
+                    "case": "first-letter",
+                    "articlepath": path,
+                    "linktrail": "/^()(.*)$/sD",
+                }
+
+            @property
+            def articlepath(self):
+                return self.family.scriptpath(self.code) + "/wiki/{}"
+
+            def linktrail(self):
+                return ""
+
+            def getmagicwords(self, word):
+                return [word]
+
+            def has_extension(self, name):
+                return False
+
+            def namespace(self, index):
+                return self.namespaces[index][0]
+
+            def logged_in(self):
+                return False
+
+            def interwiki(self, prefix):
+                raise KeyError(prefix)
+
+            def local_interwiki(self, prefix):
+                return False
+
+            def isInterwikiLink(self, text):
+                t = text.lstrip(":").lstrip()
+                if ":" not in t:
+                    return False
+                prefix = t.split(":", 1)[0].strip().lower()
+                return (
+                    prefix not in _uf().PSEUDO_PREFIXES
+                    and self.namespaces.lookup_name(prefix) is None
+                )
+
+        base_fam = family_mod.Family.load("re0")
+
+        class _OfflineFamily(type(base_fam)):
+            def interface(self, code):
+                return _OfflineZhSite
+
+        # Family.__new__ 会把子类实例重定向到父类单例；直接 object.__new__ 分配独立实例，
+        # 不覆盖 mod.Family.instance，也不写 Family._families 全局注册表。
+        offline_fam = object.__new__(_OfflineFamily)
+        _SITE = _OfflineZhSite("zh", offline_fam)
     return _SITE
 
 
 def apply_fix(text, fix):
-    """复刻 replace.py：regex/nocase 编译 + inside-tags 例外，逐条应用。"""
+    """复刻 replace.py：regex/nocase 编译 + inside-tags/inside 例外，逐条应用。"""
     from pywikibot import textlib
 
-    exceptions = fix.get("exceptions", {}).get("inside-tags", [])
+    use_regex = fix.get("regex")
     flags = re.IGNORECASE if fix.get("nocase") else 0
+    exc_cfg = fix.get("exceptions", {})
+    # 同 replace.py precompile_exceptions + _get_text_exceptions：inside 字符串按 flags 编译，
+    # 非 regex 时先转义；拷贝新列表，不改写调用方 fix 字典。
+    exceptions = list(exc_cfg.get("inside-tags", []))
+    for pat in exc_cfg.get("inside", []):
+        if isinstance(pat, str):
+            pat = re.compile(pat if use_regex else re.escape(pat), flags)
+        exceptions.append(pat)
     for old, new in fix["replacements"]:
-        pattern = re.compile(old if fix.get("regex") else re.escape(old), flags)
+        pattern = re.compile(old if use_regex else re.escape(old), flags)
         text = textlib.replaceExcept(text, pattern, new, exceptions, site=_zh_site())
     return text
 
@@ -1052,22 +1123,24 @@ def real_colds(titles):
 
 def _auto_skip_missing_en(
     title, en_title, marker_revid, zh_revid, zh_text, item, marker_time=None
-):
+) -> bool:
+    """无源自动打标是否完成（完成才消费一次性强制 requeue；基线竞争暂缓返回 False）。"""
     # 无 en 源（zh 源码无 en 链接，或 en 页不存在）：revid 视为 -。
     # 复活统一走 revid 不一致——zh 原创页后来加了 en 链接、
     # 悬空链接的 en 页被创建，都是实际 revid 与标记的 - 不等
     if marker_revid == "-":
         if marker_time:
             item["cold"] = max(item["cold"], marker_time)
-        return
+        return True
     reason = "en 页不存在" if en_title else "无 en 链接（zh 原创）"
     try:
         stamp_page(title, "-", reason, zh_revid, zh_text)
     except StampBaselineError as exc:
         print(f"auto-skip 暂缓: {title}（{exc}）")
-        return
+        return False
     item["cold"] = max(item["cold"], now_iso())
     print(f"auto-skip: {title}（{reason}）")
+    return True
 
 
 def _has_substantial_body(body):
@@ -1104,7 +1177,7 @@ def evaluate_candidate(item):
     mrev = marker.group(1) if marker else None
     en_t, en_text, en_revid = _candidate_en_source(zh_text)
     if en_text is None:
-        _auto_skip_missing_en(
+        if _auto_skip_missing_en(
             title,
             en_t,
             mrev,
@@ -1112,8 +1185,8 @@ def evaluate_candidate(item):
             zh_text,
             item,
             marker.group(2) if marker else None,
-        )
-        _requeue_remove(title)
+        ):
+            _requeue_remove(title)
         return None
     if is_redirect_text(en_text):
         raise CandidatePageError(f"en 源跟随重定向后仍是重定向：{en_t}")
@@ -1416,27 +1489,15 @@ def write_work_files(best):
     mapping, unresolved = resolve_links(body)
     zh_content, _ = split_categories(zh_text)
     conv = convert_en_body(body, zh_content, mapping, title)
-    head, zh_body, tail = split_zh_frame(MARKER_RE.sub("", zh_content))
     nouns = known_nouns(body, conv)
-    try:
-        clues = noun_clues(body, conv, mapping)
-    except Exception as exc:
-        if isinstance(exc, (CandidatePageError, requests.RequestException)):
-            raise
-        if isinstance(exc, RuntimeError) and str(exc).startswith("HTTP "):
-            raise  # HTTP 429/5xx 长退避或持续失败属系统性故障，必须传播
-        raise CandidatePageError(
-            f"noun_clues 线索生成失败：{type(exc).__name__}: {exc}"
-        ) from exc
+    # 仅 CandidatePageError 属单页隔离；HTTP 200 MediaWiki error、网络异常与代码断言直接传播
+    clues = noun_clues(body, conv, mapping)
     meta = {
         "title": title,
         "en_title": en_title,
         "en_revid": en_revid,
         "zh_revid": zh_revid,
         "cold": cold,
-        "head": head,
-        "tail": tail,
-        "zh_body_len": len(zh_body),
         "link_map": mapping,
         "unresolved_links": unresolved,
     }
@@ -1551,8 +1612,9 @@ def _resolve_wip_page(slug, meta):
     _quarantine_add(title, reason, "wip")
     print(
         f"wip 异常已隔离（保留现场，不影响其他页）: {title}（{reason}）。"
-        f"核对后可修正 new.txt 再 republish/done，或运行 "
-        f"uv run python src/tools/llm_translate.py requeue {slug} 归档并强制重排（绕过旧标记）"
+        "请先核对线上最新修订与本地现场：线上仍等于 meta.published 且通过核验时可运行 done 清场；"
+        f"否则人工核对后运行 uv run python src/tools/llm_translate.py requeue {slug} "
+        "归档并按最新 zh 重备（绕过旧标记）"
     )
 
 
@@ -1925,12 +1987,17 @@ def verify_edit(slug, meta, rev=None):
         )
     ):
         sys.exit(
-            "最新修订不是 meta 已确认的发布稿（revid 或正文哈希不符，发布后另有编辑），"
-            "拒绝 done 清场；请核对现场后处理"
+            "最新修订不是 meta 已确认的发布稿（revid 或正文哈希不符，发布后另有编辑或写后元数据未更新），"
+            "拒绝 done 清场；请人工核对线上后处理，需要放弃当前现场重备时运行 requeue"
         )
     new_text = _verified_revision_text(meta, rev)
-    zh_old = (WORK / f"{slug}.zh.txt").read_text(encoding="utf-8")
-    conv = (WORK / f"{slug}.conv.txt").read_text(encoding="utf-8")
+    try:
+        zh_old = (WORK / f"{slug}.zh.txt").read_text(encoding="utf-8")
+        conv = (WORK / f"{slug}.conv.txt").read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        sys.exit(
+            f"缺少 WIP 基线文件（{Path(exc.filename).name}），无法核验；请核对后 requeue"
+        )
     old_body, new_body = _verify_frame_baselines(zh_old, new_text)
     _verify_link_baselines(old_body, new_body, conv, meta)
     _verify_template_baselines(slug, old_body, new_body, conv)
@@ -1979,9 +2046,11 @@ def save_publication(slug, meta, new_text, base_revid, zh_old, live):
     """
     import pywikibot
 
-    model = execution_model()
     # 不提交文件尾换行，避免服务端去掉它后无法按提交原文逐字核对 republish。
     final_text = finalize_new_text(new_text, meta["en_revid"], zh_old).rstrip("\n")
+    if is_redirect_text(final_text):
+        sys.exit("最终成稿是重定向页（#REDIRECT），拒绝保存覆盖条目")
+    model = execution_model()
     tagged = any(
         f"Category:{name}" == PROOFREAD_CAT for name, _ in split_categories(live)[1]
     )
@@ -2021,7 +2090,8 @@ def save_publication(slug, meta, new_text, base_revid, zh_old, live):
     ):
         raise RuntimeError(
             "发布后独立回读与本次提交不一致（可能有并发覆盖或写入未落账），"
-            "拒绝记录 published，保留 WIP 现场供核对"
+            "拒绝记录 published，保留 WIP 现场供核对；请勿直接重跑发布，"
+            "人工核对线上后可按情况运行 done 或 requeue 归档重排"
         )
     meta["published"] = {
         "revid": published_revid,
@@ -2031,10 +2101,16 @@ def save_publication(slug, meta, new_text, base_revid, zh_old, live):
 
 
 def cmd_publish(slug):
-    """首次发布：仅允许 wiki 仍逐字等于 prepare 基线。"""
+    """首次发布：仅允许未发布过的 WIP，且 wiki 仍逐字等于 prepare 基线。"""
     meta = load_json(WORK / f"{slug}.meta.json", None)
     if meta is None:
         sys.exit(f"找不到 {slug}.meta.json，先跑 prepare")
+    if meta.get("published"):
+        sys.exit(
+            "该 WIP 已有 published 发布记录，禁止再次 publish（即使线上已人工回退到旧文）；"
+            "线上仍等于已确认发布稿时用 done 核验、未漂移修正用 republish，"
+            "已漂移时人工核对后运行 requeue 重排"
+        )
     new_text = read_new_text(slug)
     live, live_revid, _ = get_page(ZH_API, meta["title"])
     zh_old = (WORK / f"{slug}.zh.txt").read_text(encoding="utf-8")
@@ -2077,8 +2153,10 @@ def cmd_republish(slug):
     live_sha256 = hashlib.sha256(live.encode("utf-8")).hexdigest()
     if live_revid != published["revid"] or live_sha256 != published["sha256"]:
         sys.exit(
-            "发布后基线漂移：wiki 的 revid 或文本已不再等于上次发布稿，"
-            "拒绝 republish 覆盖其他编辑；保留现场供核对。"
+            "发布后基线漂移：wiki 的 revid 或文本已不再等于上次发布稿（含写后元数据更新前中断或他人编辑），"
+            "拒绝 republish 覆盖其他编辑；保留现场并人工核对 wiki 最新修订，"
+            "若需放弃当前 WIP 按最新 zh 重备，运行 "
+            f"`uv run python src/tools/llm_translate.py requeue {slug}` 归档并重排。"
         )
     zh_old = (WORK / f"{slug}.zh.txt").read_text(encoding="utf-8")
     save_publication(slug, meta, new_text, live_revid, zh_old, live)

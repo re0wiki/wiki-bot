@@ -14,9 +14,6 @@ META = {
     "en_revid": 100,
     "zh_revid": 90,
     "cold": "2020-01-01T00:00:00+00:00",
-    "head": ["{{Init}}"],
-    "tail": [],
-    "zh_body_len": 3,
     "link_map": {},
     "unresolved_links": [],
 }
@@ -446,3 +443,68 @@ def test_todo_rule_text_matches_strip_todo_and_verify(tmp_path, monkeypatch):
     assert lt.strip_todo("{{To do|K3 翻译待润色}}") == "{{To do|K3 翻译待润色}}"
     assert lt.strip_todo("{{To do|AI 翻译待校对}}") == "{{To do|AI 翻译待校对}}"
     assert "K3 翻译" in section and "AI 翻译" in section
+
+
+@pytest.mark.parametrize("missing_name", [".zh.txt", ".conv.txt"])
+def test_resolve_wip_missing_baseline_files_isolates_only_that_page(
+    tmp_path, monkeypatch, missing_name
+):
+    work = make_work(tmp_path, monkeypatch)
+    slug = lt.slugify(META["title"])
+    (work / f"{slug}{missing_name}").unlink()
+
+    other_title = "角色:乙"
+    other_slug = lt.slugify(other_title)
+    (work / f"{other_slug}.meta.json").write_text(
+        json.dumps(dict(META, title=other_title), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (work / f"{other_slug}.zh.txt").write_text("旧乙。", encoding="utf-8")
+    (work / f"{other_slug}.conv.txt").write_text("新乙。", encoding="utf-8")
+
+    rev_a = make_rev(101, lt.BOT, GOOD_NEW, comment="LLM: revid 100（模型：m；更新）")
+    rev_b = make_rev(90, lt.BOT, "旧乙。", comment="无关修订")
+
+    def fake_api(base, **params):
+        rev = rev_a if params["titles"] == META["title"] else rev_b
+        return {"query": {"pages": [{"revisions": [rev]}]}}
+
+    monkeypatch.setattr(lt, "api", fake_api)
+    with pytest.raises(SystemExit, match="缺少 WIP 基线文件"):
+        lt.cmd_done(slug)
+    lt.resolve_wip()
+
+    assert META["title"] in lt._load_quarantine()
+    assert (work / f"{slug}.meta.json").exists()
+    assert not (work / f"{other_slug}.meta.json").exists(), "后续 WIP 仍须正常收尾"
+    assert other_title not in lt._load_quarantine()
+
+
+def test_resolve_wip_drifted_published_hint_guides_requeue(
+    tmp_path, monkeypatch, capsys
+):
+    work = make_work(tmp_path, monkeypatch)
+    meta = dict(META, published={"revid": 101, "sha256": "0" * 64})
+    _write_meta(work, meta)
+    stub_api(
+        monkeypatch,
+        make_rev(102, lt.BOT, GOOD_NEW, comment="LLM: revid 100（模型：m；更新）"),
+    )
+    lt.resolve_wip()
+    out = capsys.readouterr().out
+    assert META["title"] in lt._load_quarantine()
+    assert "requeue" in out
+    # 线上已偏离 meta.published 时 republish 必拒，提示不得引导直接重发
+    assert "republish" not in out
+
+
+def test_read_failure_outside_wip_must_not_quarantine(tmp_path, monkeypatch):
+    make_work(tmp_path, monkeypatch)
+
+    def unavailable(*args, **kwargs):
+        raise FileNotFoundError("client configuration missing")
+
+    monkeypatch.setattr(lt, "api", unavailable)
+    with pytest.raises(FileNotFoundError, match="client configuration"):
+        lt.resolve_wip()
+    assert not lt._load_quarantine()

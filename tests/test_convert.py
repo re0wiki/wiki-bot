@@ -362,3 +362,63 @@ def test_merge_infobox_nested_template_and_link_values_not_split():
     )
     # 内层 item 不能变成信息框顶层参数
     assert not any(name == "item" for name, _ in lt.parse_params(out)[1])
+
+
+# ------------------------------------------------------------ 离线 site 与 replace.py 例外
+
+
+def test_zh_site_is_offline_base_site_and_cosmetic_keeps_toolkit_rules(monkeypatch):
+    """cosmetic 用无网 BaseSite 跑真实 CosmeticChangesToolkit，不吞方法异常也不触网。"""
+    import pywikibot
+
+    logged = []
+    monkeypatch.setattr(pywikibot, "warning", lambda *a, **k: logged.append(a))
+    monkeypatch.setattr(pywikibot, "error", lambda *a, **k: logged.append(a))
+
+    site = lt._zh_site()
+    assert isinstance(site, pywikibot.site.BaseSite)
+    assert not isinstance(site, pywikibot.site.APISite)
+    assert site.family is not pywikibot.family.Family.load("re0")
+    assert not site.isInterwikiLink("角色:爱蜜莉雅")
+    assert site.isInterwikiLink("en:Emilia")
+
+    body = (
+        "==Synopsis==\n"
+        "[[Meteor|meteor]] and [[en:Other Page]] and [[File:Example.jpg|thumb|x]].\n"
+        "*item one\n"
+        "[[Category:Foo]]\n"
+    )
+    out = lt.convert_en_body(body, "", {"Meteor": "术语:魔法器"}, "术语:测试")
+    assert "== 梗概 ==" in out
+    assert "[[术语:魔法器|meteor]]" in out
+    assert "[[en:Other Page]]" in out
+    assert "* item one" in out
+    assert logged == []
+
+
+def test_apply_fix_honors_inside_and_tag_exceptions_without_mutating_fix():
+    fix = {
+        "regex": True,
+        "nocase": True,
+        "exceptions": {
+            "inside-tags": ["keep"],
+            "inside": [r"<protect>.*?</protect>"],
+        },
+        "replacements": [("foo", "BAR")],
+    }
+    src = "foo FOO <!--as-is-->foo<!--/as-is--> <protect>foo</protect>\n"
+    out = lt.apply_fix(src, fix)
+    assert out.startswith("BAR BAR <!--as-is-->foo<!--/as-is-->")
+    assert "<protect>foo</protect>" in out
+    assert fix["exceptions"]["inside"] == [r"<protect>.*?</protect>"]
+
+
+def test_apply_fix_non_regex_inside_exception_is_escaped():
+    fix = {
+        "regex": False,
+        "nocase": False,
+        "exceptions": {"inside": ["c.d"]},
+        "replacements": [("c", "K")],
+    }
+    # 非正则 inside 模式按字面转义保护：c.d 被保护，cxd 不保护
+    assert lt.apply_fix("c.d cxd", fix) == "c.d Kxd"
