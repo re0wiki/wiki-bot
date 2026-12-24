@@ -224,6 +224,27 @@ def poll(tmp_path, monkeypatch):
     return path, calls, changes
 
 
+def test_rollback_summary_never_exempts_a_diff(poll, monkeypatch, capsys):
+    path, _, changes = poll
+    changes[1]["comment"] = changes[3]["comment"] = "已还原：撤销"
+    monkeypatch.setattr(
+        wd,
+        "fetch_group_lines",
+        lambda g: ["+ 已恢复正文" if g["title"] == "甲" else "+ [[损坏的链接"],
+    )
+    wd.main()
+    out = capsys.readouterr().out
+    assert "+ 已恢复正文" in out and "+ [[损坏的链接" in out
+    assert "摘要不能证明回退" in out
+    groups = json.loads(path.read_bytes())["groups"]
+    assert groups["101"]["review"] == groups["103"]["review"] == "pending"
+    wd.main(["ok", "101"])
+    wd.main(["issue", "103", "链接未闭合"])
+    groups = json.loads(path.read_bytes())["groups"]
+    assert groups["101"]["delivery"] == "none"
+    assert groups["103"]["delivery"] == "ready"
+
+
 def test_interruption_replays_open_groups_without_regrouping(poll, capsys):
     path, calls, changes = poll
     wd.main()
