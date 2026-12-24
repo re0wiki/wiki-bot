@@ -393,9 +393,15 @@ def _prevnext_pairs(content: str) -> list[tuple[str, str]]:
 
 
 def subpage_root(en_link: str) -> tuple[str, str]:
-    """en 子页链接拆为 (根页, 子页后缀)。调用方保证 en_link 含 /。"""
-    root = en_link.split("/", 1)[0]
-    return root.strip(), en_link[len(root) :]
+    """en 子页链接拆为 (去首尾空白的根页, 原始后缀)。调用方保证 en_link 含 /。
+
+    根页供 en 查询（去首尾空白）；后缀保留去掉根页空白后的原始子串（含 / 前
+    空格，如 "The Dragon Nation / Story 1" → ("The Dragon Nation", " / Story 1")），
+    拼到邻居根页标题后仍与原有子页标题写法一致。
+    """
+    head = en_link.split("/", 1)[0]
+    stripped = head.strip()
+    return stripped, en_link[len(stripped) :]
 
 
 def _page_prevnext(zh_title, info, subpages, en_content, resolve):
@@ -428,12 +434,14 @@ def iter_prevnext(pages, en_content, resolve):
 def _make_check(zh_title, direction, en_target, en2zh_r, resolve, en_missing):
     rt = resolve(en_target)
     nt = norm(en_target)
+    redlink = nt in en_missing or rt in en_missing or en_target in en_missing
     return {
         "zh_page": zh_title,
         "direction": direction,
         "en_target": en_target,
+        "en_target_final": None if redlink else rt,
         "zh_target": en2zh_r.get(rt) or en2zh_r.get(nt) or en2zh_r.get(en_target),
-        "en_redlink": nt in en_missing or rt in en_missing or en_target in en_missing,
+        "en_redlink": redlink,
     }
 
 
@@ -455,10 +463,16 @@ def _resolve_extra_targets(en_site, checks, en2zh_r, en_missing, known=None) -> 
         rt = redir2.get(nt, nt)
         c["zh_target"] = en2zh_r.get(rt) or en2zh_r.get(nt) or c["zh_target"]
         c["en_redlink"] = nt in en_missing or rt in en_missing
+        c["en_target_final"] = None if c["en_redlink"] else rt
 
 
 def collect_checks(en_site, pages, en2zh):
-    """从 en 页源码提取 prev/next 目标，逐条反查 zh 对应页。"""
+    """从 en 页源码提取 prev/next 目标，逐条反查 zh 对应页。
+
+    同时回写各页 info["en_final"]（自身 [[en:]] 链接经 en 重定向解析后的规范
+    终态，缺页/终态缺失为 None），并在每条 check 上保留 en_source_final 与
+    en_target_final（目标跳转终态）；en_target 原文仍保留重定向前别名写法。
+    """
     sub_roots = {
         subpage_root(i["en"])[0]
         for i in pages.values()
@@ -471,6 +485,14 @@ def collect_checks(en_site, pages, en2zh):
     def resolve(t):
         return en_redir.get(norm(t), norm(t))
 
+    for info in pages.values():
+        en = info.get("en")
+        nt = norm(en) if en else ""
+        rt = resolve(en) if en else ""
+        info["en_final"] = (
+            None if (not en or nt in en_missing or rt in en_missing) else rt
+        )
+
     en2zh_r = {norm(k): v for k, v in en2zh.items()}
     for k, v in en2zh.items():
         en2zh_r.setdefault(resolve(k), v)
@@ -479,6 +501,8 @@ def collect_checks(en_site, pages, en2zh):
         for zh_title, direction, en_target in iter_prevnext(pages, en_content, resolve)
     ]
     _resolve_extra_targets(en_site, checks, en2zh_r, en_missing, known=initial_norms)
+    for c in checks:
+        c["en_source_final"] = pages[c["zh_page"]]["en_final"]
     return checks
 
 

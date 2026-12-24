@@ -758,6 +758,165 @@ def test_main_end_to_end_converges_and_second_run_zero_saves(monkeypatch):
     assert wiki["saves"] == []
 
 
+@pytest.mark.parametrize(
+    "mode,a,b,should_write",
+    [
+        ("same", "Vol 46", "Vol 46", True),
+        ("different alias", "Old Vol 46", "Vol 46", True),
+        ("different final", "Vol 46", "Side Novel 46", False),
+        ("cross", "Side Novel 46", "Side Novel 46", False),
+    ],
+)
+def test_main_series_identity_uses_final_en_titles_two_runs_and_simulate(
+    monkeypatch, mode, a, b, should_write
+):
+    """补链按跳转终态判系列而非重定向前别名：正反例断言模板、报告与次轮零改动。"""
+
+    def run_once(simulate=False):
+        zh_texts = {
+            "Template:Tab/LN": LN_TAB,
+            "小说:45卷": "{{Init}}\n{{Tab/LN}}\n正文\n[[en:Vol 45]]",
+            "小说:46卷": f"{{{{Init}}}}\n正文\n[[en:{b}]]",
+        }
+        wiki, zh_site = _install_fake_wiki(monkeypatch, zh_texts, simulate=simulate)
+        en_site = FakeSite(
+            {"Vol 45": f"{{{{Infobox book|next = [[{a}]]}}}}", b: "内容"},
+            {a: b} if a != b else {},
+        )
+        monkeypatch.setattr(
+            ts.pwb,
+            "Site",
+            lambda lang=None, *a_, _en=en_site, _zh=zh_site, **k: (
+                _en if lang == "en" else _zh
+            ),
+        )
+        ts.main()
+        return wiki
+
+    wiki = run_once(simulate=False)
+    saved_tab = wiki["texts"]["Template:Tab/LN"]
+    report = wiki["texts"][ts.REPORT_PAGE]
+    if should_write:
+        assert "|[[小说:45卷|45]]\n|[[小说:46卷|46]]" in saved_tab
+        assert "小说:46卷" in ts.link_sets(saved_tab)[1]
+        assert "== 未覆盖与未写入遗留 ==\n（无）" in report
+        assert "跨系列" not in report
+    else:
+        assert saved_tab == LN_TAB
+        assert "小说:46卷" not in ts.link_sets(saved_tab)[1]
+        section = report.split("== 未覆盖与未写入遗留 ==\n", 1)[1].split(
+            "== 拆分对应失配 ==", 1
+        )[0]
+        assert "小说:46卷" in section and "跨系列边界" in section
+
+    wiki["saves"].clear()
+    ts.main()
+    assert wiki["saves"] == []
+
+    sim_wiki = run_once(simulate=True)
+    assert sim_wiki["saves"] == []
+    assert sim_wiki["texts"]["Template:Tab/LN"] == LN_TAB
+
+
+def test_main_source_en_alias_resolves_to_final_for_series_key(monkeypatch):
+    """发起页自身 [[en:]] 也是别名时，来源系列键同样按解析终态取。"""
+    zh_texts = {
+        "小说:45卷": "{{Init}}\n{{Tab/LN}}\n正文\n[[en:Old Vol 45]]",
+        "小说:46卷": "{{Init}}\n正文\n[[en:Vol 46]]",
+        "Template:Tab/LN": LN_TAB,
+    }
+    wiki, zh_site = _install_fake_wiki(monkeypatch, zh_texts, simulate=False)
+    en_site = FakeSite(
+        {
+            "Vol 45": "{{Infobox book|next = [[Vol 46]]}}",
+            "Vol 46": "正文",
+        },
+        {"Old Vol 45": "Vol 45"},
+    )
+    monkeypatch.setattr(
+        ts.pwb,
+        "Site",
+        lambda lang=None, *a, **k: en_site if lang == "en" else zh_site,
+    )
+    ts.main()
+    assert "|[[小说:46卷|46]]" in wiki["texts"]["Template:Tab/LN"]
+    assert "== 未覆盖与未写入遗留 ==\n（无）" in wiki["texts"][ts.REPORT_PAGE]
+
+    # 挂载表决同样按邻居 en_final（而非别名原文）判系列
+    pages: dict[str, dict] = {
+        "小说:44卷": {"en": "Old Vol 44", "en_final": "Vol 44", "tabs": {"LN"}},
+        "小说:46卷": {"en": "Old Vol 46", "en_final": "Vol 46", "tabs": set()},
+        "小说:SN": {"en": "Vol 47", "en_final": "Side Novel 47", "tabs": {"Tab/SN"}},
+    }
+    tabs, why = ts.mount_candidates(
+        "小说:46卷",
+        [{"zh_target": "小说:44卷"}, {"zh_target": "小说:SN"}],
+        pages,
+        {"LN": {"小说:44卷"}, "Tab/SN": {"小说:SN"}},
+    )
+    assert tabs == ["LN"] and why is None
+    pages["小说:46卷"]["en_final"] = None
+    tabs_bad, why_bad = ts.mount_candidates(
+        "小说:46卷", [{"zh_target": "小说:44卷"}], pages, {"LN": {"小说:44卷"}}
+    )
+    assert tabs_bad is None and why_bad is not None
+
+
+def test_unconfirmed_or_cross_final_blocks_append_and_self_entry(monkeypatch):
+    """终态未确认或终态跨系列时：补条目与自身条目兜底均不强插、保留报告。"""
+    ln_src = "{{Tab\n|[[小说:44卷|44]]\n}}"
+    wiki, site = _install_fake_wiki(
+        monkeypatch, {"Template:Tab/LN": ln_src, "小说:45卷": "正文"}
+    )
+    pages: dict[str, dict] = {
+        "小说:44卷": {"en": "Vol 44", "en_final": "Vol 44", "tabs": {"LN"}},
+        "小说:45卷": {"en": "Vol 45", "en_final": "Vol 45", "tabs": {"LN"}},
+    }
+    c = {
+        "zh_page": "小说:44卷",
+        "direction": "next",
+        "en_target": "Vol 45",
+        "en_target_final": None,
+        "en_source_final": "Vol 44",
+        "zh_target": "小说:45卷",
+    }
+    leftover = ts.append_entry(site, c, pages, {"LN": {"小说:44卷"}}, True)
+    assert leftover is not None and "小说:45卷" in leftover
+    assert wiki["texts"]["Template:Tab/LN"] == ln_src and wiki["saves"] == []
+
+    p = "小说:45卷"
+    pages[p] = {"en": "Old Vol 45", "en_final": "Vol 45", "tabs": {"LN"}}
+    pages["小说:44卷"] = {"en": "Vol 44", "en_final": "Side Novel 44", "tabs": {"LN"}}
+    src_p = "{{Tab\n|[[小说:44卷|44]]\n|[[小说:99卷|99]]\n}}"
+    wiki2, site2 = _install_fake_wiki(
+        monkeypatch, {"Template:Tab/LN": src_p, p: "正文"}
+    )
+    checks = [{"zh_page": p, "direction": "previous", "zh_target": "小说:44卷"}]
+    leftovers, edits = ts.self_entry_step(
+        pages, checks, {"LN": {"小说:44卷", "小说:99卷"}}, set(), site2, True
+    )
+    assert leftovers and edits == 0 and wiki2["saves"] == []
+    assert wiki2["texts"]["Template:Tab/LN"] == src_p
+
+    # 正对照：邻居终态确认为同系列（发起页来源 en 原文仍是别名）→ 正常补自身条目
+    pages["小说:44卷"]["en_final"] = "Vol 44"
+    leftovers2, edits2 = ts.self_entry_step(
+        pages, checks, {"LN": {"小说:44卷", "小说:99卷"}}, set(), site2, True
+    )
+    assert leftovers2 == [] and edits2 == 1
+    assert "|[[小说:45卷|45]]" in wiki2["texts"]["Template:Tab/LN"]
+
+    # 自身 en 终态未确认（en_final=None）同样不作锚强插
+    wiki3, site3 = _install_fake_wiki(
+        monkeypatch, {"Template:Tab/LN": src_p, p: "正文"}
+    )
+    pages[p]["en_final"] = None
+    leftovers3, edits3 = ts.self_entry_step(
+        pages, checks, {"LN": {"小说:44卷", "小说:99卷"}}, set(), site3, True
+    )
+    assert leftovers3 and edits3 == 0 and wiki3["saves"] == []
+
+
 @pytest.mark.parametrize("tab_call", ["{{Template:Tab/LN}}", "{{模板:Tab/LN}}"])
 def test_main_prefixed_tab_not_mounted_twice(monkeypatch, tab_call):
     zh_texts = {

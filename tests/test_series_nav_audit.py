@@ -37,10 +37,10 @@ def test_subpage_root_plain():
 
 
 def test_subpage_root_spaces_preserved_in_suffix():
-    """词根查询要剥首尾空白；后缀保持原写法（与 zh 页 en 链接写法一致）。"""
+    """词根查询剥首尾空白；后缀保留原始后缀（含 / 前空格），拼接目标后不丢空格。"""
     root, suffix = sna.subpage_root("The Dragon Nation / Story 1")
     assert root == "The Dragon Nation"
-    assert suffix == "/ Story 1"
+    assert suffix == " / Story 1"
 
 
 def test_subpage_root_multi_level():
@@ -421,6 +421,89 @@ def test_collect_checks_en_redirect_to_missing_is_redlink():
     assert checks[0]["en_redlink"] is True
     _, _, na, uncovered = sna.classify_checks(pages, checks, {})
     assert not uncovered and len(na) == 1 and na[0][1] == "en 红链"
+
+
+@pytest.mark.parametrize(
+    "sep,expected_target",
+    [
+        ("/", "The Dragon Nation 2/Story 1"),
+        (" / ", "The Dragon Nation 2 / Story 1"),
+    ],
+)
+def test_collect_checks_subpage_root_space_suffix_finds_existing_neighbor(
+    sep, expected_target
+):
+    """子页自身无 prev/next 从根页派生：根页查询去空白，后缀保留原始空白再拼目标。"""
+    e1 = f"The Dragon Nation{sep}Story 1"
+    e2 = f"The Dragon Nation 2{sep}Story 1"
+    zh1, zh2 = "小说:国家/故事①", "小说:国家2/故事①"
+    en = FakeSite(
+        {
+            e1: "正文",
+            e2: "正文",
+            "The Dragon Nation": "{{Infobox book|next = [[The Dragon Nation 2]]}}",
+            "The Dragon Nation 2": "正文",
+        }
+    )
+    pages = {
+        zh1: {"en": sna.norm(e1), "tabs": set()},
+        zh2: {"en": sna.norm(e2), "tabs": set()},
+    }
+    en2zh = {sna.norm(e1): zh1, sna.norm(e2): zh2}
+    checks = sna.collect_checks(en, pages, en2zh)
+    assert len(checks) == 1
+    c = checks[0]
+    assert c["en_target"] == expected_target
+    assert c["zh_target"] == zh2 and c["en_redlink"] is False
+    _, _, na, uncovered = sna.classify_checks(pages, checks, {})
+    assert na == []
+    assert len(uncovered) == 1 and uncovered[0][0]["zh_target"] == zh2
+    all_l, _ = sna.link_sets(f"{{{{Tab\n|[[{zh2}|2]]\n}}}}")
+    pages[zh1]["tabs"] = {"X"}
+    covered, _, na2, uncovered2 = sna.classify_checks(pages, checks, {"X": all_l})
+    assert len(covered) == 1 and not na2 and not uncovered2
+
+
+def test_collect_checks_preserves_final_titles_for_redirect_aliases():
+    """来源与目标的 en 链接均可能是重定向前别名：分别保留已解析终态，缺页不留伪终态。"""
+    pages = {
+        "小说:44卷": {"en": "Old Vol 44", "tabs": {"LN"}},
+        "小说:45卷": {"en": "Vol 45", "tabs": {"LN"}},
+        "小说:丢失卷": {"en": "Gone Vol", "tabs": set()},
+    }
+    en2zh = {i["en"]: t for t, i in pages.items()}
+    site = FakeSite(
+        {
+            "Vol 44": "正文",
+            "Vol 45": "{{Infobox book|previous = [[Old Vol 44]]|next = [[Gone Vol]]}}",
+        },
+        redirs={
+            "Old Vol 44": "Mid Vol 44",
+            "Mid Vol 44": "Vol 44",
+            "Gone Vol": "Gone End",
+        },
+    )
+    checks = sna.collect_checks(site, pages, en2zh)
+    by_dir = {c["direction"]: c for c in checks}
+    assert by_dir["previous"]["en_target"] == "Old Vol 44"
+    assert by_dir["previous"]["en_target_final"] == "Vol 44"
+    assert by_dir["previous"]["en_source_final"] == "Vol 45"
+    assert by_dir["next"]["en_redlink"] is True
+    assert by_dir["next"]["en_target_final"] is None
+    assert pages["小说:44卷"]["en_final"] == "Vol 44"
+    assert pages["小说:丢失卷"]["en_final"] is None
+
+    # 不在首批查询集内的额外目标经 _resolve_extra_targets 补查后同样写入终态
+    pages2 = {"小说:50卷": {"en": "Vol 50", "tabs": set()}}
+    site2 = FakeSite(
+        {
+            "Vol 50": "{{Infobox book|next = [[Extra Alias]]}}",
+            "Extra Final": "正文",
+        },
+        redirs={"Extra Alias": "Extra Final"},
+    )
+    (c2,) = sna.collect_checks(site2, pages2, {"Vol 50": "小说:50卷"})
+    assert c2["en_target"] == "Extra Alias" and c2["en_target_final"] == "Extra Final"
 
 
 def test_split_different_part_bases_not_same_group():

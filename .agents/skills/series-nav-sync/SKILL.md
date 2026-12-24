@@ -38,14 +38,14 @@ uv run python src/tools/series_nav_audit.py
 实现要点（改动前必读）：en→zh 映射用 zh 页源码的 `[[en:…]]` 建立（langlinks
 派生表不可靠）；参数值匹配用 `[ \t]*` 不用 `\s*`（`\s` 吃换行，空值行会吞
 下一行）。**子页（zh 标题与 en 链接均含 `/`）自身 en 页无 prev/next 时，
-取 en 根页（主页面）的 prev/next、目标加相同子页后缀**——`短篇集第14卷/梗概`
+取 en 根页（主页面）的 prev/next、目标加相同子页后缀**（保留斜杠前后的空格，不能把 ` / Story 1` 拼成 `/ Story 1`）——`短篇集第14卷/梗概`
 的链 = 短篇集卷链 + `/Synopsis`，邻居即邻居子页，挂载/补条目规则与主页面
 同构（梗概子页挂 `Tab/<系列>/Synopsis` 变体）；自身带 prev/next 的子页
 （合集故事子页的故事链，如 `亲竜之国/迷途子搜索记录①`）仍以自身为准。
 
 ## 自动同步：tab-sync 循环任务
 
-`src/scripts/re0_tab_sync.py` 每轮复用审计结果，编辑轮数以 `MAX_ROUNDS` 为上限，最后复核。获准后用 `uv run python main.py tab-sync`；加 `-s` 只模拟首轮，不写报告页，也不证明多轮收敛。模拟和最后只读复核不计写入，未执行候选（含待激活占位）保留为遗留项。正式保存绑定修订并独立回读；遗留问题与拆分失配进入 `User:IchiSanNi/tab_sync`。自动处理规则：
+`src/scripts/re0_tab_sync.py` 每轮复用审计结果，编辑轮数以 `MAX_ROUNDS` 为上限，最后复核。获准后用 `uv run python main.py tab-sync`；加 `-s` 只模拟首轮，不写报告页，也不证明多轮收敛。模拟和最后只读复核不计写入，未执行候选（含待激活占位）保留为遗留项。正式保存绑定修订并独立回读；遗留问题与拆分失配进入 `User:IchiSanNi/tab_sync`。挂载、补条目和自身兜底都比较两端在 en 站跟随重定向后的标题；原始别名仅用于追溯。终态缺失或不明不据此插入，复核遗留项。自动处理规则：
 
 - **挂载**：en 链上有 Tab 且 **en 标题系列键一致**的邻居全票一致（系列键 =
   掩末位数字段，季/章号保留：`Season 2 Episode #` ≠ `Season 3 Episode #`，
