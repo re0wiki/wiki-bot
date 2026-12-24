@@ -78,7 +78,7 @@ jobs: list[Job] = [
     Job("redirect-do", ["redirect", "do"]),
     Job("redirect-br", ["redirect", "br", "-delete"]),
     # 语法规范化
-    Job("cosmetic", ["cosmetic_changes", "-async", "-ignore:method", *starts_base]),
+    Job("cosmetic", ["cosmetic_changes", "-ignore:method", *starts_base]),
     Job("fix:HTML", ["replace", "-automaticsummary", "-fix:HTML", *starts_base]),
     Job("fix:anti-ve", ["replace", "-automaticsummary", "-fix:anti-ve"]),
     Job("fix:syntax", ["replace", "-automaticsummary", "-fix:syntax", *starts_base]),

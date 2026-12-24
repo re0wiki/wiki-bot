@@ -280,6 +280,75 @@ def test_replace_cli_distinguishes_rejection_from_server_failure(monkeypatch, fa
     assert "MediaWiki:Common.js" not in treated
 
 
+@pytest.mark.parametrize(
+    ("job", "source", "expected"),
+    [
+        ("cosmetic", "==标题==\n正文", "== 标题 =="),
+        ("noreferences", "正文<ref>来源</ref>", "<references"),
+    ],
+)
+@pytest.mark.parametrize("failure", [None, "server", "locked"])
+def test_unattended_saves_are_acknowledged(monkeypatch, job, source, expected, failure):
+    """实际任务参数和 Page.save：拒编可跳过，后台系统故障不能假成功。"""
+    from test_fork_redirect import Wiki, install_site
+
+    from src.jobs.jobs import jobs
+    from src.jobs.run_job import build_cmd
+
+    attempts, committed = [], []
+
+    class Site(Wiki):
+        maxlimit = 50
+
+        def allpages(self, *, start, namespace, filterredir):
+            return (pwb.Page(self, t) for t in self.pages if int(namespace) == 0)
+
+        def preloadpages(self, pages, **kwargs):
+            return super().preloadpages(pages)
+
+        def editpage(self, page, **kwargs):
+            attempts.append(page.title())
+            assert expected in page.text
+            if page.title() == "B":
+                if failure == "server":
+                    raise pwb.exceptions.ServerError("offline failure")
+                if failure == "locked":
+                    raise pwb.exceptions.LockedPageError(page)
+            committed.append(page.title())
+            return True
+
+    site = Site()
+    site.pages = {name: (1, source) for name in "ABC"}
+    install_site(site, monkeypatch)
+    for key, value in {
+        "login": Mock(),
+        "mediawiki_message": lambda key: ", ",
+        "linktrail": lambda: "",
+        "getmagicwords": lambda word: [word],
+        "has_extension": lambda name: False,
+        "siteinfo": {"case": "first-letter", "articlepath": "/zh/wiki/$1"},
+    }.items():
+        monkeypatch.setattr(site, key, value, raising=False)
+    monkeypatch.setattr(pwb.Page, "has_permission", lambda page: True)
+    monkeypatch.setattr(pwb.Page, "isDisambig", lambda page: False)
+    monkeypatch.setattr(config, "cosmetic_changes", False)
+    monkeypatch.setattr(config, "simulate", False)
+    cmd = build_cmd(next(j.cmd for j in jobs if j.name == job))
+    mod = load_module(f"fork_{job}", f"pwb/scripts/{cmd[2]}.py")
+    # 使用真实异步装饰器，并让任何误入队的调用也在替身有效期内执行。
+    queued = Mock(side_effect=lambda fn, *args, **kw: fn(*args, **kw))
+    monkeypatch.setattr(pwb, "async_request", queued)
+    if failure == "server":
+        with pytest.raises(pwb.exceptions.ServerError, match="offline failure"):
+            mod.main(*cmd[3:])
+        assert attempts == ["A", "B"] and committed == ["A"]
+    else:
+        mod.main(*cmd[3:])
+        assert attempts == ["A", "B", "C"]
+        assert committed == (["A", "C"] if failure else attempts)
+    queued.assert_not_called()
+
+
 @pytest.mark.parametrize("kind", ["invalid-200", "denied-403", "timeout", "server"])
 def test_upload_transport_does_not_retry_an_unconfirmed_write(monkeypatch, kind):
     import requests
