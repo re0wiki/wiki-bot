@@ -131,7 +131,7 @@ def run_deploy(
 
     # 本夹具为单月部署场景，使用可区分的纯文本；真实 Lua 校验在全链测试覆盖。
     monkeypatch.setattr(bootstrap, "needed", lambda: False)
-    monkeypatch.setattr(verify_rt, "main", lambda *a, **k: 0)
+    monkeypatch.setattr(verify_rt, "verify", lambda data: None)
     monkeypatch.setattr(sys, "argv", ["deploy"])
     monkeypatch.delitem(sys.modules, "src.nekoquote.deploy", raising=False)
     try:
@@ -299,7 +299,7 @@ def run_months_deploy(monkeypatch, data: Path, wiki: dict, behavior: dict):
 
 
 def test_partial_months_then_new_push_same_month_deploys_cleanly(monkeypatch, tmp_path):
-    monkeypatch.setattr(verify_rt, "main", lambda *a, **k: 0)
+    monkeypatch.setattr(verify_rt, "verify", lambda data: None)
     m1, m2 = "Module:NekoQuote/2026-01", "Module:NekoQuote/2026-02"
     d1, d2 = m1 + "/doc", m2 + "/doc"
     data = tmp_path / "data"
@@ -358,7 +358,7 @@ def test_main_module_update_saves_and_reads_back(monkeypatch, tmp_path):
 def test_partial_deploy_does_not_overwrite_human_edit_on_pending_month(
     monkeypatch, tmp_path
 ):
-    monkeypatch.setattr(verify_rt, "main", lambda *a, **k: 0)
+    monkeypatch.setattr(verify_rt, "verify", lambda data: None)
     m1, m2 = "Module:NekoQuote/2026-01", "Module:NekoQuote/2026-02"
     data = tmp_path / "data"
     (data / "lua").mkdir(parents=True)

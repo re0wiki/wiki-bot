@@ -30,6 +30,8 @@ def _refresh():
         print("无播出日历，跳过（不改动现有 marks）")
         return
     cal = json.loads(cal_path.read_text(encoding="utf-8"))
+    if not isinstance(cal, dict):
+        raise TypeError("ep_calendar.json 顶层不是对象，不覆盖现有 marks")
     if not cal.get("67"):
         cal["67"] = "April 8, 2026"
 

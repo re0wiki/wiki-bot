@@ -75,6 +75,7 @@ def test_import_translation_never_reads_credentials(monkeypatch):
     monkeypatch.setattr(
         llm, "get_config", lambda *a: pytest.fail("import 不得启动翻译或读取配置")
     )
+    monkeypatch.delitem(sys.modules, "src.nekoquote.translate", raising=False)
     runpy.run_module("src.nekoquote.translate")
 
 

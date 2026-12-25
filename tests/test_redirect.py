@@ -48,13 +48,17 @@ class _NS:
 
 
 class _FakeRDPage:
-    def __init__(self, site, title, saves, redirects, conflict_stems):
+    def __init__(self, site, title, saves, redirects, conflict_stems, ns=0):
         self.site = site
         self._title = title
         self.text = ""
         self._saves = saves
         self._redirects = redirects
         self._conflict_stems = conflict_stems
+        self._ns = ns
+
+    def namespace(self):
+        return self._ns
 
     def title(self):
         return self._title
@@ -84,6 +88,9 @@ def _run_rd_main(monkeypatch, titles, simulate=False, conflict_stems=()):
         code="zh",
         namespaces={
             0: _NS(""),
+            2: _NS("User"),
+            6: _NS("File"),
+            10: _NS("Template"),
             14: _NS("Category", aliases=["分类"]),
         },
         family=SimpleNamespace(langs={"zh": None, "en": None}),
@@ -95,7 +102,13 @@ def _run_rd_main(monkeypatch, titles, simulate=False, conflict_stems=()):
     def fake_page(site, title):
         # 模拟 pywikibot Link 对跨语言前缀的解析：en: 会指向外站 Site
         page_site = en_site if title.lower().startswith("en:") else site
-        return _FakeRDPage(page_site, title, saves, redirects, set(conflict_stems))
+        ns = 0
+        for ns_id, name in ((2, "user:"), (6, "file:"), (10, "template:")):
+            if title.lower().startswith(name):
+                ns = ns_id
+        return _FakeRDPage(
+            page_site, title, saves, redirects, set(conflict_stems), ns=ns
+        )
 
     class FakeFactory:
         def handle_args(self, args):
@@ -157,7 +170,12 @@ def test_redirect_simulate_never_saves(monkeypatch):
 
 def test_save_new_redirect_rejects_cross_site_target(monkeypatch):
     saves = []
-    zh_site = SimpleNamespace(code="zh")
+    zh_site = SimpleNamespace(
+        code="zh",
+        namespaces={0: _NS("")},
+        family=SimpleNamespace(langs={"zh", "en"}),
+        siteinfo={"interwikimap": []},
+    )
     en_site = SimpleNamespace(code="en")
 
     def fake_page(site, title):

@@ -727,3 +727,34 @@ def test_lua_jq_jt_inline_and_boundaries(monkeypatch, text, want):
     assert got == want
     assert replay(text) == got
     assert replay(got) == got
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        "<nowiki>{{</nowiki>凛果<nowiki>}}</nowiki>",
+        "<nowiki>{{</nowiki>\n正文凛果\n<nowiki>}}</nowiki>",
+        "<nowiki>{</nowiki>{凛果<nowiki>} }</nowiki>正文凛果",
+    ],
+)
+def test_template_structure_index_masks_nowiki_halves(monkeypatch, src):
+    """两段 nowiki 示例各含半个花括号时，中间真实正文凛果不能被当成模板名漏改。"""
+    from src.tools.audit_translation_log import _build_replay
+
+    replay = _build_replay(Counter())
+    got, _ = _real_bot_translate(monkeypatch, src)
+    assert got == replay(src)
+    assert replay(got) == got
+    assert got == src.replace("凛果", "{{Ringa}}")
+
+
+def test_structural_index_still_protects_real_templates_and_nowiki_self_example(
+    monkeypatch,
+):
+    from src.tools.audit_translation_log import _build_replay
+
+    replay = _build_replay(Counter())
+    src = "<nowiki>{{凛果}}</nowiki> {{凛果}} 凛果 [[凛果|凛果]]"
+    got, _ = _real_bot_translate(monkeypatch, src)
+    assert got == replay(src)
+    assert got == ("<nowiki>{{凛果}}</nowiki> {{凛果}} {{Ringa}} [[凛果|{{Ringa}}]]")

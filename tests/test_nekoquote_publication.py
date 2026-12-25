@@ -56,3 +56,48 @@ def test_interrupted_publication_recovers_only_uncommitted_data(tmp_path):
     assert (tmp_path / "lua_base/2026-10.lua").read_text(encoding="utf-8") == "旧"
     assert not (tmp_path / "tweets.json").exists()
     assert (tmp_path / "zh.json").read_text(encoding="utf-8") == '"旧"'
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_ingress_interrupted_between_marker_and_tweets_is_retryable(
+    manual, tmp_path, monkeypatch
+):
+    import os
+
+    from src.nekoquote import merge, state
+    from src.scripts import re0_nekoquote as auto
+
+    tw = tmp_path / "tweets.json"
+    pending = tmp_path / "chain_pending.json"
+    write_json(tw, {})
+    mod = merge if manual else auto
+    monkeypatch.setattr(mod, "DATA", tmp_path)
+    monkeypatch.setattr(mod, "PENDING", pending)
+    one = {"2105311705297846272": "正文"}
+
+    def store():
+        if manual:
+            merge._store_new_tweets(tw, {}, one)
+        else:
+            auto._store_new_quotes(one)
+
+    original = os.replace
+    interrupted = False
+
+    def interrupt(src, dst, **kwargs):
+        nonlocal interrupted
+        if Path(dst) == tw and not interrupted:
+            assert state.pending_ids(pending) == set(one)
+            interrupted = True
+            raise PermissionError("tweets unavailable")
+        return original(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "replace", interrupt)
+    with pytest.raises(PermissionError, match="tweets unavailable"):
+        store()
+    with state.state_lock(tmp_path):
+        assert tw.read_text(encoding="utf-8") == "{}"
+        assert not pending.exists()
+        store()
+        assert state.pending_ids(pending) == set(one)
+        assert "正文" in tw.read_text(encoding="utf-8")

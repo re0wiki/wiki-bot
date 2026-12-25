@@ -19,10 +19,18 @@ def _table(*entries: Sequence[tuple[str, str, str]]) -> str:
 
 
 ENTRY_A: tuple[tuple[str, str, str], ...] = (
-    ("src", '"', "2026-01-01 https://twitter.com/nezumiironyanko/status/101"),
+    (
+        "src",
+        '"',
+        "2026-01-01 https://twitter.com/nezumiironyanko/status/2006515713438646272",
+    ),
 )
 ENTRY_B: tuple[tuple[str, str, str], ...] = (
-    ("src", '"', "2026-01-01 https://twitter.com/nezumiironyanko/status/102"),
+    (
+        "src",
+        '"',
+        "2026-01-01 https://twitter.com/nezumiironyanko/status/2006515713438646273",
+    ),
 )
 
 
@@ -31,6 +39,8 @@ def _run_verify(
 ) -> int:
     (tmp_path / "lua_base").mkdir(exist_ok=True)
     (tmp_path / "lua").mkdir(exist_ok=True)
+    (tmp_path / "main.lua").write_text(build.MAIN, encoding="utf-8")
+    (tmp_path / "tweets.json").write_text("{}", encoding="utf-8")
     if base_text is not None:
         (tmp_path / "lua_base" / "2026-01.lua").write_text(base_text, encoding="utf-8")
     if lua_text is not None:
@@ -82,17 +92,11 @@ def test_verify_not_blind_to_single_line_entries(monkeypatch, tmp_path):
     )
     assert _run_verify(monkeypatch, tmp_path, base, build.emit_table([])) == 1
 
-    # 跨月移动允许：全局 Counter 覆盖，不按单月文件隔离。
-    (tmp_path / "lua" / "2026-01.lua").write_text(
-        build.emit_table([]), encoding="utf-8"
-    )
-    moved = (
-        "local p = {} p.list = {"
-        '{src="https://twitter.com/nezumiironyanko/status/102"},'
-        '{src="https://twitter.com/nezumiironyanko/status/101"}'
-        "} return p"
-    )
-    (tmp_path / "lua" / "2026-02.lua").write_text(moved, encoding="utf-8")
+    # 单行源码的 ID 实际归属 2010-11；原月必须留下标准空表。
+    build.main(tmp_path)
+    assert (tmp_path / "lua/2026-01.lua").read_text(encoding="utf-8") == _table()
+    moved = (tmp_path / "lua/2010-11.lua").read_text(encoding="utf-8")
+    assert len(verify_rt.entries_of(moved)) == 2
     monkeypatch.setattr(verify_rt, "DATA", tmp_path)
     assert verify_rt.main() == 0
 

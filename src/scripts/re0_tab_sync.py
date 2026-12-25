@@ -1,11 +1,13 @@
 """系列导航 Tab 同步：新搬运页挂 Tab、Tab 模板补条目。
 
 机械规则（不满足即转报告页 User:IchiSanNi/tab_sync，不猜）：
-- 挂载：页面无 Tab 时，en prev/next 链上有 Tab 且 en 标题系列键（掩末位
-  数字段）一致的 zh 邻居参与表决，集合全票一致才挂（空集 = 邻居也未整理，不参与表决），
+- 挂载：页面无 Tab 时，en prev/next 链上有 Tab 且 en 规范终态标题系列键
+  （掩末位数字段；来源与邻居均先经 en 重定向归一，终态未确认不参与）一致的
+  zh 邻居参与表决，集合全票一致才挂（空集 = 邻居也未整理，不参与表决），
   且候选模板链接集须含至少一个邻居页（同源校验）；插入页首 Init/To do 行块后。
 - 补条目：锚定 en 链相邻页（即检查发起页自身）在模板中的条目行，next 插其后、
-  previous 插其前。要求：zh_page 与 en 目标系列键一致（排除跨季/跨章边界）、
+  previous 插其前。要求：来源与目标的 en 规范终态系列键一致（排除跨季/跨章
+  边界及重定向跨系列；终态未确认不强插）、
   目标与锚同词干同词尾（拆分篇词尾归一后比较，目标本身不得是拆分篇）、序号
   方向与链一致、锚行全模板唯一、所在块无注释、块内有同词干数字显示条目佐证
   显示文本可推导。候选模板 = 本页所挂 Tab ∪ 两跳父页的 Tab，唯一命中才执行。
@@ -110,6 +112,18 @@ def _series_key(title: str) -> str:
     全数字段掩码（骨架）会把 Season 2/3 抹成同形，丢失边界信息。
     """
     return re.sub(r"\d+(\D*)$", r"#\1", title)
+
+
+def _final_series_key(final_title: str | None) -> str | None:
+    """规范终态 en 标题的系列键；终态缺失/未确认返回 None（不放行写入）。"""
+    return _series_key(final_title) if final_title else None
+
+
+def _page_final_en(info: dict) -> str | None:
+    """页面的 en 规范终态；collect_checks 已写 en_final 时以它为准（含 None）。"""
+    if "en_final" in info:
+        return info["en_final"] or None
+    return info.get("en") or None
 
 
 def _parse_serial(title: str) -> tuple[str, int, str] | None:
@@ -274,15 +288,17 @@ def insert_entry(source: str, anchor: str, target: str, direction: str) -> str |
 
 
 def _neighbor_tabsets(
-    own_skel: str, checks: list[dict], pages: dict
+    own_skel: str | None, checks: list[dict], pages: dict
 ) -> dict[str, frozenset]:
-    """同系列键且有 Tab 的链上邻居及其 Tab 集合。"""
+    """同系列键（按各自 en 规范终态）且有 Tab 的链上邻居及其 Tab 集合。"""
     tabsets = {}
+    if not own_skel:
+        return tabsets
     for c in checks:
         t = c["zh_target"]
         if t is None or not pages.get(t, {}).get("tabs"):
             continue
-        if _series_key(pages[t]["en"]) != own_skel:
+        if _final_series_key(_page_final_en(pages[t])) != own_skel:
             continue  # 跨季/跨章边界的邻居不投票
         tabsets[t] = frozenset(pages[t]["tabs"])
     return tabsets
@@ -292,7 +308,7 @@ def mount_candidates(
     zh_page: str, checks: list[dict], pages: dict, tab_links: dict
 ) -> tuple[list[str] | None, str | None]:
     """挂载候选：同系列键邻居 Tab 全票一致且链接集含邻居页，返回 (tab 列表, 原因)。"""
-    own_skel = _series_key(pages[zh_page]["en"])
+    own_skel = _final_series_key(_page_final_en(pages[zh_page]))
     tabsets = _neighbor_tabsets(own_skel, checks, pages)
     if not tabsets:
         return None, "en 链上无同系列键的有 Tab zh 邻居"
@@ -580,8 +596,21 @@ def _append_entry(
     """返回 (完整遗留报告项或 None, 是否实际写入)。"""
     zh_page, target = c["zh_page"], c["zh_target"]
     label = f"[[{zh_page}]] → [[{target}]]：补条目 —— "
-    if _series_key(pages[zh_page]["en"]) != _series_key(c["en_target"]):
-        return label + "跨系列边界（en 标题系列键不一致），需人工判定归属 Tab", False
+    src_final = (
+        c["en_source_final"]
+        if "en_source_final" in c
+        else _page_final_en(pages[zh_page])
+    )
+    dst_final = c["en_target_final"] if "en_target_final" in c else c.get("en_target")
+    src_key = _final_series_key(src_final)
+    dst_key = _final_series_key(dst_final)
+    if not src_key or not dst_key:
+        return label + "en 规范终态未确认，不强插（需人工判定归属 Tab）", False
+    if src_key != dst_key:
+        return (
+            label + "跨系列边界（en 终态标题系列键不一致），需人工判定归属 Tab",
+            False,
+        )
     cands = append_candidates(zh_page, pages, tab_links)
     if not cands:
         return label + "本页与父页均无 Tab", False
@@ -673,19 +702,16 @@ def self_entry_step(
     live_union = set().union(*tab_links_live.values()) if tab_links_live else set()
     skip = {x for x in resolved if x in live_union}
     for p in self_entry_missing(pages, tab_links_live, skip):
-        own_skel = _series_key(pages[p]["en"]) if pages[p].get("en") else ""
+        own_skel = _final_series_key(_page_final_en(pages[p]))
         anchors = []
-        for c in checks:
-            if c["zh_page"] != p or not c["zh_target"]:
-                continue
-            nt_info = pages.get(c["zh_target"]) or {}
-            if (
-                own_skel
-                and nt_info.get("en")
-                and _series_key(nt_info["en"]) != own_skel
-            ):
-                continue  # 跨季/跨系列链上邻居不作反向锚
-            anchors.append((c["zh_target"], INVERT_DIRECTION[c["direction"]]))
+        if own_skel:
+            for c in checks:
+                if c["zh_page"] != p or not c["zh_target"]:
+                    continue
+                nt_info = pages.get(c["zh_target"]) or {}
+                if _final_series_key(_page_final_en(nt_info)) != own_skel:
+                    continue  # 跨季/跨系列或终态未确认的邻居不作反向锚
+                anchors.append((c["zh_target"], INVERT_DIRECTION[c["direction"]]))
         why, written = _append_self_entry(
             zh, p, anchors, sorted(pages[p]["tabs"]), write
         )

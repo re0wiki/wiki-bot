@@ -45,6 +45,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from pywikibot.exceptions import EditConflictError, NoCreateError
+from pywikibot.site import Namespace, NamespacesDict
 from src import atomic_json, wiki_http, wiki_text
 from src.wiki_write import wiki_write_lock
 
@@ -429,12 +431,13 @@ def split_categories(text: str) -> tuple[str, list[tuple[str, str]]]:
     pos = 0
     masked = active_text(text)
     for link in wikitextparser.parse(text).wikilinks:
-        ns, sep, name = link.target.partition(":")
+        target = re.sub(r"<!--.*?-->", "", link.target, flags=re.DOTALL)
+        ns, sep, name = target.partition(":")
         if not sep or ns.strip().casefold() not in {"category", "分类", "分類"}:
             continue  # [[:Category:X]] 是普通内链
         start, end = link.span
-        if masked[start:end] != text[start:end]:
-            continue  # 位于注释/nowiki 等失效区间内的链接不视为分类声明
+        if masked[start : start + 2] != "[[" or masked[end - 2 : end] != "]]":
+            continue  # 链接开闭括号位于注释/nowiki 等失效区间才不激活；内部注释不影响归类
         line_end = text.find("\n", end)
         if line_end == -1:
             line_end = len(text)
@@ -564,11 +567,67 @@ def has_meaningful_body(text):
 
 def _resolvable_link_targets(body):
     return {
-        m.group(1).strip()
-        for m in WIKILINK.finditer(active_text(body))
-        if not re.match(r"(?i)(Category|File|Image):", m.group(1))
-        and not re.match(r"[a-z][a-z-]*:", m.group(1))
+        t
+        for t in _link_targets(body)
+        if not re.match(r"(?i)(Category|File|Image):", t)
+        and not re.match(r"[a-z][a-z-]*:", t)
     }
+
+
+def _wikilink_parts(text):
+    """活动源码中的全部 [[...]]（含嵌套内外层）。
+
+    返回 (target_start, target_end, has_pipe, target, nested_in_target)：
+    target_start/target_end 是目标文字在原文中的坐标，不截断到内层 ]]
+    也不把显示文字（或图注）里的内链吞进外层目标。
+    """
+    masked = active_text(text)
+    stack, spans, i = [], [], 0
+    while i < len(masked) - 1:
+        two = masked[i : i + 2]
+        if two == "[[":
+            stack.append(i)
+            i += 2
+        elif two == "]]" and stack:
+            spans.append((stack.pop(), i + 2))
+            i += 2
+        else:
+            i += 1
+    parts = []
+    for start, end in sorted(spans):
+        body_end = end - 2
+        j, depth, pipe_at, nested_in_target = start + 2, 0, None, False
+        while j < body_end:
+            two = masked[j : j + 2]
+            if two == "[[":
+                if depth == 0 and pipe_at is None:
+                    nested_in_target = True
+                depth += 1
+                j += 2
+                continue
+            if two == "]]" and depth:
+                depth -= 1
+                j += 2
+                continue
+            if masked[j] == "|" and depth == 0:
+                pipe_at = j
+                break
+            j += 1
+        t_end = pipe_at if pipe_at is not None else body_end
+        parts.append(
+            (
+                start + 2,
+                t_end,
+                pipe_at is not None,
+                masked[start + 2 : t_end].strip(),
+                nested_in_target,
+            )
+        )
+    return parts
+
+
+def _link_targets(text):
+    return {t for _, _, _, t, _ in _wikilink_parts(text) if t}
 
 
 def _resolve_link_batch(batch, base_final):
@@ -741,30 +800,50 @@ def convert_template_names(text):
     return text
 
 
+_TITLE_NAMESPACES = NamespacesDict(Namespace.builtin_namespaces())
+
+
+def _site_title_key(title):
+    """按离线站点的内置命名空间判断首字母，保留链接类型和原始锚点。"""
+    base, marker, anchor = title.partition("#")
+    bare = base.removeprefix(":")
+    prefix, sep, rest = bare.partition(":")
+    ns = _TITLE_NAMESPACES.lookup_name(prefix) if prefix and sep else None
+    # 「角色:」和「Re:」均属主空间标题的一部分，冒号后不是标题首字母。
+    name = wiki_text.normalize(rest if ns is not None else bare)
+    return base.startswith(":"), ns.id if ns is not None else 0, name, marker + anchor
+
+
 def convert_links(text, mapping):
     """en 内链目标 → zh 最终目标（resolve_links 的映射）；显示文字留给 agent 翻译。
 
-    首字母大小写回退：前置 cosmetic 的 cleanUpLinks 会把 [[Meteor|meteor]]
-    折叠成 [[meteor]]（MediaWiki 首字母大小写等价、管道冗余），而映射键是
-    en 原标题的大小写，直接查找会漏。
+    站点标题身份查找（空格/下划线归一、首字母大小写等价，命名空间与锚点各自保持）：
+    前置 cosmetic 的 cleanUpLinks 会把 [[Meteor|meteor]] 折叠成 [[meteor]]、把
+    [[Test_Page|Caption]] 写成 [[Test Page|Caption]]，而映射键是 en 原标题拼写，
+    按站点标题身份回查映射；有映射一律转换到终态。
+    只替换各层链接自己的目标区间，图注/显示文字里的内链同样遍历且不被截断。
     """
+    by_key = {}
+    for k, v in mapping.items():
+        by_key.setdefault(_site_title_key(k), v)
 
-    def repl(m):
-        target, pipe = m.group(1).strip(), m.group(2)
-        hit = mapping.get(target)
-        if hit is None and target:
-            for variant in (
-                target[0].upper() + target[1:],
-                target[0].lower() + target[1:],
-            ):
-                hit = mapping.get(variant)
-                if hit is not None:
-                    break
+    def lookup(target):
+        if not target:
+            return None
+        if target in mapping:
+            return mapping[target]
+        return by_key.get(_site_title_key(target))
+
+    edits = []
+    for t_start, t_end, has_pipe, target, nested_in_target in _wikilink_parts(text):
+        if not target or nested_in_target:
+            continue
+        hit = lookup(target)
         if hit is not None:
-            return f"[[{hit}{pipe or '|' + target}]]"
-        return m.group(0)
-
-    return re.sub(r"\[\[([^\]|]+)(\|[^\]]*)?\]\]", repl, text)
+            edits.append((t_start, t_end, hit if has_pipe else f"{hit}|{target}"))
+    for a, b, repl in sorted(edits, reverse=True):
+        text = text[:a] + repl + text[b:]
+    return text
 
 
 CJK = re.compile(r"[一-鿿]")
@@ -1099,7 +1178,7 @@ def _readback_revision(title):
 
 
 @wiki_write_lock()
-def stamp_page(title, revid, reason, base_revid=None, base_text=None):
+def stamp_page(title, revid, reason, base_revid=None, base_text=None, timestamp=None):
     """机械打同步标记（skip/auto-skip 的 wiki 写入；内容编辑走 publish/republish）。
 
     必须传入决策时的显式 zh 基线 base_revid（及可选 base_text）：页面须存在且非重定向，
@@ -1113,15 +1192,12 @@ def stamp_page(title, revid, reason, base_revid=None, base_text=None):
             "打标必须显式传入决策时的 zh 基线 revid，拒绝仅凭标题打标"
         )
     _check_stamp_baseline(title, base_revid, base_text)
-    summary = f"{SUMMARY_PREFIX}{revid} 同步标记：{reason}"
     site = pywikibot.Site("zh", "re0")
     site.login()
     if site.user() != BOT:
         raise RuntimeError("打标账号不符")
     live = _check_stamp_baseline(title, base_revid, base_text)
-    final_text = add_marker(live, f"<!-- LLM: revid {revid}; {now_iso()} -->").rstrip(
-        "\n"
-    )
+    summary, final_text = _stamp_payload(revid, reason, live, timestamp or now_iso())
     page = pywikibot.Page(site, title)
     page.text = final_text
     # 标记改动读者不可见，但属低频单页编辑，与管线一致不带 bot flag
@@ -1189,6 +1265,10 @@ def _auto_skip_missing_en(
         stamp_page(title, "-", reason, zh_revid, zh_text)
     except PostSaveVerifyError:
         raise  # 写后未确认（可能已落账或覆盖并发编辑）：响亮报错，不按暂缓吞掉
+    except (EditConflictError, NoCreateError) as exc:
+        # 站点明确拒绝（版本冲突/创建受限的删除拒绝）：已知未写入，暂缓本轮
+        print(f"auto-skip 暂缓: {title}（提交被拒：{exc}）")
+        return False
     except StampBaselineError as exc:
         print(f"auto-skip 暂缓: {title}（{exc}）")
         return False
@@ -1198,10 +1278,17 @@ def _auto_skip_missing_en(
 
 
 def _has_substantial_body(body):
-    return any(
-        len(line) > 20 and not line.startswith("=")
-        for line in active_text(body).splitlines()
+    lines = (line.strip() for line in active_text(body).splitlines())
+    return any(len(line) > 20 and not line.startswith("=") for line in lines)
+
+
+def _stamp_payload(revid, reason, base_text, ts):
+    """打标提交的 (编辑摘要, 定稿正文)；skip 持久化打标意图与 stamp_page 共用。"""
+    summary = f"{SUMMARY_PREFIX}{revid} 同步标记：{reason}"
+    final_text = add_marker(base_text, f"<!-- LLM: revid {revid}; {ts} -->").rstrip(
+        "\n"
     )
+    return summary, final_text
 
 
 def _candidate_en_source(zh_text):
@@ -1256,6 +1343,9 @@ def evaluate_candidate(item):
             )
         except PostSaveVerifyError:
             raise
+        except (EditConflictError, NoCreateError) as exc:
+            print(f"auto-skip 暂缓: {title}（提交被拒：{exc}）")
+            return None
         except StampBaselineError as exc:
             print(f"auto-skip 暂缓: {title}（{exc}）")
             return None
@@ -1605,7 +1695,9 @@ def _wip_revision_page(meta):
         titles=meta["title"],
         rvprop="ids|user|comment|content",
         rvslots="main",
-        rvlimit="20" if meta.get("pending_publish") else "1",
+        rvlimit=(
+            "20" if meta.get("pending_publish") or meta.get("pending_stamp") else "1"
+        ),
     )
     pages = r.get("query", {}).get("pages") or []
     if not pages:
@@ -1650,6 +1742,7 @@ def _verify_wip_edit(slug, meta, rev, *, stamp):
             if meta.get("published"):
                 raise ValueError("已发布内容 WIP 线上最新却是纯打标编辑")
             _verified_revision_text(meta, rev, stamp=True)
+            _check_legacy_stamp_binding(slug, meta, rev)
         else:
             verify_edit(slug, meta, rev)
     except (SystemExit, ValueError) as exc:
@@ -1657,6 +1750,73 @@ def _verify_wip_edit(slug, meta, rev, *, stamp):
             raise
         return "隔离", f"管线编辑核验未通过：{exc}"
     return "收尾", "核验通过"
+
+
+def _check_legacy_stamp_binding(slug, meta, rev):
+    """无 pending_stamp 的旧打标记录：同样核对父修订与基线加标记后的全文。"""
+    base = meta["zh_revid"]
+    if rev.get("parentid") != base or not isinstance(rev.get("parentid"), int):
+        raise ValueError(f"打标父修订 {rev.get('parentid')} 不符（期望 {base}）")
+    zh_file = WORK / f"{slug}.zh.txt"
+    if not zh_file.exists():
+        raise ValueError("缺少 zh 基线文件，无法核对旧打标全文")
+    content = (rev.get("slots") or {}).get("main", {}).get("content")
+    matches = list(MARKER_RE.finditer(content or ""))
+    if len(matches) != 1 or not isinstance(content, str):
+        raise ValueError("打标正文缺少唯一同步标记")
+    zh_old = zh_file.read_text(encoding="utf-8")
+    expected = add_marker(zh_old, matches[0].group(0)).rstrip("\n")
+    if content.rstrip("\n") != expected:
+        raise ValueError("打标正文与基线加预期标记不符")
+
+
+def _match_pending_stamp(pending, r):
+    """未决打标必须同时满足基线、父修订、账号、精确摘要、唯一标记与全文哈希。"""
+    base = pending.get("base_revid")
+    rid = r.get("revid")
+    if (
+        not isinstance(base, int)
+        or not isinstance(pending.get("sha256"), str)
+        or not isinstance(pending.get("summary"), str)
+        or not isinstance(rid, int)
+        or rid <= base
+        or r.get("parentid") != base
+        or r.get("user") != BOT
+        or r.get("comment") != pending["summary"]
+    ):
+        return False
+    content = (r.get("slots") or {}).get("main", {}).get("content")
+    if not isinstance(content, str) or is_redirect_text(content):
+        return False
+    markers = MARKER_RE.findall(content)
+    if len(markers) != 1 or markers[0][0] != str(pending.get("en_revid")):
+        return False
+    digest = hashlib.sha256(content.rstrip("\n").encode("utf-8")).hexdigest()
+    return digest == pending["sha256"]
+
+
+def _pending_stamp_action(meta, revs):
+    """核对未决打标；只有最新修订精确等于本次打标稿才收尾。"""
+    pending = meta["pending_stamp"]
+    base = pending.get("base_revid")
+    rev0 = revs[0]
+    if isinstance(base, int) and rev0.get("revid") == base:
+        return "丢弃", "待确认打标未落账（仍为基线修订），按最新状态重备"
+    matched = next((r for r in revs if _match_pending_stamp(pending, r)), None)
+    if matched is None:
+        return (
+            "隔离",
+            "存在未确认打标写入记录，线上修订的父修订/正文/摘要与打标意图不符，保留现场",
+        )
+    if matched["revid"] == rev0.get("revid"):
+        return "收尾", "未决打标核验通过"
+    return (
+        "隔离",
+        (
+            f"未决打标已确认落账（revid {matched['revid']}），但其后又有新修订"
+            f"（最新 revid {rev0.get('revid')}），保留现场核对"
+        ),
+    )
 
 
 def _pending_publish_action(slug, meta, revs):
@@ -1700,13 +1860,16 @@ def _wip_action(slug, meta, page):
     """未发布的旧备料可丢弃；已发布或有未决写入的稿件无法核对则保留现场。"""
     published = bool(meta.get("published"))
     pending = isinstance(meta.get("pending_publish"), dict)
+    pending_stamp = isinstance(meta.get("pending_stamp"), dict)
     if "missing" in page:
-        if published or pending:
+        if published or pending or pending_stamp:
             return "隔离", "发布后页面已删除"
         return "丢弃", "页面已删除"
     revs = page.get("revisions")
     if not revs:
         raise RuntimeError(f"wip 页面缺修订记录：{meta['title']}")
+    if pending_stamp:
+        return _pending_stamp_action(meta, revs)
     if pending:
         action = _pending_publish_action(slug, meta, revs)
         if action is not None:
@@ -2034,21 +2197,54 @@ TODO_FULFILLED = ("本页翻译结果不准确", "AI翻译", "由 K3 翻译自�
 def strip_todo(line):
     """页首 To do 清理：只移除含 TODO_FULFILLED 精确子串的「；」分段。
 
-    清空则还原裸模板；其他段（包括其他 K3/AI 措辞）原样保留。
+    复用顶层模板与参数分段，容忍 Template:/模板: 前缀、多行参数与尾随「；」；
+    清空则还原裸 {{To do}}，其他段（包括其他 K3/AI 措辞）保留。
     """
-    m = re.fullmatch(r"\{\{\s*To do\s*\|(.+)\}\}", line.strip())
-    if not m:
-        return line
-    kept = [
-        seg
-        for seg in m.group(1).split("；")
-        if not any(k in seg for k in TODO_FULFILLED)
-    ]
-    if kept == [m.group(1)]:
-        return line
-    if not kept:
+    canon = _canon_todo_form(line, clean=True)
+    return canon if canon is not None else line
+
+
+def _todo_param_parts(text):
+    """单个 To do 模板调用的参数值列表（不带前导 |）；非 To do 返回 None。"""
+    s = text.strip()
+    spans = _top_template_spans(s)
+    if len(spans) != 1 or spans[0] != (0, len(s)):
+        return None
+    name = _template_span_name(s)
+    if not name:
+        return None
+    bare = re.sub(r"(?i)^(?:Template|模板)\s*:\s*", "", name.strip()).strip()
+    if bare.casefold() != "to do":
+        return None
+    parts = split_top_pipes(s, 0)
+    if len(parts) == 1:
+        return []
+    inner = s[len(parts[0]) : len(s) - 2]
+    return [piece[1:].strip() for piece in split_top_pipes(inner, 1)[1:]]
+
+
+def _canon_todo_form(text, *, clean):
+    """To do 的规范比较形态；clean=False 只归一布局与前缀，不替 agent 删段。"""
+    params = _todo_param_parts(text)
+    if params is None:
+        return None
+    out_params = []
+    for val in params:
+        segs = [
+            seg.strip()
+            for seg in val.split("；")
+            if seg.strip() and (not clean or not any(k in seg for k in TODO_FULFILLED))
+        ]
+        if segs:
+            out_params.append("；".join(segs))
+    if not out_params:
         return "{{To do}}"
-    return "{{To do|" + "；".join(kept) + "}}"
+    return "{{To do|" + "|".join(out_params) + "}}"
+
+
+def _canon_head_item(template_span):
+    canon = _canon_todo_form(template_span, clean=False)
+    return canon if canon is not None else template_span
 
 
 def _verified_revision_text(meta, rev, *, stamp=False):
@@ -2078,17 +2274,14 @@ def _verify_frame_baselines(zh_old, new_text):
     new_head, new_body, new_tail = split_zh_frame(new_text)
     if not has_meaningful_body(new_text):
         sys.exit("正文为空：去除框架、分类与同步标记后没有可保留内容，拒绝 done")
-    if new_head != [strip_todo(line) for line in old_head]:
+    expected_head = [_canon_head_item(strip_todo(line)) for line in old_head]
+    if [_canon_head_item(x) for x in new_head] != expected_head:
         sys.exit("页首模板块被改动（唯一允许的改动是按规则清理 To do 的翻译类标注）")
     if new_tail != old_tail:
         sys.exit("语言链接尾块被改动（目标、数量与顺序必须与 prepare 基线逐字一致）")
     if [line for _, line in new_categories] != publication_categories(old_categories):
         sys.exit("分类与 zh 基线不符（保留原行、排序键和顺序，机翻待校对恰一条）")
     return old_body, new_body
-
-
-def _link_targets(text):
-    return {m.group(1).strip() for m in WIKILINK.finditer(active_text(text))}
 
 
 def _classify_link(target):
@@ -2117,8 +2310,15 @@ def _verify_link_baselines(old_body, new_body, conv, meta):
             | set(meta["unresolved_links"])
         ),
     }
+    allowed_keys = {
+        kind: {_site_title_key(u) for u in urls} for kind, urls in allowed.items()
+    }
     new_links = _link_targets(new_body)
-    bad = sorted(t for t in new_links if t not in allowed[_classify_link(t)])
+    bad = sorted(
+        t
+        for t in new_links
+        if _site_title_key(t) not in allowed_keys[_classify_link(t)]
+    )
     if bad:
         sys.exit("内链校验失败: " + ", ".join(bad))
 
@@ -2135,6 +2335,13 @@ def _verify_template_baselines(slug, old_body, new_body, conv):
         sys.exit(f"模板校验失败: 新增 {sorted(tpl_bad)}")
 
 
+def _verify_content_baselines(slug, meta, zh_old, new_text, conv):
+    """无需线上状态的正文/页首/分类/内链/模板校验；publish 保存前与 done 共用。"""
+    old_body, new_body = _verify_frame_baselines(zh_old, new_text)
+    _verify_link_baselines(old_body, new_body, conv, meta)
+    _verify_template_baselines(slug, old_body, new_body, conv)
+
+
 def verify_edit(slug, meta, rev=None):
     """done 的机械核验（cmd_done 与 prepare 的 wip 收尾共用）；不过即响亮退出。
 
@@ -2142,9 +2349,10 @@ def verify_edit(slug, meta, rev=None):
     - 最新编辑是本账号的管线内容发布，摘要和唯一标记都指向备料 en 版本；
     - 去除同步标记、分类与真正页首框架后仍有正文（Quote/Infobox 计为内容）；
     - 页首模板块除 To do 翻译类标注清理外逐行不变，语言链接尾块逐字不变；
-    - 正文内链目标（按 页面/文件/分类/语言链接 分类）与模板调用
-      不超出 link_map ∪ 未解析名 ∪ conv 骨架 ∪ zh 现文的白名单
-      （模板另含 nouns.txt 注入专名的模板值——Elf = {{Elf}} 类按令使用）；
+    - 正文内链目标按站点标题身份（_site_title_key：空格/下划线与首字母大小写等价，
+      命名空间与锚点独立）在 link_map 终态值、未解析名与 zh 已有目标（文件另含 conv 骨架
+      出现的）白名单内核验；
+    - 模板调用不超出 conv 骨架 ∪ zh 现文 ∪ nouns.txt 注入专名模板值的白名单；
     - 分类行与 zh 基线一致，机翻待校对恰一条（人类校对后手动摘除）。
     """
     if rev is None:
@@ -2152,6 +2360,8 @@ def verify_edit(slug, meta, rev=None):
         if "missing" in p or not p.get("revisions"):
             sys.exit("done 核验失败：页面不存在或缺最新修订")
         rev = p["revisions"][0]
+    if meta.get("pending_stamp"):
+        sys.exit("存在未确认的打标写入记录，不能用 done 清场；请先运行 prepare 核对")
     if meta.get("pending_publish") and not _match_pending_publish(meta, [rev]):
         sys.exit("未决稿与修订、父修订或管线身份不符，拒绝清场，请核对后 requeue")
     raw_text = rev["slots"]["main"]["content"]
@@ -2177,9 +2387,7 @@ def verify_edit(slug, meta, rev=None):
         sys.exit(
             f"缺少 WIP 基线文件（{Path(exc.filename).name}），无法核验；请核对后 requeue"
         )
-    old_body, new_body = _verify_frame_baselines(zh_old, new_text)
-    _verify_link_baselines(old_body, new_body, conv, meta)
-    _verify_template_baselines(slug, old_body, new_body, conv)
+    _verify_content_baselines(slug, meta, zh_old, new_text, conv)
 
 
 def publication_categories(categories):
@@ -2230,6 +2438,18 @@ def save_publication(slug, meta, new_text, base_revid, zh_old, live):
     final_text = finalize_new_text(new_text, meta["en_revid"], zh_old).rstrip("\n")
     if is_redirect_text(final_text):
         sys.exit("最终成稿是重定向页（#REDIRECT），拒绝保存覆盖条目")
+    # 保存前先跑与 done 同一套内容核验（定稿后文本，摘除标记再拆页首）；
+    # done 仍独立回读线上最新修订再跑一次，不凭保存回执清场。
+    conv_path = WORK / f"{slug}.conv.txt"
+    if not conv_path.exists():
+        sys.exit(f"缺少备料骨架 {conv_path.name}，无法核验成稿，拒绝保存")
+    _verify_content_baselines(
+        slug,
+        meta,
+        zh_old,
+        MARKER_RE.sub("", final_text),
+        conv_path.read_text(encoding="utf-8"),
+    )
     model = execution_model()
     tagged = any(
         f"Category:{name}" == PROOFREAD_CAT for name, _ in split_categories(live)[1]
@@ -2311,6 +2531,10 @@ def cmd_publish(slug):
             "拒绝重投 publish；请运行 prepare 由 resolve_wip 核对恢复，线上仍为合规管线稿时"
             "可直接 done，或人工核对后运行 requeue 归档重排"
         )
+    if meta.get("pending_stamp"):
+        sys.exit(
+            "该 WIP 存在未确认的打标写入记录，拒绝 publish；请先运行 prepare 核对恢复"
+        )
     new_text = read_new_text(slug)
     live, live_revid, _ = get_page(ZH_API, meta["title"])
     zh_old = (WORK / f"{slug}.zh.txt").read_text(encoding="utf-8")
@@ -2339,6 +2563,8 @@ def cmd_republish(slug):
             "上次写入未确认，拒绝 republish 重投；先运行 prepare 核对或人工核对后运行 "
             f"{_requeue_cmd(meta['title'])}"
         )
+    if meta.get("pending_stamp"):
+        sys.exit("存在未确认的打标写入记录，拒绝 republish；请先运行 prepare 核对恢复")
     new_text = read_new_text(slug)
     published = meta.get("published")
     if (
@@ -2402,6 +2628,10 @@ def cmd_skip(slug, reason):
         sys.exit(
             "该 WIP 存在未确认的发布写入记录，拒绝 skip 盖标；请先由 prepare 核对或人工确认后 done/requeue"
         )
+    if meta.get("pending_stamp"):
+        sys.exit(
+            "该 WIP 存在未确认的打标写入记录，拒绝重复 skip；请先运行 prepare 核对恢复"
+        )
     zh_file = WORK / f"{slug}.zh.txt"
     if not zh_file.exists():
         sys.exit(f"缺少 prepare 基线 {zh_file}，拒绝 skip")
@@ -2416,12 +2646,42 @@ def cmd_skip(slug, reason):
         sys.exit(
             "基线不一致：zh 最新源码/revid 与 prepare 基线不符，拒绝按旧判断 skip（保留 WIP）"
         )
+    # 提交前持久化打标意图（操作类型、基线、en 版本、目标摘要与目标全文哈希）：
+    # 服务端已保存但回包丢失等未决场景由 resolve_wip 按同一判据核对，正确落账才清场。
+    ts = now_iso()
+    summary, final_text = _stamp_payload(meta["en_revid"], reason, zh_old, ts)
+    meta_path = WORK / f"{slug}.meta.json"
+    write_json(
+        meta_path,
+        {
+            **meta,
+            "pending_stamp": {
+                "op": "stamp",
+                "base_revid": base_revid,
+                "en_revid": meta["en_revid"],
+                "sha256": hashlib.sha256(final_text.encode("utf-8")).hexdigest(),
+                "summary": summary,
+            },
+        },
+        indent=1,
+    )
     try:
-        stamp_page(meta["title"], meta["en_revid"], reason, base_revid, zh_old)
+        stamp_page(
+            meta["title"],
+            meta["en_revid"],
+            reason,
+            base_revid,
+            zh_old,
+            timestamp=ts,
+        )
     except PostSaveVerifyError as exc:
+        # 已知回读异常并已隔离，恢复原 meta 字段，避免残留意图阻塞人工后续处理
+        write_json(meta_path, meta, indent=1)
         _quarantine_add(meta["title"], str(exc), "wip")
         sys.exit(str(exc))
-    except StampBaselineError as exc:
+    except (StampBaselineError, EditConflictError, NoCreateError) as exc:
+        # 保存前基线变化或站点明确冲突/删除拒绝：确定未写入，恢复原 meta，保留 WIP 可重试
+        write_json(meta_path, meta, indent=1)
         sys.exit(str(exc))
     clean_work(slug)
     print(f"skipped: {meta['title']}（{reason}，en revid {meta['en_revid']}）")

@@ -4,6 +4,7 @@ user-fixes.py 由 pwb/pywikibot/fixes.py 末尾 exec 进自己的 globals（同 
 的加载路径），user_fixes 字典从 pywikibot.fixes 取。
 """
 
+import pytest
 import regex as re
 
 from pywikibot import textlib
@@ -181,3 +182,164 @@ def test_translation_category_protects_only_first_complete_boundary():
         "{{Category redirect|精灵}} {{Seirei or Elf}} {{Category redirect|精靈}}\n"
         "{{Category redirect|{{Foo|精灵}} 精灵}} {{Seirei or Elf}}"
     )
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{{Category_redirect|精灵}}",
+        "{{Category_redirect|精靈}}",
+        "{{category_redirect|精灵}}",
+        "{{ Category_redirect | 精靈 }}",
+        "{{Category redirect|精灵|sort}}",
+    ],
+)
+def test_category_redirect_variants_keep_downstream_target(template):
+    """下划线/空格/大小写形式的分类软重定向不得被插入模板，且分类程序读回原目标。"""
+    from repo_loader import load_module
+
+    cat = load_module("re0_category", "src/scripts/re0_category.py")
+    out = apply_translation_fix(template + "\n裸 精靈 与 精灵。")
+    assert template in out
+    assert "裸 {{Seirei or Elf}} 与 {{Seirei or Elf}}。" in out
+
+    _, redirects, _, _ = cat.claim_category_mappings({"Category:旧分类": out})
+    target = redirects.get("Category:旧分类")
+    m = cat.CAT_RD_RE.search(out)
+    expected = "精靈" if "精靈" in template else "精灵"
+    assert m is not None and m.group(1) == expected
+    assert target == expected and "{{" not in target
+
+
+@pytest.mark.parametrize(
+    "word",
+    [
+        "禁書與謎之精靈",
+        "精靈騎士",
+        "精靈術",
+        "契約精靈",
+        "準精靈",
+        "術語:精靈",
+        "人工精靈",
+        "自然精靈",
+        "大精靈",
+        "邪精靈",
+        "微精靈",
+    ],
+)
+def test_seirei_guard_contexts_expand_traditional(word):
+    assert apply_translation_fix(word) == word
+    assert apply_translation_fix("正文" + word + "正文") == "正文" + word + "正文"
+
+
+def test_seirei_bare_traditional_and_positive_controls_convert():
+    out = apply_translation_fix("精靈 正文精靈 [[凛果|凛果]] [[Category:精靈]]")
+    assert (
+        out
+        == "{{Seirei or Elf}} 正文{{Seirei or Elf}} [[凛果|{{Ringa}}]] [[Category:精靈]]"
+    )
+
+
+def test_misc_and_date_protect_filename_targets_not_captions_or_prose():
+    import importlib
+
+    from src.tools.llm_translate import apply_fix as apply_fix_real
+
+    ufx = importlib.import_module("pywikibot.fixes")
+    misc = ufx.fixes["misc"]
+    date = ufx.fixes["date"]
+
+    text = (
+        "<gallery>\n"
+        "アル・テスト.png|说明 ・\n"
+        "无扩展名贝阿托莉丝|图注\n"
+        "</gallery>\n"
+        "[[File:アル・テスト.png|thumb|说明 ・]]\n"
+        "| image = 贝阿托莉丝.png\n"
+        "| cover = Monthly Comic Alive July 2026 Cover.png\n"
+        "散文 ・ “引号” 发售于 July 2026 或叫贝阿托莉丝。\n"
+    )
+    m_out = apply_fix_real(text, misc)
+    assert "アル・テスト.png|说明 ·" in m_out
+    assert "[[File:アル・テスト.png|thumb|说明 ·]]" in m_out
+    assert "无扩展名贝阿托莉丝|图注" in m_out
+    assert "「引号」" in m_out
+    assert "散文 ·" in m_out
+
+    d_out = apply_fix_real(m_out, date)
+    assert "| cover = Monthly Comic Alive July 2026 Cover.png" in d_out
+    assert "| image = 贝阿托莉丝.png" in d_out
+    assert "散文 · 「引号」 发售于 2026-07 或叫贝阿托莉丝。" in d_out
+
+
+def _run_replace_fix(monkeypatch, fix_name, text):
+    from unittest.mock import Mock
+
+    from test_fork_maintenance import replace_bot
+
+    bot = replace_bot(monkeypatch, fix_name, always=True)
+    state = {"text": text}
+    calls = []
+
+    def fake_user_put(page, old, new, **kwargs):
+        calls.append((old, new))
+        state["text"] = new
+        return True
+
+    monkeypatch.setattr(bot, "userPut", fake_user_put)
+    bot.treat(Mock(title=Mock(return_value="角色:测试"), text=text))
+    return state["text"], len(calls)
+
+
+def test_isbn_fix_preserves_all_media_filenames_and_normalizes_prose(monkeypatch):
+    text = (
+        "<gallery>\n"
+        "ISBN Number 1234.png|图注\n"
+        "File:ISBN Number 1234.png\n"
+        "</gallery>\n"
+        "[[File:ISBN Number 1234.png|thumb|说明]]\n"
+        "{{Infobox book\n| image = ISBN Number 1234.png\n}}\n"
+        "正文引用 ISBN Number 1234 一次。\n"
+    )
+    out, n = _run_replace_fix(monkeypatch, "isbn", text)
+    assert n == 1
+    assert "ISBN Number 1234.png|图注" in out
+    assert "File:ISBN Number 1234.png" in out
+    assert "[[File:ISBN Number 1234.png|thumb|说明]]" in out
+    assert "| image = ISBN Number 1234.png" in out
+    assert "正文引用 ISBN 1234 一次。" in out
+    out2, n2 = _run_replace_fix(monkeypatch, "isbn", out)
+    assert out2 == out and n2 == 0
+
+
+def test_gallery_inline_tabber_label_preserves_file_and_body(monkeypatch):
+    text = (
+        "<tabber>Anime=<gallery>Anime=1.png|Anime=1</gallery>\n|-|Arc 2=图注</tabber>"
+    )
+    expected = (
+        "<tabber>动画=<gallery>Anime=1.png|Anime=1</gallery>\n|-|第2章=图注</tabber>"
+    )
+    assert _run_replace_fix(monkeypatch, "gallery", text)[0] == expected
+    assert _run_replace_fix(monkeypatch, "gallery", expected) == (expected, 0)
+
+
+def test_gallery_fix_translates_only_tabber_labels(monkeypatch):
+    text = (
+        "<tabber>\n"
+        "Anime=\n"
+        "<gallery>\n"
+        "Anime=1.png|Anime=1\n"
+        "</gallery>\n"
+        "|-| Season 2 =\n"
+        "普通.png|Manga=1\n"
+        "</tabber>\n"
+        "散文 Anime=1 与 Manga=2。\n"
+    )
+    out, n = _run_replace_fix(monkeypatch, "gallery", text)
+    assert n >= 1
+    assert "\n动画=\n" in out and "|-| 第二季 =" in out
+    assert "Anime=1.png|Anime=1" in out
+    assert "普通.png|Manga=1" in out
+    assert "散文 Anime=1 与 Manga=2。" in out
+    out2, n2 = _run_replace_fix(monkeypatch, "gallery", out)
+    assert out2 == out and n2 == 0

@@ -1289,3 +1289,116 @@ def test_tools_with_real_shared_helpers(tmp_path, monkeypatch):
     hits, total = aw.scan(site=fake_site)
     assert total == 2
     assert hits["en"]["Kaiji Tang"] == {"角色:X", "角色:Y"}
+
+
+# ── R20 regressions ───────────────────────────────────────────
+
+
+def test_inventory_nested_braces_and_shared_param(tmp_path, monkeypatch, wiki_stubs):
+    mod = load_tool("template_inventory")
+    nested = "{{Documentation|content={{Foo}}}}"
+    both = "{{Documentation|content={{A|{{B}}}}|1=Shared/doc}}"
+    assert mod.extract_doc_call(nested) == nested
+    assert mod.parse_doc_params(nested) == (True, None)
+    assert mod.doc_content_param(nested) is True
+    assert mod.extract_doc_call(both) == both
+    assert mod.parse_doc_params(both) == (True, "Shared/doc")
+    # 负对照：content 空白或无共享页时不误判
+    assert mod.parse_doc_params("{{Documentation|content={{Foo}}|1=   }}") == (
+        True,
+        None,
+    )
+    assert (
+        mod.parse_doc_params("{{Documentation|content=   |1=Shared/doc}}")[0] is False
+    )
+
+    wiki_stubs["set_pages"](
+        {
+            10: {
+                "Template:Both": both,
+                "Template:Shared/doc": "共享文档",
+            }
+        }
+    )
+
+    class FakeCat:
+        def __init__(self, site, title):
+            pass
+
+        def members(self):
+            return iter(())
+
+    monkeypatch.setattr(pywikibot, "Category", FakeCat)
+    inv = mod.main(site=object(), out_path=tmp_path / "inv.json")["inventory"]
+    row = inv["Template:Both"]
+    assert row["doc_via_content_param"] is True
+    assert row["shared_doc_page"] == "Template:Shared/doc"
+    assert row["has_shared_doc"] is True
+    assert row["has_any_doc"] is True
+
+
+def test_complexity_score_uses_transcluded_length_only(
+    tmp_path, monkeypatch, wiki_stubs
+):
+    base = "{{#if:a|b}}"
+    noisy = base + "<noinclude>" + "字" * 20000 + "</noinclude>"
+    wiki_stubs["set_pages"](
+        {
+            10: {
+                "Template:Plain": base,
+                "Template:NoisyDoc": noisy,
+                "Template:Comment": base + "<!--" + "文" * 20000 + "-->",
+                "Template:ExtraFunc": base + "{{#expr:1+2}}",
+            }
+        }
+    )
+    mod = load_tool("template_complexity")
+    rows = mod.main(site=object(), out_path=tmp_path / "c.json")
+    by_title = {r["title"]: r for r in rows}
+    plain = by_title["Template:Plain"]
+    doc = by_title["Template:NoisyDoc"]
+    assert plain["score"] == pytest.approx(doc["score"])
+    assert plain["len"] == doc["len"] == by_title["Template:Comment"]["len"]
+    assert doc["source_len"] > plain["source_len"] + 19000
+    assert by_title["Template:ExtraFunc"]["score"] > plain["score"]
+
+
+def test_wikipedia_language_codes_namespaces_and_empty_targets(monkeypatch, wiki_stubs):
+    wiki_stubs["set_pages"](
+        {
+            0: {
+                "P1": (
+                    "[[wikipedia:Category:Living people]] [[wikipedia:zh:测试]] "
+                    "[[wikipedia:en:]] [[wikipedia:]] [[wikipedia:Category:]] "
+                    "[[wikipedia:zh-min-nan:Foo]] [[wikipedia:bat-smg:Bar]] "
+                    "[[wikipedia:Foo:Bar]] [[wikipedia:Unknownlang:Title]] "
+                    "[[wikipedia:en:Category:Living people]]"
+                )
+            }
+        }
+    )
+    hits, total = aw.scan(site=object())
+    assert total == 1
+    assert hits["en"]["Category:Living people"] == {"P1"}
+    assert "category" not in hits
+    assert "Living people" not in hits.get("category", {})
+    assert "En:" not in hits["en"] and "en:" not in hits["en"]
+    assert "Category:" not in hits["en"]
+    assert set(hits["zh"]) == {"测试"}
+    assert "Foo" in hits["zh-min-nan"]
+    assert "Bar" in hits["bat-smg"]
+    # 未知前缀不猜语言码，保留原目标单列
+    assert "foo" not in hits and "unknownlang" not in hits
+    found_targets = {
+        t
+        for group in hits.values()
+        for t in group
+        if t in ("Foo:Bar", "Unknownlang:Title")
+    }
+    assert found_targets == {"Foo:Bar", "Unknownlang:Title"}
+    unknown_keys = [
+        k
+        for k, group in hits.items()
+        if "Foo:Bar" in group or "Unknownlang:Title" in group
+    ]
+    assert len(unknown_keys) == 1

@@ -1212,6 +1212,99 @@ def test_import_videos_timeout_unseen_persists_pending(monkeypatch, tmp_path):
     assert "vid-lost" in json.loads(state_file.read_text(encoding="utf-8"))
 
 
+def test_import_videos_default_ids_reconciles_pending_readonly_and_imports_new(
+    monkeypatch, tmp_path
+):
+    """缺省 existing_ids 时对待核项做只读回读核销：不重投 pending、不阻断新导入。"""
+    site = FakeWikiSite("zh")
+    # vid-done 已落库但标题轮换（en 原名查不到同名页），vid-missing 仍未落库
+    site.add_youtube_video("Rotated YT Title", "vid-done")
+    state_file = tmp_path / "pending.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "vid-done": {"title": "Old Name", "reason": "unclear"},
+                "vid-missing": {"title": "Lost Name", "reason": "timeout"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(img, "PENDING_VIDEOS", state_file, raising=False)
+    monkeypatch.setattr(img.time, "sleep", lambda s: None)
+
+    readback_ids = []
+    real_readback = img.readback_video
+
+    def spy_readback(s, video_id, **kwargs):
+        readback_ids.append(video_id)
+        return real_readback(s, video_id, **kwargs)
+
+    monkeypatch.setattr(img, "readback_video", spy_readback)
+    posts = []
+
+    def fake_post(s, uri, method="GET", data: dict[str, str] | None = None, **kwargs):
+        assert data is not None
+        vid = data["url"].rsplit("=", 1)[1]
+        assert vid not in ("vid-done", "vid-missing"), "pending 不得重发 POST"
+        posts.append(vid)
+        site.add_youtube_video("New Video Created", vid)
+        return FakeHttpResponse(200, {"success": True})
+
+    monkeypatch.setattr(img.http, "request", fake_post)
+    videos = {
+        "en old": "vid-done",
+        "en lost": "vid-missing",
+        "en new": "vid-new",
+    }
+    failed = img.import_videos(site, videos, state_path=state_file)
+
+    assert failed == 1
+    assert posts == ["vid-new"]
+    assert {"vid-done", "vid-missing"} <= set(readback_ids)
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert set(saved) == {"vid-missing"}
+
+
+def test_import_videos_default_ids_all_pending_found_no_login_or_post(
+    monkeypatch, tmp_path
+):
+    """缺省 existing_ids 时若 pending 经只读回读全部核销，直接清零返回且不登录/取 token。"""
+    site = FakeWikiSite("zh")
+    site.add_youtube_video("Found YT", "vid-found")
+    state_file = tmp_path / "pending.json"
+    state_file.write_text(
+        json.dumps({"vid-found": {"title": "Found", "reason": "timeout"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(img.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        img.http, "request", lambda *a, **kw: pytest.fail("已核销待查项不得 POST")
+    )
+
+    assert img.import_videos(site, {}, state_path=state_file) == 0
+    assert not state_file.exists()
+    assert site.logged_in is False
+    assert site.token_calls == 0
+
+
+def test_import_videos_simulate_with_pending_neither_reads_back_nor_mutates(
+    monkeypatch, tmp_path
+):
+    site = FakeWikiSite("zh")
+    state_file = tmp_path / "pending.json"
+    original = json.dumps({"vid-p": {"title": "P", "reason": "timeout"}})
+    state_file.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(img.pwb.config, "simulate", True)
+    monkeypatch.setattr(
+        img, "readback_video", lambda *a, **kw: pytest.fail("模拟不应发起回读")
+    )
+    monkeypatch.setattr(
+        img.http, "request", lambda *a, **kw: pytest.fail("模拟不应 POST")
+    )
+    assert img.import_videos(site, {"p": "vid-p"}, state_path=state_file) == 0
+    assert state_file.read_text(encoding="utf-8") == original
+
+
 @pytest.mark.parametrize(
     "first_response",
     [
@@ -1700,3 +1793,15 @@ def test_media_rejects_other_site_even_with_expected_account(tmp_path):
     with pytest.raises(RuntimeError, match="目标"):
         img.import_videos(site, {"title": "id"}, state_path=tmp_path / "pending.json")
     assert not site.logged_in and site.token_calls == 0
+
+
+def test_video_pending_never_reconciles_against_a_different_site(tmp_path):
+    site = FakeWikiSite("en")
+    site.add_youtube_video("Original", "vid-p")
+    state_file = tmp_path / "pending.json"
+    original = json.dumps({"vid-p": {"title": "Original", "reason": "timeout"}})
+    state_file.write_text(original, encoding="utf-8")
+    with pytest.raises(RuntimeError, match="re0:zh"):
+        img.import_videos(site, {}, state_path=state_file)
+    assert state_file.read_text(encoding="utf-8") == original
+    assert not site.logged_in and not site.token_calls

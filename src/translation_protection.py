@@ -9,6 +9,8 @@ from functools import lru_cache
 
 import regex as re
 
+from src.wiki_text import active_text
+
 # 供 replace.py 以 re.IGNORECASE 编译为 inside 异常：
 # jt/jq 字段值支持单/双引号短字符串（含反斜杠转义，不跨未转义换行，未闭合不吞后续行）
 # 与任意等号数的长括号 [=*[...]=*]（按等号数配对闭合，跨行也不误挡相邻字段）。
@@ -32,12 +34,13 @@ def _structural_index(text: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
 
     只用闭合完整的 ``[[...]]`` 与 ``{{...}}``：内链目标止于首个同层 ``|`` 或 ``]]``
     （且不跨裸换行），模板名止于首个同层 ``|`` 或 ``}}``。未闭合结构不产出区间，
-    避免把后续正文误算进结构位置。单趟扫描 token，结果按文本缓存。
+    避免把后续正文误算进结构位置。基于 active_text 等长遮罩后的活动源码扫描，
+    注释/nowiki 等示例里的半个花括号不会配对到正文结构；结果按文本缓存。
     """
     # 栈项为（预期闭符、内容起点、首个同层管道符的位置）。
     stack: list[tuple[str, int, int | None]] = []
     spans: list[tuple[int, int]] = []
-    for m in _TOKEN_RE.finditer(text):
+    for m in _TOKEN_RE.finditer(active_text(text)):
         tok = m.group()
         if tok in ("[[", "{{"):
             stack.append(("]]" if tok == "[[" else "}}", m.end(), None))

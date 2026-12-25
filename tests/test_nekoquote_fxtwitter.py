@@ -3,6 +3,7 @@
 import json
 import sys
 import threading
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -10,7 +11,7 @@ import pytest
 from requests.adapters import HTTPAdapter
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
-from src.nekoquote import fxtwitter
+from src.nekoquote import build, fxtwitter
 
 
 class FakeResponse:
@@ -410,3 +411,67 @@ def test_fetch_quotes_missing_check_ids_stops_within_bounded_extra_pages():
     assert quotes == {"400": "新"}
     assert newest == "400"
     assert 2 <= len(session.calls) <= 10
+
+
+def _snowflake(dt: datetime) -> str:
+    return str((int(dt.timestamp() * 1000) - build.EPOCH) << 22)
+
+
+def test_fetch_quotes_unifies_int_str_and_rejects_out_of_month_ids():
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=build.JST)
+    future = _snowflake(datetime(2027, 2, 1, 12, tzinfo=build.JST))
+    valid = _snowflake(datetime(2026, 12, 10, 12, tzinfo=build.JST))
+    ancient = _snowflake(datetime(2009, 12, 1, 12, tzinfo=build.JST))
+    future_item = status(future, "未来越界")
+    future_item["id"] = int(future)  # API 偶发返回 int 时也须统一为 str
+    ancient_item = status(ancient, "过早越界")
+    ancient_item["id"] = int(ancient)
+    items = [
+        future_item,
+        status(valid, "合法新推"),
+        ancient_item,
+        status(int(future) + 10, "他人推不应记未决", author="other"),
+    ]
+    session = FakeSession([page(items)])
+
+    unresolved = set()
+    quotes, newest = fxtwitter.fetch_quotes(session, unresolved_ids=unresolved, now=now)
+
+    assert quotes == {valid: "合法新推"}
+    assert all(isinstance(k, str) for k in quotes)
+    assert newest == valid
+    assert unresolved == {future, ancient}
+
+
+def test_fetch_quotes_invalid_id_types_do_not_crash_or_pollute_empty_ids():
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=build.JST)
+    items = []
+    for raw_id in (True, "abc", "9" * 80):
+        it = status("100", "正文")
+        it["id"] = raw_id
+        items.append(it)
+    session = FakeSession([page(items)])
+
+    empties, unresolved = set(), set()
+    quotes, newest = fxtwitter.fetch_quotes(
+        session, empty_ids=empties, unresolved_ids=unresolved, now=now
+    )
+
+    assert quotes == {} and newest is None
+    assert empties == set()
+    assert len(unresolved) == 3
+
+
+def test_latest_original_id_uses_same_valid_id_rule_for_seeding():
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=build.JST)
+    future = _snowflake(datetime(2027, 2, 1, 12, tzinfo=build.JST))
+    valid = _snowflake(datetime(2026, 12, 10, 12, tzinfo=build.JST))
+    f_item, v_item = status(future, "未来"), status(valid, "合法")
+    f_item["id"], v_item["id"] = int(future), int(valid)
+    session = FakeSession([page([f_item, v_item])])
+
+    assert fxtwitter.latest_original_id(session, now=now) == valid
+
+    only_bad = FakeSession([page([f_item])])
+    with pytest.raises(RuntimeError, match="未找到长月原创"):
+        fxtwitter.latest_original_id(only_bad, now=now)

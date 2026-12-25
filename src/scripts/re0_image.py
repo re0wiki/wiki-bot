@@ -441,6 +441,8 @@ def import_videos(
 
     - existing_ids：zh 当前已有视频的 videoId 集合（由 main 全量取 zh 视频
       metadata 得到），同 videoId 已存在（含轮换标题、-2 另建页）即跳过。
+      缺省 None 时先对本地待核项做只读回读核对再核销，仍未见的不重发；
+      显式传入全量集合时直接复用，不再逐项额外回读。
     - 返回失败/未解决的视频数（0 表示全部核验成功或无待办）；单项失败不阻断
       其余项导入，由调用方在批尾汇总非零退出。
     - 结果不明先回读，仍未确认则持久化到待核 JSON；后续轮次只回读核对、不盲
@@ -452,8 +454,15 @@ def import_videos(
             pwb.logging.info("SIMULATE: would import video %s (%s)", title, video_id)
         return 0
 
+    check_zh_site(site, login=False)  # 不能拿其他站的同一 ID 核销 zh 待办。
     path = state_path if state_path is not None else PENDING_VIDEOS
     known_ids = set(existing_ids or ())
+    if existing_ids is None:
+        # 缺省未给 zh 全量身份清单：对待核项逐一独立只读回读（不登录、不取
+        # token、不 POST），已落库的 ID 并入 known_ids 供核销与候选去重。
+        for vid in _load_pending(path):
+            if readback_video(site, vid) is not None:
+                known_ids.add(vid)
     pending = _reconcile_pending(path, known_ids)
     queue, failed_keys = _video_queue(videos, known_ids, pending)
     if not queue:

@@ -1,6 +1,6 @@
 """round-trip 校验：月表 ⊇ lua_base，且不无证丢失 lua_live 已上线内容。
 
-两端都经严格完整解析（不支持/不完整/损坏直接判失败），再按跨月全局 Counter
+主模块和按月重建的文本须逐字相同，待发 ID 必须已收录。另按跨月全局 Counter
 比较基线条目多重集；空基线、缺失目录或任一不可解析月表均返回非零。
 存在 lua_live 快照时，另按已上线条目核对推 ID、原文（jt/jq）、已有中文（t/q）
 与署名；只有补译新增、非空 t/q 归一或 zh.json 中的显式删除标记允许对应变化。
@@ -12,9 +12,10 @@ from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
 
-from . import DATA, receipts
+from . import DATA, build, migrations, receipts
 from .build import STATUS_RE
 from .lua_table import field_value, parse_table
+from .state import pending_ids
 
 
 @lru_cache(maxsize=1)
@@ -146,72 +147,75 @@ def _load_json_dict(path: Path) -> dict:
     return value
 
 
-def main(data: Path | None = None) -> int:
-    root = DATA if data is None else data
-    base_dir = root / "lua_base"
-    dst_dir = root / "lua"
-    live_dir = root / "lua_live"
-    base_files = sorted(base_dir.glob("*.lua")) if base_dir.is_dir() else []
-    dst_files = sorted(dst_dir.glob("*.lua")) if dst_dir.is_dir() else []
-    live_files = sorted(live_dir.glob("*.lua")) if live_dir.is_dir() else []
+def verify(root: Path) -> migrations.Plan | None:
+    """按源重建预期产物，再独立核对基线及已发布增量的完整性。"""
+    base_files = sorted((root / "lua_base").glob("*.lua"))
+    src_counter = _counter_from_files(base_files)
+    if not src_counter:
+        raise ValueError("基线为空或缺少月表文件")
+    if (root / "main.lua").read_text(encoding="utf-8") != build.MAIN:
+        raise ValueError("主模块与当前构建器不符")
+    buckets, existing, _ = build._load_base_buckets(root)
+    build.merge_raw(buckets, existing, data=root)
+    expected = build.render_tables(buckets)
+    actual = {
+        f.stem: f.read_text(encoding="utf-8") for f in (root / "lua").glob("*.lua")
+    }
+    bad_actual = sorted(m for m in actual if not build.is_enumerable_month(m))
+    if bad_actual:
+        raise ValueError(f"月表月份超出主模块可枚举范围：{bad_actual}")
+    different = sorted(
+        m for m in actual.keys() | expected.keys() if actual.get(m) != expected.get(m)
+    )
+    if different:
+        raise ValueError(f"月表与当前源数据逐月重建结果不符：{different}")
 
-    try:
-        # 空月表在 Counter 内没有条目，须额外核对其存在性。
-        absent = {f.name for f in base_files} - {f.name for f in dst_files}
-        if any(
-            not entries_of((base_dir / name).read_text(encoding="utf-8"))
-            for name in absent
-        ):
-            raise ValueError(f"缺失基线空月表：{sorted(absent)}")
-        src_counter = _counter_from_files(base_files)
-        dst_rows = [
-            fields
-            for p in dst_files
-            for fields, _ in parse_table(p.read_text(encoding="utf-8"))
-        ]
-        dst_counter = Counter(tuple(row) for row in dst_rows)
-        # 回执中的月表文本比 lua_live 更新或同新（已独立读回确认），按月覆盖后再比对，
-        # 既不漏掉 /doc 失败期间已上线的增量，也不重复计算同一批条目。
-        snapshot_texts = {p.stem: p.read_text(encoding="utf-8") for p in live_files}
-        snapshot_texts.update(receipts.load(root))
-        live_rows = [
-            fields
-            for text in snapshot_texts.values()
-            for fields, _ in parse_table(text)
-        ]
-        live_problems = (
-            live_losses(
-                live_rows,
-                dst_rows,
-                _load_json_dict(root / "zh.json"),
-                _load_json_dict(root / "tweets.json"),
-            )
-            if snapshot_texts
-            else []
-        )
-    except (OSError, ValueError, TypeError) as exc:
-        print(f"月表读取或解析失败：{exc}")
-        print("\n校验 失败 ❌")
-        return 1
-
-    if not base_files or sum(src_counter.values()) == 0:
-        print(
-            f"基线为空或缺少月表文件（文件 {len(base_files)}，条目 {sum(src_counter.values())}）"
-        )
-        print("\n校验 失败 ❌")
-        return 1
-
-    print(f"基线 {sum(src_counter.values())}，月表 {sum(dst_counter.values())}")
+    # 实际月份已全数通过枚举范围检查，可按完整可见集合核对重数和待发 ID。
+    dst_rows = [fields for text in actual.values() for fields, _ in parse_table(text)]
+    dst_counter = Counter(tuple(row) for row in dst_rows)
     missing = src_counter - dst_counter
-    extra = dst_counter - src_counter
-    print(f"既有缺失 {sum(missing.values())} 种 / 新增（raw）{sum(extra.values())} 条")
-    for e, n in list(missing.items())[:5]:
-        print(f"  缺失×{n}:", str(e)[:120])
-    for message in live_problems[:5]:
-        print("  上线快照丢失:", message)
-    ok = not missing and not live_problems
-    print("\n校验", "通过 ✅" if ok else "失败 ❌")
-    return int(not ok)
+    print(f"基线 {src_counter.total()}，月表 {dst_counter.total()}")
+    if missing:
+        raise ValueError(f"缺失基线条目：{missing.total()} 条")
+    ids = {i for row in dst_rows for i in STATUS_RE.findall(field_value(row, "src"))}
+    if absent := pending_ids(root / "chain_pending.json") - ids:
+        raise ValueError(f"本批推文未进入月表：{sorted(absent)[:5]}")
+
+    # 已独立读回的月表优先于待补文档期间滞后的 live，不能重复计数。
+    snapshots = {
+        p.stem: p.read_text(encoding="utf-8") for p in (root / "lua_live").glob("*.lua")
+    }
+    snapshots.update(receipts.load(root))
+    if lost := (snapshots.keys() | receipts.pending_docs(root)) - actual.keys():
+        raise ValueError(f"已发布或待确认的月份缺失：{sorted(lost)}")
+    plan, before = migrations.prepare(root, buckets, actual, snapshots)
+    if plan is not None:
+        plan_months = (
+            set(plan.before) | set(plan.copies) | set(plan.final) | set(plan.base)
+        )
+        bad_plan = sorted(m for m in plan_months if not build.is_enumerable_month(m))
+        if bad_plan:
+            raise ValueError(f"迁移计划目标月超出可枚举范围：{bad_plan}")
+    live_rows = [fields for text in before.values() for fields, _ in parse_table(text)]
+    losses = live_losses(
+        live_rows,
+        dst_rows,
+        _load_json_dict(root / "zh.json"),
+        _load_json_dict(root / "tweets.json"),
+    )
+    if losses:
+        raise ValueError(f"上线快照丢失：{losses[:5]}")
+    return plan
+
+
+def main(data: Path | None = None) -> int:
+    try:
+        verify(DATA if data is None else data)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print(f"校验失败：{exc}")
+        return 1
+    print("校验通过")
+    return 0
 
 
 if __name__ == "__main__":

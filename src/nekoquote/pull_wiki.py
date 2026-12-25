@@ -1,6 +1,7 @@
 """运行 ``uv run python -m src.nekoquote.pull_wiki`` 将 wiki 月表改动回写本地。
 
-既有基线按月刷新；raw 条目的 jt/jq 对应作者和提问原文，t/q 对应 zh/qzh。
+既有基线按月刷新；非原基线的 raw 条目始终由 tweets.json 合流，不吞入 lua_base。
+raw 条目的 jt/jq 对应作者和提问原文，t/q 对应 zh/qzh。
 删除译文保留删除标记，无法如实署名的正文改动拒绝自动回写。仅在暂存目录
 完整重放并逐月核对后发布源数据、构建产物、部署快照和基线清单。
 """
@@ -19,7 +20,7 @@ from pywikibot import pagegenerators
 from . import DATA, bootstrap, build, receipts
 from .build import STATUS_RE, parse_table, strip_tco
 from .lua_table import field_value
-from .publication import publish
+from .publication import MOVE_JOURNAL, publish
 from .state import PENDING, pending_ids, state_lock, write_json
 from .verify_rt import live_losses, translation_rules
 
@@ -81,9 +82,10 @@ def collect_pages(site) -> dict:
 
 
 def refresh_base(month: str, text: str, base) -> bool | None:
-    """lua_base 月份整文件刷新（wiki 月表是唯一权威副本；对齐 emit 的尾换行约定）。
+    """lua_base 月份刷新为过滤后的原基线条目（对齐 emit 的尾换行约定）。
 
-    其条目由 lua_base 零变换重放，不做逐字段回写（见模块 docstring）。
+    原基线条目由 lua_base 零变换重放，不做逐字段回写；非原基线的本地 raw
+    条目须排除在外，继续由 merge_raw 从 tweets.json 与 zh.json 生成。
     返回 None=非 lua_base 月份，True=有刷新，False=无变化。
     """
     bf = base / f"{month}.lua"
@@ -240,13 +242,23 @@ def _live_field_names(text: str | None) -> dict[str, set[str]]:
     return result
 
 
+def _is_raw_incremental(
+    fields: list, original_ids: set[str], raw_ids: set[str]
+) -> bool:
+    match = STATUS_RE.search(field_value(fields, "src"))
+    return bool(match and match[1] not in original_ids and match[1] in raw_ids)
+
+
 def _stage_pages(stage, pages, zh, tw, confirmed=None, local_only=None):
     """只改临时基线及内存记录。不能把人工增改的正文记到旧模型名下。"""
     confirmed = confirmed or {}
+    intents = receipts.load_intents(DATA)
+    pending_docs = receipts.pending_docs(DATA)
     base = stage / "lua_base"
     original_ids = build.base_status_ids(stage)
     online_pages = {}
     n_zh = n_tw = n_base = 0
+    raw_ids = {tid for tid, rec in tw.items() if rec.get("author") == "nezumiironyanko"}
     preloaded = pagegenerators.PreloadingGenerator(pages.values())
     for month, page in zip(pages, preloaded, strict=True):
         online = page.text.rstrip("\n") + "\n"
@@ -257,11 +269,6 @@ def _stage_pages(stage, pages, zh, tw, confirmed=None, local_only=None):
             live_text = live_file.read_text(encoding="utf-8")
         live_names = _live_field_names(live_text)
         rule_month = None
-        baseline = base / f"{month}.lua"
-        if baseline.exists():
-            old = parse_table(baseline.read_text(encoding="utf-8"))
-            if len(entries) < len(old):
-                raise ValueError(f"{month} 基线条目数减少，请核实完整性")
         online_pages[month] = online
         for fields, _ in entries:
             match = STATUS_RE.search(field_value(fields, "src"))
@@ -276,6 +283,13 @@ def _stage_pages(stage, pages, zh, tw, confirmed=None, local_only=None):
                     rule_month = live_text is not None and rule_only_tq_replay(
                         live_text, online
                     )
+                    if (
+                        not rule_month
+                        and month not in confirmed
+                        and month in pending_docs
+                        and month in intents
+                    ):
+                        rule_month = rule_only_tq_replay(intents[month], online)
                 if not rule_month:
                     raise ValueError(
                         f"{month} {tid} 人工新增或改写译文无法沿用模型署名，请核实来源"
@@ -290,8 +304,18 @@ def _stage_pages(stage, pages, zh, tw, confirmed=None, local_only=None):
             )
             n_zh += changed_zh
             n_tw += changed_tw
-        if refresh_base(month, online, base):
-            n_base += 1
+        base_entries = [
+            {"fields": fields}
+            for fields, _ in entries
+            if not _is_raw_incremental(fields, original_ids, raw_ids)
+        ]
+        baseline = base / f"{month}.lua"
+        if baseline.exists():
+            old = parse_table(baseline.read_text(encoding="utf-8"))
+            if len(base_entries) < len(old):
+                raise ValueError(f"{month} 基线条目数减少，请核实完整性")
+            if refresh_base(month, build.emit_table(base_entries), base):
+                n_base += 1
     if missing := original_ids - build.base_status_ids(stage):
         raise ValueError(f"基线缺少既有推文：{sorted(missing)[:10]}")
     return online_pages, n_zh, n_tw, n_base
@@ -327,7 +351,8 @@ def _matches_raw_month(month, online, generated, zh, tw, confirmed) -> bool:
         src = field_value(fields, "src")
         match = STATUS_RE.search(src)
         if not match or match[1] not in tw:
-            return False
+            cleaned.append({"fields": fields})
+            continue
         tid = match[1]
         qid = question_id(tid, tw)
         t_deleted = zh.get(tid, {}).get("zh_deleted")
@@ -385,12 +410,65 @@ def _replay_translations(zh, tw, online_rows, local_only):
                 rec.pop("model", None)
             if not rec:
                 zh_online.pop(owner, None)
-    return zh_online, bool(strip_fields)
+    return zh_online, strip_fields
+
+
+def _verify_pending_backfills(
+    merged_rows, pending_fields, zh, tw, base_ids: set[str] | None = None
+) -> None:
+    """逐项证明待发补译已合入最终月表，正文补译的署名也须与 zh.json 一致。"""
+    base_ids = base_ids or set()
+    by_tid: dict[str, list[list]] = {}
+    by_qid: dict[str, list[list]] = {}
+    for fields in merged_rows:
+        match = STATUS_RE.search(field_value(fields, "src"))
+        if not match:
+            continue
+        by_tid.setdefault(match[1], []).append(fields)
+        if match[1] in base_ids:
+            continue
+        qid = question_id(match[1], tw)
+        if qid:
+            by_qid.setdefault(qid, []).append(fields)
+
+    for owner, key in sorted(pending_fields):
+        rec = zh.get(owner, {})
+        if key == "zh":
+            value = rec.get("zh") or ""
+            provider, model = rec.get("provider"), rec.get("model")
+            credit = (
+                f"{provider.capitalize()} {model}"
+                if isinstance(provider, str)
+                and isinstance(model, str)
+                and provider.strip()
+                and model.strip()
+                else ""
+            )
+            rows = by_tid.get(owner, [])
+            if (
+                not value
+                or not credit
+                or not rows
+                or any(
+                    field_value(fields, "t") != value
+                    or not field_value(fields, "src").endswith(f" · 译：{credit}")
+                    for fields in rows
+                )
+            ):
+                raise ValueError(f"待发补译或署名未完整进入月表：{owner} zh")
+        else:
+            value = rec.get("qzh") or ""
+            rows = by_qid.get(owner, [])
+            if (
+                not value
+                or not rows
+                or any(field_value(fields, "q") != value for fields in rows)
+            ):
+                raise ValueError(f"待发提问补译未完整进入月表：{owner} qzh")
 
 
 def _check_online_months(stage, online, zh_online, tw, confirmed_receipts) -> None:
     """核对已上线部分逐月可重放，且不丢失已确认的月份。"""
-    base_months = {p.stem for p in (DATA / "lua_base").glob("*.lua")}
     generated = {
         p.stem: p.read_text(encoding="utf-8") for p in (stage / "lua").glob("*.lua")
     }
@@ -398,7 +476,7 @@ def _check_online_months(stage, online, zh_online, tw, confirmed_receipts) -> No
     for month in online.keys() & generated.keys():
         if online[month] == generated[month]:
             continue
-        if month in base_months or not _matches_raw_month(
+        if not _matches_raw_month(
             month,
             online[month],
             generated[month],
@@ -430,7 +508,8 @@ def _replay(stage, pages):
         fields for text in online.values() for fields, _ in parse_table(text)
     ]
     unpub_missing = _unpublished_ids(tw, online_rows, confirmed_receipts)
-    zh_online, has_backfills = _replay_translations(zh, tw, online_rows, local_only)
+    zh_online, pending_fields = _replay_translations(zh, tw, online_rows, local_only)
+    has_backfills = bool(pending_fields)
 
     # 先验证已上线部分。只在确有未发条目或待发补译时才需要第二次构建。
     published = {k: v for k, v in tw.items() if k not in unpub_missing}
@@ -448,6 +527,9 @@ def _replay(stage, pages):
             raise ValueError("待部署条目未能完整合并到月表")
         if losses := live_losses(online_rows, merged_rows, zh, tw):
             raise ValueError(f"合并待发数据后线上内容未完整保留：{losses[:3]}")
+        _verify_pending_backfills(
+            merged_rows, pending_fields, zh, tw, build.base_status_ids(stage)
+        )
 
     live_stage = stage / "lua_live"
     live_stage.mkdir()
@@ -474,6 +556,9 @@ def _replay(stage, pages):
 
 
 def _main() -> int:
+    if bootstrap.needed(DATA):
+        print("本地基线、快照或清单不完整，先核对现场并另行恢复基线", file=sys.stderr)
+        return 1
     site = pywikibot.Site("zh", "re0")
     try:
         pages = collect_pages(site)
@@ -487,6 +572,9 @@ def _main() -> int:
 
 def main() -> int:
     with state_lock(DATA):
+        if (DATA / MOVE_JOURNAL).exists():
+            print("跨月迁移未完成，须先恢复原批次，不能回写中间稿", file=sys.stderr)
+            return 1
         return _main()
 
 

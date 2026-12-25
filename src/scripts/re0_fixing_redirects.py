@@ -234,22 +234,27 @@ def rewrite_links(
     return "".join(out), changes
 
 
-def main() -> None:
-    factory = GeneratorFactory()
-    script_args(factory)
-    site = zh_site()
-    gen = factory.getCombinedGenerator(preload=True)
-    assert gen is not None  # -start: 系列参数必定给出生成器
+def load_redirect_context(site):
+    """拉取一次与 re0_fixing_redirects 同源的重定向闭包表与跳过前缀。"""
     redirect_pages = (
         p
         for ns in REDIRECT_NAMESPACES
         for p in site.allpages(namespace=ns, filterredir=True, content=True)
     )
     rmap = resolve_chains(extract_redirects(redirect_pages))
+    return rmap, build_skip_prefixes(site)
+
+
+def main() -> None:
+    factory = GeneratorFactory()
+    script_args(factory)
+    site = zh_site()
+    gen = factory.getCombinedGenerator(preload=True)
+    assert gen is not None  # -start: 系列参数必定给出生成器
+    rmap, skip_prefixes = load_redirect_context(site)
     pwb.info(f"重定向表 {len(rmap)} 条（闭包解析后）")
     pages: list[pwb.page.BasePage] = list(gen)
     pwb.info(f"扫描 {len(pages)} 页")
-    skip_prefixes = build_skip_prefixes(site)
     fixed_pages = fixed_links = 0
     for page in pages:
         if page.site != site:

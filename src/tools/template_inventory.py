@@ -15,6 +15,9 @@ if __package__ in (None, ""):
     if _root not in sys.path:
         sys.path.insert(0, _root)
 
+import mwparserfromhell
+from mwparserfromhell.nodes.template import Template
+
 import pywikibot
 
 OUT_JSON = "logs/template_inventory.json"
@@ -30,7 +33,6 @@ DOC_CALL_RE = re.compile(
     r"(?<!\{)\{\{(?!\{)\s*(?:(?:Template|模板)\s*:\s*)?Documentation\s*(?=[|}])",
     re.IGNORECASE,
 )
-NAMED_PARAM_KEY_RE = re.compile(r"^\s*[\w-]+\s*$")
 
 
 def _active(text: str) -> str:
@@ -77,86 +79,36 @@ def extract_doc_call(text: str, active: str | None = None) -> str | None:
     m = DOC_CALL_RE.search(active)
     if not m:
         return None
-    depth, i, n = 0, m.start(), len(active)
-    while i < n:
-        if active.startswith("{{{", i):
-            depth += 1
-            i += 3
-        elif active.startswith("{{", i):
-            depth += 1
-            i += 2
-        elif active.startswith("}}}", i):
-            depth -= 1
-            i += 3
-        elif active.startswith("}}", i):
-            depth -= 1
-            i += 2
-        else:
-            i += 1
-        if depth == 0:
-            return text[m.start() : i]
-    return None
-
-
-def _split_top_level(s: str) -> list[str]:
-    """按顶层 | 拆分（忽略 {{}}、{{{}}}、[[ ]] 内的管道符）。"""
-    parts: list[str] = []
-    buf: list[str] = []
-    depth_t = depth_l = 0
-    i, n = 0, len(s)
-    while i < n:
-        if s.startswith("{{{", i):
-            depth_t += 1
-            buf.append("{{{")
-            i += 3
-        elif s.startswith("{{", i):
-            depth_t += 1
-            buf.append("{{")
-            i += 2
-        elif s.startswith("}}}", i):
-            depth_t = max(0, depth_t - 1)
-            buf.append("}}}")
-            i += 3
-        elif s.startswith("}}", i):
-            depth_t = max(0, depth_t - 1)
-            buf.append("}}")
-            i += 2
-        elif s.startswith("[[", i):
-            depth_l += 1
-            buf.append("[[")
-            i += 2
-        elif s.startswith("]]", i):
-            depth_l = max(0, depth_l - 1)
-            buf.append("]]")
-            i += 2
-        elif s[i] == "|" and depth_t == 0 and depth_l == 0:
-            parts.append("".join(buf))
-            buf = []
-            i += 1
-        else:
-            buf.append(s[i])
-            i += 1
-    parts.append("".join(buf))
-    return parts
+    # 交给解析器区分相邻花括号归属（如 content={{Foo}} 后的 }}}}），
+    # 避免手工 }}} 优先匹配把外层闭合符吃掉或吞掉后续 1= 参数。
+    parsed = mwparserfromhell.parse(active[m.start() :])
+    if not parsed.nodes or not isinstance(parsed.nodes[0], Template):
+        return None
+    return text[m.start() : m.start() + len(str(parsed.nodes[0]))]
 
 
 def parse_doc_params(call: str) -> tuple[bool, str | None]:
     """返回 (是否有非空 content=, 自定义文档页第 1 参数原文或 None)。"""
-    inner = call[2:-2] if call.startswith("{{") and call.endswith("}}") else call
-    parts = _split_top_level(inner)[1:]
+    parsed = mwparserfromhell.parse(call)
+    templates = [
+        node
+        for node in parsed.filter_templates(recursive=False)
+        if isinstance(node, Template)
+    ]
+    if not templates:
+        return False, None
     has_content = False
     named_one: str | None = None
     positional: list[str] = []
-    for part in parts:
-        key, eq, val = part.partition("=")
-        if eq and NAMED_PARAM_KEY_RE.match(key):
-            k = key.strip()
-            if k.casefold() == "content" and val.strip():
+    for param in templates[0].params:
+        key, val = str(param.name).strip(), str(param.value)
+        if param.showkey:
+            if key.casefold() == "content" and val.strip():
                 has_content = True
-            elif k == "1":
+            elif key == "1":
                 named_one = val.strip()
         else:
-            positional.append(part.strip())
+            positional.append(val.strip())
     one = named_one or next((p for p in positional if p), None)
     return has_content, one
 

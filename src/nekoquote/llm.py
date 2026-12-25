@@ -1,8 +1,10 @@
 """语录管线 LLM 客户端（默认 Kimi K3.1 Pro，配置在 secrets.json 的 llm 字段）。
 
 - 429/5xx 指数退避（尊重 Retry-After）；reasoning 模型 max_tokens 恒 32768
-- finish_reason 只接纳 stop；length/content_filter 单独抛错且不返回部分内容
-- 共享 HTTP 预算（RequestBudget）在实际 requests.post 前扣减，超限在出网前拦截
+- finish_reason 只接纳 stop 且 content 非空（不回退 reasoning_content）；
+  length/content_filter 单独抛错且不返回部分内容
+- 共享 HTTP 预算（RequestBudget）在实际 requests.post 前扣减，超限在出网前拦截；
+  关闭自动跳转，避免 3xx 在底层隐式重发绕过预算
 - 译名保障 = prompt 注入（glossary_lines）：推文中出现的译名表实体按 ja 面形态
   确定性检出并给出 ja→zh 对照；ja 面形态歧义（多名共用）的不注入
 """
@@ -11,7 +13,6 @@ import hashlib
 import json
 import re
 import time
-from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -209,42 +210,13 @@ class RequestBudget:
         self.used += 1
 
 
-_ACTIVE_BUDGET: RequestBudget | None = None
-
-
-def get_request_budget() -> RequestBudget | None:
-    return _ACTIVE_BUDGET
-
-
-def set_request_budget(budget: RequestBudget | None) -> None:
-    """设置未显式传 budget 的 chat 调用所使用的进程内共享预算。"""
-    global _ACTIVE_BUDGET
-    _ACTIVE_BUDGET = budget
-
-
-@contextmanager
-def use_request_budget(budget: RequestBudget | None):
-    """上下文内临时绑定共享预算（None 时沿用当前绑定）。"""
-    global _ACTIVE_BUDGET
-    prev = _ACTIVE_BUDGET
-    if budget is not None:
-        _ACTIVE_BUDGET = budget
-    try:
-        yield _ACTIVE_BUDGET
-    finally:
-        _ACTIVE_BUDGET = prev
-
-
 def _response_content(resp):
     data = resp.json()
     choice = data["choices"][0]
     msg = choice["message"]
-    content = (msg.get("content") or "").strip()
-    if not content:
-        # 该模型偶发把最终答案塞进 reasoning_content 并以 </final> 分隔、content 留空
-        reasoning = (msg.get("reasoning_content") or "").strip()
-        if "</final>" in reasoning:
-            content = reasoning.rsplit("</final>", 1)[1].strip()
+    raw = msg.get("content") if isinstance(msg, dict) else None
+    # 只接纳明确契约的最终正文字段 content；reasoning_content 是推理过程，不作译文
+    content = raw.strip() if isinstance(raw, str) else ""
     return data, choice, content
 
 
@@ -303,8 +275,6 @@ def _chat_openai(
         # 低上限烧穿 = 推理费白付 + 重试再付——恒用最高档一次到位（32768 上限本身防失控）。
         payload["max_tokens"] = 32768
         timeout = max(timeout, 1800)  # 长生成期间无字节流，读超时须覆盖
-    if budget is None:
-        budget = _ACTIVE_BUDGET
     delay = 5.0
     attempt = 0
     while attempt < max_attempts:
@@ -341,6 +311,7 @@ def _chat_openai(
                 headers=headers,
                 json=payload,
                 timeout=timeout,
+                allow_redirects=False,
             )
         except requests.RequestException as e:
             _log_event(
@@ -383,7 +354,26 @@ def translate_ja2zh(ja_text, provider="kimi"):
     return chat(ja_text, provider=provider)
 
 
-if __name__ == "__main__":
-    # 自检：一条实测
+def _main(argv=None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        allow_abbrev=False,
+        description="语录 LLM 客户端自检；仅显式 --self-test 才读取配置并请求模型",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="显式执行一次自检翻译；缺省、--help 与非法参数均只退出，不发请求",
+    )
+    args = parser.parse_args(argv)
+    if not args.self_test:
+        parser.print_help()
+        return 0
     out = translate_ja2zh("今週はメモリースノーです！  #rezeroneko")
     print("自检翻译:", out)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
