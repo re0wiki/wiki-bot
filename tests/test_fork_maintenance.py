@@ -328,6 +328,45 @@ def test_cosmetic_links_do_not_open_interwiki_sites(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "declaration",
+    [
+        "[[de:]]\n[[fr:]]",
+        "[[PT-BR: ]]",
+        "[[de:__]]",
+        "[[de:|首页]]",
+        "[[de:<!--说明-->]]",
+        "<includeonly>[[de:]]</includeonly>",
+        "[[de:<includeonly>内容</includeonly>]]",
+    ],
+)
+def test_cosmetic_empty_language_target_preserves_footer(monkeypatch, declaration):
+    """即使混有普通语言链接和分类，也只跳过页尾整理，不报错或打开目标站。"""
+    from pywikibot import maintenance
+    from pywikibot.cosmetic_changes import CANCEL, CosmeticChangesToolkit
+    from src.tools.llm_translate import _zh_site
+
+    toolkit = CosmeticChangesToolkit(pwb.Page(_zh_site(), "测试"), ignore=CANCEL.METHOD)
+    open_site = Mock(wraps=pwb.Site)
+    monkeypatch.setattr(pwb, "Site", open_site)
+    source = f"[[en:Other]]\n==标题==\n正文\n{declaration}\n[[Category:首页| ]]"
+    assert toolkit.standardizePageFooter(source) == source
+    with maintenance.capture() as batch:
+        assert toolkit.change(source) == source.replace("==标题==", "== 标题 ==")
+    assert not batch.events
+    open_site.assert_not_called()
+
+
+def test_cosmetic_footer_ignores_examples_and_inline_links():
+    from pywikibot.cosmetic_changes import CosmeticChangesToolkit
+    from src.tools.llm_translate import _zh_site
+
+    toolkit = CosmeticChangesToolkit(pwb.Page(_zh_site(), "测试"))
+    body = "正文\n<!--[[de:]]--><nowiki>[[en:]]</nowiki>[[:fr:]][[unknown:]]"
+    source = f"[[en:Other]]\n{body}"
+    assert toolkit.standardizePageFooter(source) == f"{body}\n\n[[en:Other]]"
+
+
+@pytest.mark.parametrize(
     ("job", "source", "expected"),
     [
         ("cosmetic", "==标题==\n正文", "== 标题 =="),

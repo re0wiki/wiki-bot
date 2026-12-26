@@ -13,6 +13,7 @@ version: 1.0.0
 ## 定制行为清单
 
 - `cosmetic_changes.py`、`page/_links.py`、`site/_interwikimap.py`：`cleanUpLinks` 在 APISite 上用 `Link.parse_site(resolve=False)`，对归一后的前缀只查本站命名空间、同族语言码和跨站表，不取目标 Site。`w:` 的 URL 反查会遍历同域社区语言站，失效站点的重试和异常缓存会拖累所有带该前缀的页面。保留显式解析目标站的默认行为及离线 BaseSite 的自定义判断。见 `tests/test_fork_maintenance.py`。
+- `cosmetic_changes.py`、`textlib.py`：`standardizePageFooter` 在提取和删除语言链接前检查空目标（首页用法见 `docs/wiki-structure.md`）。命中时原样返回，不构造目标站、不记录方法失败。核对提取与删除对 `includeonly` 的不同处理，禁用区示例和行内链接不能阻止正常整理。见 `tests/test_fork_maintenance.py`。
 - `pywikibot/maintenance.py`：调用方显式采集的任务级诊断。`interwiki` 的强制中止与最终组装冲突、`redirect` 的不可修复链、`cosmetic_changes` 忽略的单方法失败、`bot._save_page` 跳过的单页拒编要在决定点发结构化事件，不串任务、不存异常正文。`replace` 把规则处理后的源码交给本次回调检查（含无改动页），不缓存正文。只有完整遍历、异步写入已确认才标完成，批缺口不能由后续完成信号抹去。主仓消费边界见 `src/jobs/report_job.py`、`tests/test_reports.py`、`tests/test_fork_redirect.py`。
 - 全库 `import re` → `import regex as re`（setup.py 除外）+ requirements.txt 加 regex：译名合并 alternation（1000+ 分支）靠 regex 的 trie 优化（stdlib re 逐位置顺序试探，167KB 页 8.9s → 0.03s）。regex 默认 VERSION0 与 re 行为对齐。
 - `replace.py`：`generate_summary` 用 callable 的 `take_summary_pairs()` 回读本页实际命中的（原文，目标）对并清空，摘要打印真实转换而非整条 pattern。逐页开始前丢弃因交互拒绝或无净改动遗留的命中，同页多轮替换之间不清空。跳页要识别各 fix 按自身正则选项编译的标题例外，任一规则可处理仍须进入正文处理。
