@@ -37,6 +37,8 @@ import hashlib
 import json
 import sys
 import time
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager, redirect_stderr
 from http import HTTPStatus
 from os import path
 from pathlib import Path
@@ -45,6 +47,7 @@ from urllib.parse import urlencode
 
 from PIL import Image, PngImagePlugin
 from tqdm import tqdm
+from tqdm.contrib import DummyTqdmFile
 
 import pywikibot as pwb
 import pywikibot.config
@@ -68,6 +71,21 @@ READBACK_INTERVAL = 3.0
 IMAGE_READBACK_ATTEMPTS = 3
 IMAGE_READBACK_INTERVAL = 1.0
 _UNSET = object()
+
+
+@contextmanager
+def _progress[T](items: Iterable[T], desc: str) -> Generator[Iterable[T]]:
+    """仅在终端显示进度条，让 Pywikibot 日志独占整行。"""
+    if not sys.stderr.isatty():
+        yield items
+        return
+    # 进度条先绑定原始 stderr，再让日志经过 tqdm 清行、输出和重绘。
+    with (
+        tqdm(items, desc, dynamic_ncols=True) as bar,
+        # DummyTqdmFile.write 不返回字符数，Pywikibot 不使用这个返回值。
+        redirect_stderr(DummyTqdmFile(sys.stderr)),  # ty: ignore[invalid-argument-type]
+    ):
+        yield bar
 
 
 def list_images(site) -> dict[str, dict[str, str]]:
@@ -480,16 +498,17 @@ def import_videos(
     )
     token = fresh_csrf(site)
     ok = 0
-    for video_id, title in tqdm(queue.items(), "Importing videos"):
-        # 在 POST 前持久化意图。若回执、回读或核销阶段被打断，下轮不得重发。
-        pending[video_id] = {"title": title, "reason": "已准备投递，结果待回读"}
-        _save_pending(path, pending)
-        token, kind, detail = _submit_video(site, uri, video_id, token)
-        if _confirm_video(site, title, video_id, kind, detail, pending):
-            ok += 1
-        else:
-            failed_keys.add(video_id)
-        _save_pending(path, pending)
+    with _progress(queue.items(), "Importing videos") as progress:
+        for video_id, title in progress:
+            # 在 POST 前持久化意图。若回执、回读或核销阶段被打断，下轮不得重发。
+            pending[video_id] = {"title": title, "reason": "已准备投递，结果待回读"}
+            _save_pending(path, pending)
+            token, kind, detail = _submit_video(site, uri, video_id, token)
+            if _confirm_video(site, title, video_id, kind, detail, pending):
+                ok += 1
+            else:
+                failed_keys.add(video_id)
+            _save_pending(path, pending)
     pwb.logging.info(
         "Imported %d/%d videos (%d failed or pending).",
         ok,
@@ -970,8 +989,11 @@ def download_all(
     downloaded: list[tuple[pwb.FilePage, str]] = []
     if not images:
         return downloaded, 0
-    with image_cdn.open_page() as page:
-        for index, image in enumerate(tqdm(images, "Downloading images")):
+    with (
+        image_cdn.open_page() as page,
+        _progress(images, "Downloading images") as progress,
+    ):
+        for index, image in enumerate(progress):
             item_dir = Path(tmp_dir) / f"{index:05d}"
             item_dir.mkdir(parents=True, exist_ok=True)
             try:
@@ -1008,25 +1030,26 @@ def upload_all(
     if zh_snapshot is None:
         zh_snapshot = list_images(site)
     failed = 0
-    for image, filename in tqdm(items, "Uploading images"):
-        try:
-            bare = image.title(with_ns=False)
-            ok = upload_one(
-                image,
-                filename,
-                site=site,
-                zh_baseline=zh_snapshot.get(bare),
-            )
-        except Exception as e:  # noqa: BLE001 - 单项未预期异常不阻断其余图片
-            pwb.logging.error(
-                "FAILED to upload %s: unexpected error %s: %s",
-                image.title(),
-                type(e).__name__,
-                e,
-            )
-            ok = False
-        if not ok:
-            failed += 1
+    with _progress(items, "Uploading images") as progress:
+        for image, filename in progress:
+            try:
+                bare = image.title(with_ns=False)
+                ok = upload_one(
+                    image,
+                    filename,
+                    site=site,
+                    zh_baseline=zh_snapshot.get(bare),
+                )
+            except Exception as e:  # noqa: BLE001 - 单项未预期异常不阻断其余图片
+                pwb.logging.error(
+                    "FAILED to upload %s: unexpected error %s: %s",
+                    image.title(),
+                    type(e).__name__,
+                    e,
+                )
+                ok = False
+            if not ok:
+                failed += 1
     return failed
 
 
