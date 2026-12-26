@@ -11,6 +11,8 @@ from pywikibot import family
 
 class Family(family.Family):
     name = "re0"
+    # 各语言站共用域名，外站匿名响应的 Cookie 会覆盖中文站登录态。
+    isolate_anonymous_cookies = True
     langs = {
         "zh": "rezero.fandom.com",
         "de": "rezero.fandom.com",
