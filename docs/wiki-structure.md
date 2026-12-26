@@ -30,6 +30,7 @@
 - en 合并、拆分一般跟随；已有更完整的 zh 原创内容可保留。沃尔夫与其图库不挂 en 链接（en 并入 Salum Pristis）；璞可、沃尔夫的游戏剧情梗概是原创例外。`/猫语`、`/改动`、`鼠色猫语录` 不要求补 en 对照。
 - `/攻略` 指玩法数值数据（如 `游戏:INFINITY/攻略`），不是剧情路线。`游戏:Lost in Memories/梗概` 合并 en `/Synopsis` 和 `/Routes`，只链 `/Synopsis`；不为这个例外增加后缀。
 - 语言链接只加到最终正文页，按语言码字母序并入页尾块；子站清单见 `families/re0_family.py`。改语言范围时核对脚本内的语言码匹配，如 `re0_category.LANGLINK_LINE_RE`。
+- 首页的 `[[de:]]`、`[[en:]]` 等空目标由 Fandom 解析为各站的 `/wiki/` 入口（`action=parse&oldid=294189&prop=langlinks`）。Pywikibot 的 `getLanguageLinks` 无法用空标题构造 `Page`，`standardizePageFooter` 因此跳过。不能只在提取时忽略空目标：后续 `removeLanguageLinks` 仍会删掉这些声明。
 - 只读审计 `src/tools/audit_langlinks.py`：en 非重定向页 → zh 同名页 → 最终目标，与 zh 源码首个匹配的 `[[en:...]]` 双向比对，不用派生 `langlinks` 表。两侧都先列标题再核对修订正文；注释、nowiki 等禁用区和行内冒号链接不作声明。报告另列错链、重复声明、重定向链和未解析目标；双向统计可能重叠。2026-08-08 复核的 1852 个 en 正文页中，1850 个一致；首页的空目标 `[[en:]]` 不被正则识别，另一个例外是上述合并页。新结果须重新核实，不把历史例外当作通用豁免。
 
 ## 跨站分类同步
