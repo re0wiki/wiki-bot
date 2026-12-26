@@ -446,7 +446,6 @@ def build_report(
         ),
         "",
         *(f"* <nowiki>[[en:Category:{name}]]</nowiki>" for name in sorted(excluded)),
-        "",
         "</noinclude>",
         "=== 未映射分类 ===",
     ]
@@ -467,6 +466,7 @@ def build_report(
         "对应分类——即未归位或缺前缀。同周期新搬运页会短暂出现一轮即消失"
         "（由 move 归位），持续存在的才需人工处理。"
     )
+    lines.append("")
     lines += [
         f"* {reports.link(page)}（缺 {'、'.join(map(_category_link, sorted(cats)))}）"
         for page, cats in sorted(init_missing.items())

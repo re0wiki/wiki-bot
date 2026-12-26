@@ -53,6 +53,32 @@ def test_nested_capture_and_duplicate_order():
     assert render("move", outer.events).endswith("（2）\n* A\n* B\n")
 
 
+def test_report_paragraphs_separate_notices_labels_and_includes():
+    from src import reports
+
+    events = [("item", reports.MANUAL, x) for x in ("甲", "乙")]
+    text = render("transfer_sync", events)
+    notice, intro, group, label, child = text.rstrip().split("\n\n")
+    assert notice.endswith("</noinclude>") and intro.startswith("多个中文页")
+    assert group == "'''需要人工处理'''（2）\n* 乙\n* 甲"
+    assert label.endswith("|建页限制]]'''")
+    assert child == reports.include("transfer_sync/targets")
+    assert "</noinclude>\n\n（无）" in render("image_sync", [])
+    assert "'''词干重定向'''\n\n（无）" in render("redirect", [])
+    assert "不要直接修改报告。\n\n各项独立刷新" in reports.overview()
+
+
+def test_report_markup_does_not_leave_empty_paragraphs_before_headings():
+    from src import reports
+
+    cat = re0_category.build_report(Counter(), [], [], {"Browse"}, {})
+    tab = re0_tab_sync.build_report([], [])
+    for text in (cat, tab):
+        assert "\n\n</noinclude>\n===" not in text
+    assert "持续存在的才需人工处理。\n\n（无）" in cat
+    assert "\n__NOEDITSECTION__\n\n" not in reports.overview()
+
+
 def test_empty_tab_inventory_cannot_clear_last_report(monkeypatch):
     monkeypatch.setattr(re0_tab_sync, "script_args", Mock())
     monkeypatch.setattr(re0_tab_sync, "zh_site", Mock())

@@ -61,9 +61,10 @@ def include(slug: str) -> str:
 
 def overview() -> str:
     lines = [
-        "这里汇总[[User:IchiSanNi/jobs|维护任务]]最近一次完整检查的结果。请在来源页处理问题，不要直接修改报告。",
-        "各项独立刷新，修复后会在下次检查时移除。仅内容变化才编辑；本页不是运行监控。",
         "__NOEDITSECTION__",
+        "这里汇总[[User:IchiSanNi/jobs|维护任务]]最近一次完整检查的结果。请在来源页处理问题，不要直接修改报告。",
+        "",
+        "各项独立刷新，修复后会在下次检查时移除。仅内容变化才编辑；本页不是运行监控。",
     ]
     for slug, name in PAGES.items():
         lines.extend(["", f"== [[{ROOT}{slug}|{name}]] ==", include(slug)])
@@ -78,27 +79,28 @@ def render(slug: str, events) -> str:
     for event in events:
         section, line = format_issue(*event)
         groups[section].add(line)
-    lines = [
+    # MediaWiki 用空行分段；同一组的列表项之间只能用单换行。
+    blocks = [
         f"<noinclude>本页由机器人自动维护。[[{ROOT}reports|查看维护总览]]</noinclude>"
     ]
     if slug == "transfer_sync":
-        lines.append(
+        blocks.append(
             "多个中文页指向同一英文页时，机器人不代选搬运或重定向目标。请核对语言链接及是否需要合并。"
         )
     if slug == "cosmetic" and groups:
-        lines.append("只列未完成的整理步骤。超时项会在下轮重试，不一定需要修改正文。")
+        blocks.append("只列未完成的整理步骤。超时项会在下轮重试，不一定需要修改正文。")
     if slug == "redirect":
-        lines.append("'''词干重定向'''")
+        blocks.append("'''词干重定向'''")
     for group in (MANUAL, BLOCKED, EXCLUDED):
         if rows := groups.get(group):
-            lines.append(f"'''{group}'''（{len(rows)}）")
-            lines.extend(f"* {row}" for row in sorted(rows))
+            items = "\n".join(f"* {row}" for row in sorted(rows))
+            blocks.append(f"'''{group}'''（{len(rows)}）\n{items}")
     if not groups:
-        lines.append("（无）")
+        blocks.append("（无）")
     for part, name in PARTS.items():
         if part.startswith(slug + "/"):
-            lines.extend(["", f"'''[[{ROOT}{part}|{name}]]'''", include(part)])
-    return "\n".join(lines) + "\n"
+            blocks.extend([f"'''[[{ROOT}{part}|{name}]]'''", include(part)])
+    return "\n\n".join(blocks) + "\n"
 
 
 def add(message: str, section: str = MANUAL) -> None:

@@ -770,7 +770,6 @@ def build_report(leftovers: list[str], mismatches: list) -> str:
             "一致才挂；锚定位唯一且显示文本可推导才补；占位注释目标已存在即激活）。"
             "以下为本轮后仍未完成项（含需人工项、待激活及未写入候选），规则见系列导航同步 SOP。"
         ),
-        "",
         "</noinclude>",
         "=== 未覆盖与未写入遗留 ===",
     ]

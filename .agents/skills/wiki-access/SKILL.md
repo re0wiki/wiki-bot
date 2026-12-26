@@ -55,6 +55,8 @@ p.save(summary="编辑摘要", bot=False, minor=False)  # 手动编辑
 
 总览是转置页，不能只检查自身源码。对线上 `User:IchiSanNi/reports` 用 `action=parse&page=…&prop=text|templates|categories|langlinks&formatversion=2`：核对实际转置的用户子页集合（含嵌套子页）、各区代表项，确认没有把单页的 `noinclude` 说明、真实分类或语言链接带入总览。新建时先子页后总览。
 
+检查换行时看 `parse.text` 的 HTML 结构，不能只看源码或去标签后的换行。普通段落间用空行，同组 `*` 列表项间用单换行；在单页和总览分别确认说明与分组标题不共用 `<p>`、列表未拆成多个 `<ul>`，以及 `</noinclude>`、`__NOEDITSECTION__` 附近没有多出的 `<p><br /></p>`。
+
 ## 生成器（pagegenerators）
 
 ```python
