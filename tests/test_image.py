@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import sys
 import tempfile
 import zlib
 from pathlib import Path
@@ -16,6 +17,8 @@ import pytest
 from PIL import Image, PngImagePlugin
 from playwright import sync_api
 from repo_loader import load_module
+
+from pywikibot.throttle import Throttle
 
 img = load_module("re0_image", "src/scripts/re0_image.py")
 
@@ -805,6 +808,39 @@ def image_batch(monkeypatch, tmp_path):
         ),
     )
     return uploads
+
+
+@pytest.mark.parametrize("tty", [True, False])
+def test_image_progress_keeps_pwb_logs_on_separate_lines(monkeypatch, tmp_path, tty):
+    image_batch(monkeypatch, tmp_path)
+    monkeypatch.setattr(FakeThrottle, "__call__", lambda self: Throttle.wait(6.2))
+    responses = iter(
+        [
+            _bytes_response(200, b"A.png"),
+            _bytes_response(403, b"", {"cf-mitigated": "challenge"}),
+        ]
+    )
+    fake_browser(monkeypatch, lambda *a, **kw: next(responses))
+    monkeypatch.setattr(img, "upload_one", MagicMock(side_effect=ValueError("test")))
+    stream = io.StringIO()
+    monkeypatch.setattr(stream, "isatty", lambda: tty)
+    monkeypatch.setattr(sys, "stderr", stream)
+
+    with pytest.raises(RuntimeError, match="同步失败"):
+        img.main()
+    assert sys.stderr is stream
+    text = stream.getvalue()
+    # 回车重绘后，日志应从行首开始，不能接在上一帧进度条后面。
+    lines = [line.rsplit("\r", 1)[-1] for line in text.split("\n")]
+    assert sum(line.startswith("Sleeping for 6.2 seconds, ") for line in lines) == 2
+    assert any(line.startswith("WARNING: 图片 CDN 要求验证") for line in lines)
+    assert any(line.startswith("ERROR: FAILED to upload File:A.png:") for line in lines)
+    if tty:
+        assert any(line.startswith("Downloading images:") for line in lines)
+        assert any(line.startswith("Uploading images:") for line in lines)
+    else:
+        assert "\r" not in text
+        assert "images:" not in text
 
 
 def test_challenge_stops_batch_and_next_inventory_recovers(

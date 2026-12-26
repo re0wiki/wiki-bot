@@ -218,7 +218,6 @@ def png_bytes(tmp_path):
 def test_upload_all_verifies_remote_sha1_and_logs_in_once(tmp_path, monkeypatch):
     zh_site = MemorySite("zh")
     monkeypatch.setattr(img.pwb.config, "simulate", False)
-    monkeypatch.setattr(img, "tqdm", lambda items, *a, **kw: items)
     source = FakeDownloadImage("Plain.png", True)
     p1, b1 = png_bytes(tmp_path)
     assert img.upload_all([(source, str(p1))], site=zh_site) == 0
@@ -256,7 +255,6 @@ def test_main_rechecks_initial_zh_snapshot_and_preserves_late_edit(
 
     setup_main_env(monkeypatch, tmp_path, en_site, zh_site)
     fake_browser(monkeypatch, fetch)
-    monkeypatch.setattr(img, "tqdm", lambda items, *a, **kw: items)
     uploads = []
     monkeypatch.setattr(
         img.pwb,
