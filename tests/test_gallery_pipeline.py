@@ -304,6 +304,33 @@ def test_synced_gallery_converges_every_downstream_step_and_keeps_filenames(
                 assert fname in new, (key, fname, new)
 
 
+def test_nested_gallery_updates_preserve_local_images_and_converge(monkeypatch):
+    local = "<Gallery>\n贝阿托莉丝.png\n</Gallery>"
+    template = (
+        "{{Init}}\n<tabber>动画=\n{{#tag:tabber|Season 1=\n"
+        + _pic("old.png")
+        + "\n{{!}}-{{!}}Season 2=\n"
+        + _pic("B.png")
+        + "\n}}\n</tabber>"
+    )
+    zh = template.replace("</tabber>", local + "\n</tabber>") + "\n\n[[en:Example]]"
+    en = template.replace("动画=", "Anime=").replace(
+        "old.png", "old.png\n贝阿托莉丝.png|贝阿托莉丝"
+    )
+    pipe = _Pipeline(monkeypatch, {"测试": zh}, {"Example": en}, ["测试"])
+    pipe.run_turn()
+    updated = zh.replace("old.png", "old.png\n贝阿托莉丝.png|碧翠丝")
+    final = updated.replace("Season 1", "第一季").replace("Season 2", "第二季")
+    assert pipe.saves_by("测试", 1) == [("gallery", updated), ("fix:gallery", final)]
+    pipe.run_turn()
+    assert pipe.saves_by("测试", 2) == []
+    pipe.en_sources["Example"] = en.replace("B.png", "B.png\nNew.png")
+    pipe.run_turn()
+    assert pipe.saves_by("测试", 3) == [
+        ("gallery", final.replace("B.png", "B.png\nNew.png"))
+    ]
+
+
 def test_prose_unlinked_and_outside_file_identity_keep_legitimate_fixes(
     monkeypatch,
 ):

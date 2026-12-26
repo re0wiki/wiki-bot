@@ -36,6 +36,38 @@ def test_gallery_inside_zh_template_is_not_counted():
     assert "old.png" not in res.text
 
 
+def test_local_gallery_does_not_shift_sync_or_lose_chinese_tabs():
+    local = "<Gallery widths=180>\n本地背景.png\n</Gallery>"
+    zh = (
+        "<tabber>背景=<gallery>A.png</gallery>\n"
+        f"{local}\n|-|其他=<gallery>B.png</gallery></tabber>"
+    )
+    en = (
+        "<tabber>Backgrounds=<gallery>A.png\nNew.png</gallery>\n"
+        "|-|Misc=<gallery>Updated.png</gallery></tabber>"
+    )
+    expected = zh.replace("A.png", "A.png\nNew.png").replace("B.png", "Updated.png")
+    assert g.merge_galleries(zh, en) == (expected, False, "")
+    assert g.merge_galleries(expected, en).text == expected
+
+
+def test_tabber_fallback_must_not_replace_local_gallery():
+    zh = "<tabber>背景=<gallery>A.png</gallery><Gallery>Local.png</Gallery></tabber>"
+    en = "<tabber>A=<gallery>A.png</gallery>|-|B=<gallery>B.png</gallery></tabber>"
+    result = g.merge_galleries(zh, en)
+    assert result.text is None and "protected" in result.message
+    # 本地图库在分栏外，不妨碍同步真正新增的分栏。
+    local = "<Gallery>Local.png</Gallery>"
+    result = g.merge_galleries(zh.replace(local, "") + local, en)
+    assert result.is_tabber and result.text == en + local
+
+
+def test_mixed_case_closing_tag_cannot_absorb_the_next_gallery():
+    zh = "<gallery>Local.png</Gallery>\n<gallery>Old.png</gallery>"
+    en = "<gallery>New.png</gallery>"
+    assert g.merge_galleries(zh, en).text == zh.replace("Old.png", "New.png")
+
+
 def test_count_mismatch_recovers_via_tabber_block():
     """数量不一致且两侧各有一个 tabber 块时，整块同步 en 的 tabber。"""
     zh = (
@@ -169,7 +201,7 @@ def test_commented_and_nowiki_galleries_not_counted():
 
 
 def test_galleries_inside_parser_functions_not_counted_or_replaced():
-    """解析函数（#if、#tag:tabber）内的画廊受保护，两侧计数与替换都只针对外部画廊。"""
+    """不把普通解析函数或外层分栏以外的 #tag 调用当作嵌套分栏。"""
     zh = (
         "{{#if:yes|<gallery>KEEP</gallery>}}\n"
         "{{#tag:tabber|A=<gallery>TABKEEP</gallery>}}\n"
@@ -189,6 +221,34 @@ def test_galleries_inside_parser_functions_not_counted_or_replaced():
     assert "<gallery>new.png</gallery>" in res.text
     assert "old.png" not in res.text
     assert res.text.endswith("{{注释列表}}")
+
+
+def test_nested_tabbers_only_sync_their_content_not_templates_or_attributes():
+    protected = (
+        "{{Note|{{#tag:tabber|Anime=<gallery>note.png</gallery>}}}}"
+        "{{#if:yes|<gallery>if.png</gallery>}}"
+        "{{#tag:ref|<gallery>ref.png</gallery>}}"
+        "{{{param|<gallery>param.png</gallery>}}}"
+    )
+    zh = (
+        "<tabber>动画=\n"
+        "{{#tag:tabber|第一季=<gallery>old.png</gallery>"
+        "{{!}}-{{!}}第二季=<gallery>B.png</gallery>"
+        + protected
+        + "|class=<gallery>attr.png</gallery>}}\n"
+        "|-|其他=<gallery>C.png</gallery></tabber>"
+    )
+    en = (
+        "<tabber>Anime=<gallery>new.png</gallery>"
+        "|-|Other={{#tag:tabber|B=<gallery>B2.png</gallery>"
+        "{{!}}-{{!}}C=<gallery>C2.png</gallery>}}</tabber>"
+    )
+    expected = (
+        zh.replace("old.png", "new.png")
+        .replace("B.png", "B2.png")
+        .replace("C.png", "C2.png")
+    )
+    assert g.merge_galleries(zh, en) == (expected, False, "")
 
 
 def test_galleries_in_deeply_nested_templates_protected():

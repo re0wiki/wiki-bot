@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import NamedTuple
 
 import regex as re
-import wikitextparser as wtp
 
 import pywikibot as pwb
 from pywikibot import config
@@ -22,14 +21,16 @@ from pywikibot.exceptions import EditConflictError
 from pywikibot.pagegenerators import GeneratorFactory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.media_protection import gallery_markup
 from src.scripts.re0_fixing_redirects import load_redirect_context, rewrite_links
 from src.tools.audit_translation_log import _build_replay
 from src.wiki_cli import script_args, zh_site
 from src.wiki_read import page_text, query_pages
 from src.wiki_text import active_text, en_title
 
+# 先完整配对再判断大小写，避免混写的闭标签让匹配吞进下一块。
 GALLERY_REGEX = re.compile(
-    r"<gallery\b(?:\s[^>]*)?(?<!/)>.*?</gallery\s*>", re.DOTALL | re.IGNORECASE
+    r"<(gallery)\b(?:\s[^>]*)?(?<!/)>.*?</(gallery)\s*>", re.DOTALL | re.IGNORECASE
 )
 # 只匹配字面 <tabber> 块（内层嵌套走 {{#tag:tabber}} 解析函数，不会误截）。
 TABBER_REGEX = re.compile(r"<tabber>.*?</tabber>", re.DOTALL)
@@ -51,37 +52,15 @@ class MergeResult(NamedTuple):
     message: str  # 失败原因或过程信息
 
 
-def _blank_spans(text: str, spans: list[tuple[int, int]]) -> str:
-    """以等长空格替换 spans（长度与索引不变），用于在模板外定位块。"""
-    out = []
-    cur = 0
-    for s, e in sorted(spans):
-        if e <= cur:
-            continue
-        s = max(s, cur)
-        out.append(text[cur:s])
-        out.append("".join("\n" if c == "\n" else " " for c in text[s:e]))
-        cur = e
-    out.append(text[cur:])
-    return "".join(out)
-
-
-def _outer_spans(text: str, block_re) -> list[tuple[int, int]]:
-    """不在模板、解析函数、参数、注释、nowiki 等内部（或跨越其边界）的块区间。
-
-    用 wikitextparser 做完整花括号配对，覆盖任意深度嵌套模板与
-    {{#if:...}}、{{#tag:tabber|...}} 等解析函数；内部块掩成空格后，
-    外部画廊内嵌的模板（如 {{Ruby}}）不影响 <gallery> 标签配对，
-    替换时仍按原源码区间切片。
-    """
-    active = active_text(text)
-    parsed = wtp.parse(active)
-    tpl_spans = [
-        obj.span
-        for obj in (*parsed.templates, *parsed.parser_functions, *parsed.parameters)
-    ]
-    no_tpl = _blank_spans(active, tpl_spans)
-    return [m.span() for m in block_re.finditer(no_tpl)]
+def _gallery_spans(text: str) -> list[tuple[int, int]]:
+    """按原文顺序只同步全小写的 <gallery>；<Gallery> 是本地保留块。"""
+    outer, nested = gallery_markup(text)
+    return sorted(
+        (offset + m.start(), offset + m.end())
+        for offset, body in [(0, outer), *nested]
+        for m in GALLERY_REGEX.finditer(body)
+        if m[1] == m[2] == "gallery"
+    )
 
 
 def merge_galleries(zh_raw_text: str, en_raw_text: str) -> MergeResult:
@@ -91,15 +70,19 @@ def merge_galleries(zh_raw_text: str, en_raw_text: str) -> MergeResult:
     画廊内的 zh 模板随旧画廊一并被替换，en 画廊内的模板（如 {{Ruby}}）保留。
     两侧画廊数量不一致时，用 TABBER_REGEX 把 zh 的 tabber 块整块替换为 en 的
     （只动 tabber 块，zh 页首模板与页尾链接/分类原样保留），再复核数量；
-    仍不一致或块数不为 1 则返回 text=None。
+    仍不一致、块数不为 1 或整段替换会覆盖受保护的 zh 图库则返回 text=None。
     """
-    zh_gal_spans = _outer_spans(zh_raw_text, GALLERY_REGEX)
-    en_gal_spans = _outer_spans(en_raw_text, GALLERY_REGEX)
+    zh_gal_spans = _gallery_spans(zh_raw_text)
+    en_gal_spans = _gallery_spans(en_raw_text)
     en_galleries = [en_raw_text[s:e] for s, e in en_gal_spans]
 
     if len(en_galleries) != len(zh_gal_spans):
-        en_tab_spans = _outer_spans(en_raw_text, TABBER_REGEX)
-        zh_tab_spans = _outer_spans(zh_raw_text, TABBER_REGEX)
+        en_tab_spans = [
+            m.span() for m in TABBER_REGEX.finditer(gallery_markup(en_raw_text)[0])
+        ]
+        zh_tab_spans = [
+            m.span() for m in TABBER_REGEX.finditer(gallery_markup(zh_raw_text)[0])
+        ]
         if len(en_tab_spans) != 1 or len(zh_tab_spans) != 1:
             return MergeResult(
                 None,
@@ -110,8 +93,14 @@ def merge_galleries(zh_raw_text: str, en_raw_text: str) -> MergeResult:
 
         en_ts, en_te = en_tab_spans[0]
         ts, te = zh_tab_spans[0]
+        # 整段回退不能绕过逐块同步的保护范围，尤其是中文站额外的 <Gallery>。
+        if any(
+            m.span() not in zh_gal_spans
+            for m in GALLERY_REGEX.finditer(active_text(zh_raw_text), ts, te)
+        ):
+            return MergeResult(None, False, "protected gallery in zh tabber")
         zh_text = zh_raw_text[:ts] + en_raw_text[en_ts:en_te] + zh_raw_text[te:]
-        zh_now = len(_outer_spans(zh_text, GALLERY_REGEX))
+        zh_now = len(_gallery_spans(zh_text))
         if zh_now != len(en_galleries):
             return MergeResult(
                 None,
@@ -144,7 +133,7 @@ def _caption_rules():
 
 def normalize_gallery_captions(text: str, *, site=None, redirect_context=None) -> str:
     """按整页上下文回放下游图注规则，只取回放后的图库块。as-is 可跨越图库边界。"""
-    original = _outer_spans(text, GALLERY_REGEX)
+    original = _gallery_spans(text)
     if not original:
         return text
     html, translation, isbn, specialpages, misc = _caption_rules()
@@ -158,7 +147,7 @@ def normalize_gallery_captions(text: str, *, site=None, redirect_context=None) -
         normalized = rule(normalized)
     if normalized == text:
         return text
-    after = _outer_spans(normalized, GALLERY_REGEX)
+    after = _gallery_spans(normalized)
     out, cur = [], 0
     for (s, e), (ns, ne) in zip(original, after, strict=True):
         out.append(text[cur:s])
@@ -201,14 +190,14 @@ class GalleryBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
         en_raw_text = page_text(en_page)
 
         result = merge_galleries(zh_raw_text, en_raw_text)
+        if result.text is None:
+            return pwb.logging.error(
+                "%s: %s", self.current_page.title(), result.message
+            )
         if result.is_tabber:
             pwb.logging.info(
                 "Gallery count mismatch for %s; synced whole tabber section.",
                 self.current_page.title(),
-            )
-        if result.text is None:
-            return pwb.logging.error(
-                "%s: %s", self.current_page.title(), result.message
             )
 
         # Cosmetic changes（与专职 cosmetic -ignore:method 对齐，单个坏 ISBN 不中断本页）。

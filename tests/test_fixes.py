@@ -323,6 +323,33 @@ def test_gallery_inline_tabber_label_preserves_file_and_body(monkeypatch):
     assert _run_replace_fix(monkeypatch, "gallery", expected) == (expected, 0)
 
 
+def test_gallery_fix_nested_labels_only_in_active_tabber_content(monkeypatch):
+    protected = (
+        "{{Note|{{#tag:tabber|Story=example}}}}"
+        "<nowiki>{{!}}-{{!}}Others=example</nowiki>"
+        "<!--{{!}}-{{!}}Anime=example-->"
+        "{{#if:yes|{{!}}-{{!}}Manga=example}}"
+        "[[A|{{!}}-{{!}}Story=link]]"
+        "<Gallery>Anime=1.png|{{!}}-{{!}}Others=caption</Gallery>"
+    )
+    text = (
+        "<tabber>Anime=\n{{#tag:tabber|\nSeason 1 =\n"
+        "<gallery>Anime=1.png|{{!}}-{{!}}Manga=caption</gallery>\n"
+        "{{!}}-{{!}} Arc 2=\n"
+        + protected
+        + "|class=Season 1=example}}\n|-|Others=body</tabber>\n"
+        "{{!}}-{{!}}Season 1=prose"
+    )
+    expected = (
+        text.replace("Anime=\n", "动画=\n")
+        .replace("Season 1 =", "第一季 =")
+        .replace("Arc 2=", "第2章=")
+        .replace("Others=body", "其他=body")
+    )
+    assert _run_replace_fix(monkeypatch, "gallery", text) == (expected, 1)
+    assert _run_replace_fix(monkeypatch, "gallery", expected) == (expected, 0)
+
+
 def test_gallery_fix_translates_only_tabber_labels(monkeypatch):
     text = (
         "<tabber>\n"
