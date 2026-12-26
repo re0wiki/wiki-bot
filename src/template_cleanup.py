@@ -28,7 +28,7 @@ _VALUE_UNIT = (
     r")*+"
 )
 PARAM_PATTERN = (
-    r"(?m)^[ \t]*\|[ \t]*(?:previous|next|name_ja_romaji)[ \t]*="
+    r"(?m)(?:^[ \t]*)?\|[ \t]*(?:previous|next|name_ja_romaji)[ \t]*="
     + _VALUE_UNIT
     + r"(?:\r?\n|(?=\|)|(?=\}\})|(?=$))"
 )
@@ -108,9 +108,11 @@ def remove_para_param(m: re.Match[str]) -> str:
     for pname, owner, ds, de in _param_spans(text):
         if not _is_target_param(pname, owner):
             continue
-        # ds == start 保证起点就是参数行首；end <= de 且余下部分全是空白，保证
-        # 值内容已完整落在 match 内，删除 match 不会删半截值或误删后续非目标文本。
+        # 起点必须是解析到的参数起点，值须完整。同行还有前一个参数时保留行尾，
+        # 否则下一行会被粘到前值；独占行则连同行尾一起删。
         if ds == start and end <= de and not text[end:de].strip():
+            if start and text[start - 1] != "\n":
+                return m[0][len(m[0].rstrip("\r\n")) :]
             return ""
     return m.group(0)
 

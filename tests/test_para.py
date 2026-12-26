@@ -157,12 +157,64 @@ def test_cram_glued_closing_braces():
 
 
 def test_cram_duplicate_language_skipped():
-    # 同语言多段（分册形态，真实案例 小说:從零開始的無職轉生）→ 整参数留人工
+    # 只有单一语种的多分册不需要拆语种。
     src = (
         "{{Infobox book\n"
         "| pages_ja = 15 (Part 1) (Japanese)<br>17 (Part 2) (Japanese)\n}}\n"
     )
     assert apply_para(src) == src
+
+
+def test_cram_multilingual_preserves_parts_formats_and_continuations():
+    src = (
+        "{{Infobox book\n"
+        "| pages_ja = 15 (Part 1) (Japanese)<br>17 (Part 2) (Japanese)"
+        "<br>31 (Part 1) (English)<br>29 (Part 2) (English)\n"
+        "| date_ja = 2020-02-21 (Japanese)<br>\n2021-01-19 (English/Physical)"
+        "<br>2021-01-26 (English/Digital)<br> 2021-03-10 (Polish)\n"
+        "| cover = [[A|B]]}}"
+    )
+    want = (
+        "{{Infobox book\n"
+        "| pages_ja = 15 (Part 1)<br>17 (Part 2)\n"
+        "| pages_en = 31 (Part 1)<br>29 (Part 2)\n"
+        "| date_ja = 2020-02-21\n"
+        "| date_en = 2021-01-19 (Physical)<br>2021-01-26 (Digital)\n"
+        "| date_pl = 2021-03-10\n| cover = [[A|B]]}}"
+    )
+    assert apply_para_exceptions(src) == want
+    assert apply_para_exceptions(want) == want
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "A (Japanese)<br>B (English/Unknown)",
+        "A (Japanese)<br>B (English)|other=C (Polish)",
+        "A (Japanese)<br>B (English)\n附注",
+        "A (Japanese)<br> (English)",
+    ],
+)
+def test_cram_ambiguous_field_intact(value):
+    src = "{{Infobox book\n| date_ja = " + value + "\n| cover = X\n}}"
+    assert apply_para_exceptions(src) == src
+
+
+def test_inline_deprecated_parameter_preserves_its_neighbours():
+    src = (
+        "{{Infobox character\n| voice_en = X| age = 26<br>25| name_ja_romaji =Tonu}}\n"
+        "{{Infobox book|name=A|next=B\n| cover = C}}\n"
+        "{{Infobox anime|previous=A|next=B|age=C}}\n"
+        "{{Note|name_ja_romaji=keep}} [[X|next=keep]]"
+    )
+    want = (
+        "{{Infobox character\n| voice_en = X| age = 26<br>25}}\n"
+        "{{Infobox book|name=A\n| cover = C}}\n"
+        "{{Infobox anime|age=C}}\n"
+        "{{Note|name_ja_romaji=keep}} [[X|next=keep]]"
+    )
+    assert apply_para_exceptions(src) == want
+    assert apply_para_exceptions(want) == want
 
 
 def test_cram_comma_month_year():
@@ -251,6 +303,15 @@ def test_cram_existing_param_preserved():
         "{{Infobox book\n| date_ko = 2014-08-02（人工订正）\n"
         "| date_ja = 2014-01-24\n}}\n"
     )
+
+
+@pytest.mark.parametrize("prefix", ["", "\n| title = 书", "\n  "])
+def test_cram_respects_existing_inline_and_indented_targets(prefix):
+    src = (
+        "{{Infobox book" + prefix + "| date_en = manual\n"
+        "| date_ja = A (Japanese)<br>B (English)\n}}\n"
+    )
+    assert apply_para(src) == src.replace("A (Japanese)<br>B (English)", "A")
 
 
 def test_cram_nested_template_skipped():

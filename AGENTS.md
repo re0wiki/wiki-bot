@@ -27,6 +27,7 @@ Re:Zero Fandom Wiki（<https://rezero.fandom.com/zh>）的维护机器人，基�
 
 ## wiki 侧结构（zh 站）
 
+- 处理 `User:IchiSanNi/reports` 或 `Category:新搬运待整理` 用 **maintenance-review**。按审过的修订出队，不手改自动报告。
 - 前缀、页首、子页、跨语言链接、分类和导航见 `docs/wiki-structure.md`。伪命名空间清单以 `user-fixes.py` 的 `PSEUDO_PREFIXES` 为准。图库摘掉源码中的 en 链接即退出同步；受管分类改映射，不手改成员行。
 - 模板和 Lua 约定见 `docs/templates.md`、`docs/modules.md`。删模板前加载 **template-usage-audit**；系列 Tab 维护用 **series-nav-sync**。实际显示的红链用 `src/tools/redlinks_audit.py`（仅 ns 0/4/10/14 的非重定向页），源码检索限制见 `docs/wiki-search.md`。
 - 语录用 **nekoquote-incremental**。数据根统一用 `src/nekoquote/__init__.py` 的 `DATA`。人工改动 wiki 月表后运行 `uv run python -m src.nekoquote.pull_wiki`，确认完整重放成功再继续同步。

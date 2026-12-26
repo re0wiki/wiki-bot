@@ -18,6 +18,7 @@ uv run python pwb/pwb.py <script> [生成器] [脚本选项] [-simulate]
 
 ## [维护报告](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/reports)
 
+- 手动整理入口：`uv run python -m src.tools.maintenance_review` 列出各子页清单和待整理分类成员的当前修订。链接检查、分类软重定向、按修订修复锚点和出队见 `--help` 及 **maintenance-review**。不传 `--apply` 不写入。
 - `src/jobs/jobs.py` 的 `REPORT_PAGES` 指定哪些正式任务经 `src/jobs/report_job.py` 采集。只接受登记的完整参数；直接跑这些 pwb 脚本、局部生成器或 `interwiki -restore` 不刷新报告。`category` 和 `tab-sync` 自带全量取数，直接使用同一保存接口。模拟不发布。
 - 在作出跳过决定的位置记录标题与原因，不解析日志。网络重试、外站匿名提示、凭据、异常原文、翻译输入和巡查内容不进报告。新任务只写 `src/reports/` 登记的中文站用户子页，独占一份快照；跨任务组合与入口见 `docs/wiki-structure.md`。
 - 未完成遍历、读取缺批或图片 CDN 中断时保留旧报告。完整扫描中的单项失败可写报告，任务原有失败状态仍向上传播。完整空结果移除旧问题；未变化不编辑。总览不替代进程退出码、断点或投递回执。

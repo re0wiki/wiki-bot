@@ -228,7 +228,7 @@ def build_mapping_hints(mapping, redirects, cat_pages, claimed):
     """生成 redirect 缺失、待建与孤立提示。"""
     hints = []
     for en_name, zh_name in sorted(mapping.items()):
-        if en_name in redirects:
+        if en_name == zh_name or en_name in redirects:
             continue
         if en_name in cat_pages:
             hints.append(
@@ -432,7 +432,7 @@ def build_report(
         "",
         (
             "建立映射：在中文分类页加 <nowiki>[[en:Category:X]]</nowiki>，"
-            "并建 en 名分类页挂 {{T|Category redirect|中文名}}。"
+            "两站同名时不做跳转；异名时建 en 名分类页挂 {{T|Category redirect|中文名}}。"
             "登记后下轮同步自动生效。"
         ),
         "",
@@ -545,10 +545,12 @@ def recompute_category_snapshot(
 
 
 def sync_category_pages(
-    site, zh_pages, en_cats, mapping, managed, excluded, init_cats, conflicted
+    site, zh_pages, targets, mapping, managed, excluded, init_cats, conflicted
 ):
     """逐页计算并保存分类同步，返回报告数据与实际写入页数。"""
+    en_cats = category_lists(targets)
     unmapped: Counter = Counter()
+    counted = set()
     init_missing: dict[str, list[str]] = {}
     synced = 0
     for title, (text, registered, revid) in zh_pages.items():
@@ -563,6 +565,10 @@ def sync_category_pages(
         result = compute_sync(
             text, registered, cats, mapping, managed, excluded, init_cats, conflicted
         )
+        # 使用量按 en 快照中的终态页计数，不重复计入别名和多页认领。
+        if link and (source := targets[link]["title"]) not in counted:
+            counted.add(source)
+            unmapped.update(result[3])
         if result[0] is not None:
             pwb.info(f"{title}: +{sorted(result[1])} -{sorted(result[2])}")
             if not config.simulate:
@@ -578,7 +584,6 @@ def sync_category_pages(
                 result = save_category_page(site, title, result, revid, recompute)
             if result[0] is not None:
                 synced += 1
-        unmapped.update(result[3])
         if result[4]:
             init_missing[title] = result[4]
     return unmapped, init_missing, synced
@@ -629,13 +634,12 @@ def main():
     if not cat_pages or not zh_pages or not source_titles:
         raise ValueError("分类或正文快照为空，保留上次报告")
     targets = category_targets(en, source_titles)
-    en_cats = category_lists(targets)
     claims, missing = source_reports(zh_pages, targets)
-    pwb.info(f"en 对应页 {len(en_cats)} 页")
+    pwb.info(f"en 对应标题 {len(targets)} 个")
 
     # 4. 逐页 diff + 写入（无 en 链接的页只做残留清空；保存绑定快照 revid）
     unmapped, init_missing, synced = sync_category_pages(
-        zh, zh_pages, en_cats, mapping, managed, excluded, init_cats, conflicted
+        zh, zh_pages, targets, mapping, managed, excluded, init_cats, conflicted
     )
     pwb.info(f"同步 {synced} 页；未映射分类 {len(unmapped)} 类")
 

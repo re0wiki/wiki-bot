@@ -54,6 +54,8 @@ from pywikibot.exceptions import (
 # translation_* / p2st 定义在 user-fixes.py，由 pwb/pywikibot/fixes.py 末尾
 # exec 进自己的 globals，静态检查不可见但运行时可用。
 from pywikibot.fixes import (
+    PSEUDO_PREFIXES,  # ty: ignore[unresolved-import]
+    SEASONS,  # ty: ignore[unresolved-import]
     p2st,  # ty: ignore[unresolved-import]
     t2s,  # ty: ignore[unresolved-import]
     translation_manual,  # ty: ignore[unresolved-import]
@@ -65,7 +67,7 @@ from pywikibot.pagegenerators import GeneratorFactory
 from src.reports import BLOCKED, EXCLUDED, add, link, literal
 from src.wiki_cli import script_args, zh_site
 from src.wiki_read import fetch_categories
-from src.wiki_text import en_title
+from src.wiki_text import en_title, normalize
 
 RULES = (
     [(re.compile(o, re.IGNORECASE), n) for o, n in translation_pairs if "{{" not in n]
@@ -104,6 +106,10 @@ def _suffix(m: re.Match) -> str:
 # 整题模式规则（有序，先头部系列题名后子页后缀，两者组合生效）。
 # 命中即视为整题归位，不再套译名别名规则，也不受前缀守卫限制。
 TITLE_PATTERNS: list[tuple[re.Pattern, str | Callable[[re.Match], str]]] = [
+    *[
+        (re.compile(rf"^(?:动画:)?{name}$", re.IGNORECASE), f"动画:{label}")
+        for name, label in SEASONS.items()
+    ],
     (
         re.compile(r"^Re:Zero Light Novel Volume (\d+)(?=$|/)", re.IGNORECASE),
         r"小说:\1卷",
@@ -214,16 +220,10 @@ ANIME_CATS = {
     "Mini Episodes",
     "Re:Zero Anime",
     "Re:Zero BD",
-    "Season 1",
-    "Season 1 BD Volumes",
-    "Season 2",
-    "Season 2 BD Volumes",
-    "Season 3",
-    "Season 3 BD Volumes",
-    "Season 4",
-    "Season 4 BD Volumes",
+    *SEASONS,
+    *(f"{season} BD Volumes" for season in SEASONS),
 }
-NOVEL_CATS = {"Re:Zero Volumes", "BD Volumes", "Story Arcs"}
+NOVEL_CATS = {"Re:Zero Volumes", "BD Volumes", "Story Arcs", "Side Story"}
 TERM_CATS = {
     "Abilities",
     "Alternate Spaces",
@@ -330,10 +330,16 @@ class MoveBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
 
     def _queue_prefix_candidate(self, page: BasePage, old: str) -> None:
         """暂存无前缀、非子页且带 en 链接的主空间页，留待 teardown 批量判类。"""
-        if ":" in old or "/" in old:
+        prefix, colon, _ = old.partition(":")
+        if page.namespace() != 0 or (colon and prefix in PSEUDO_PREFIXES):
             return
-        if title := en_title(page.text):
-            self.pending.append((page, title))
+        # en 书名中的「 / 」与冒号不是子页和命名空间。只放行原题，
+        # 不据来源分类重排已经本地化的标题或 /Game Canon 等真实子页。
+        if "/" in old.replace(" / ", "") or not (title := en_title(page.text)):
+            return
+        if (":" in old or "/" in old) and normalize(title) != old:
+            return
+        self.pending.append((page, title))
 
     def treat_page(self) -> None:
         page = self.current_page

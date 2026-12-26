@@ -361,6 +361,22 @@ def test_gallery_bot_save_binds_snapshot_baserevid(monkeypatch):
     assert "<gallery>new.png</gallery>" in page.text
 
 
+def test_synced_gallery_drops_only_the_default_preamble_task(monkeypatch):
+    body = "<gallery>a.png</gallery>"
+    src = "{{Init}}\n{{To do}}\n" + body + "\n[[en:A/Image Gallery]]"
+    page = _FakeZhPage(src)
+    assert len(_run_treat(monkeypatch, page, body)) == 1
+    assert page.text == src.replace("{{To do}}\n", "")
+    assert not _run_treat(monkeypatch, _FakeZhPage(page.text), body)
+    for other in (
+        _FakeZhPage(src, title="角色:A"),
+        _FakeZhPage(src.replace("To do", "To do|核对图注")),
+        _FakeZhPage(src.replace("{{Init}}", "正文")),
+        _FakeZhPage(src.replace(body, "")),
+    ):
+        assert not _run_treat(monkeypatch, other, body if body in other.text else "")
+
+
 def test_gallery_bot_simulate_never_saves(monkeypatch):
     page = _FakeZhPage("<gallery>old.png</gallery>\n[[en:Rem/Image Gallery]]")
     saves = _run_treat(monkeypatch, page, "<gallery>new.png</gallery>", simulate=True)
