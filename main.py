@@ -23,7 +23,10 @@ def gen_help(cmd: list[str]) -> str:
 
 
 parser = argparse.ArgumentParser(
-    description="执行自动化规则。",
+    description=(
+        "下方列出底层脚本参数。通过 main.py 正式执行任务会刷新对应的维护报告"
+        "（User:IchiSanNi/reports），模拟不发布报告。"
+    ),
     epilog="\n\n".join(
         f"{i} {job.name}\n{gen_help(job.cmd)}" for i, job in enumerate(jobs)
     ),

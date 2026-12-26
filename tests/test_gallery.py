@@ -55,7 +55,7 @@ def test_tabber_fallback_must_not_replace_local_gallery():
     zh = "<tabber>背景=<gallery>A.png</gallery><Gallery>Local.png</Gallery></tabber>"
     en = "<tabber>A=<gallery>A.png</gallery>|-|B=<gallery>B.png</gallery></tabber>"
     result = g.merge_galleries(zh, en)
-    assert result.text is None and "protected" in result.message
+    assert result.text is None and "本地保留图库" in result.message
     # 本地图库在分栏外，不妨碍同步真正新增的分栏。
     local = "<Gallery>Local.png</Gallery>"
     result = g.merge_galleries(zh.replace(local, "") + local, en)
@@ -115,7 +115,7 @@ def test_count_mismatch_bad_format_returns_none():
     en = "<gallery>new1.png</gallery>\n<gallery>new2.png</gallery>"
     res = g.merge_galleries(zh, en)
     assert res.text is None and not res.is_tabber
-    assert "incorrect tabber format" in res.message
+    assert "分栏结构" in res.message
 
 
 def test_count_mismatch_tabber_still_mismatch_returns_none():
@@ -127,7 +127,7 @@ def test_count_mismatch_tabber_still_mismatch_returns_none():
     )
     res = g.merge_galleries(zh, en)
     assert res.text is None and res.is_tabber
-    assert "still mismatch" in res.message
+    assert "图库数仍不一致" in res.message
 
 
 # region find_en_title

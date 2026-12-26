@@ -136,7 +136,14 @@ def read_namespace(
 
 def fetch_categories(site, titles: Iterable[str]) -> dict[str, list[str] | None]:
     """分类同步和前缀归位共用终态页登记分类。"""
-    pages = query_pages(site, titles, prop="categories", cllimit="500", redirects="1")
+    return category_lists(category_targets(site, titles))
+
+
+def category_targets(site, titles: Iterable[str]) -> dict[str, dict]:
+    return query_pages(site, titles, prop="categories", cllimit="500", redirects="1")
+
+
+def category_lists(pages: dict[str, dict]) -> dict[str, list[str] | None]:
     return {
         title: None
         if "missing" in page

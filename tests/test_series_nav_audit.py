@@ -647,6 +647,8 @@ class _TsFakePage:
         return self._title in self._wiki["texts"]
 
     def save(self, summary="", bot=True, **kwargs):
+        if self._title == "User:IchiSanNi/tab_sync":
+            assert kwargs.pop("apply_cosmetic_changes") is False
         if self.exists():
             assert kwargs == {"baserevid": 41, "nocreate": True}
         else:
@@ -676,6 +678,9 @@ def _setup_ts_fake(monkeypatch, zh_texts, en_texts, redirs=None):
     monkeypatch.setattr(ts, "zh_site", lambda: zh_site)
     monkeypatch.setattr(ts, "pwb", fake_pwb)
     monkeypatch.setattr(ts, "config", SimpleNamespace(simulate=False))
+    monkeypatch.setattr(ts.reports, "pwb", fake_pwb)
+    monkeypatch.setattr(ts.reports, "config", ts.config)
+    monkeypatch.setattr(ts.reports, "check_zh_site", lambda *a, **kw: None)
     return ts, wiki
 
 
@@ -729,7 +734,7 @@ def test_e2e_invisible_only_target_becomes_live_and_second_run_zero_saves(
         {"LN": sna.link_sets(saved)[1]},
     )
     report = wiki["texts"][ts.REPORT_PAGE]
-    assert "== 未覆盖与未写入遗留 ==\n（无）" in report
+    assert "=== 未覆盖与未写入遗留 ===\n（无）" in report
 
     wiki["saves"].clear()
     ts.main()
@@ -787,7 +792,7 @@ def test_e2e_onlyinclude_activation_and_noinclude_placeholder_kept(monkeypatch):
     assert "<!--|[[小说:47卷|47]]-->" in saved
     report = wiki["texts"][ts.REPORT_PAGE]
     assert "待激活占位目标" not in report
-    assert "== 未覆盖与未写入遗留 ==\n（无）" in report
+    assert "=== 未覆盖与未写入遗留 ===\n（无）" in report
 
     wiki["saves"].clear()
     ts.main()

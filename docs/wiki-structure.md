@@ -61,4 +61,8 @@
 
 `User:IchiSanNi/jobs` 手工维护，与 `src/jobs/jobs.py` 的任务对应，不是运行监控。用粗体任务名和一句话描述，不列命令行或「最后检查于」。
 
+`User:IchiSanNi/reports` 转置各任务的最近完整报告。点节标题查看单页说明；分类排除清单等常驻说明只放在单页的 `noinclude` 内。各页独立更新，不能用总览的修订时间推断任务是否运行。只修来源、映射或规则，不在报告页勾销。消歧义不自动加前缀，列在「按规则跳过」，不算归位冲突。
+
+`category` 用主空间非重定向页源码和 en 终态快照同时刷新分类、重复认领及总览结构。即使中文站已有同名重定向、`transferbot` 无缺页，重复认领仍会列出。建页限制、词干重定向、多重重定向与损坏重定向各有独立写入者，通过子页组合，不能整页覆盖其他任务的结果。报告的调度与失败边界见 `docs/pywikibot-scripts.md`。
+
 译名维护见 `AGENTS.md`；`as-is` 的适用范围见 `docs/pywikibot-scripts.md`，fork 实现见 **pywikibot-update**。

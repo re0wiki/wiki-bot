@@ -8,6 +8,7 @@ import pytest
 from repo_loader import load_module
 
 import pywikibot as pwb
+from pywikibot import maintenance
 from pywikibot.exceptions import IsNotRedirectPageError, NoPageError
 from pywikibot.site import BaseSite
 from src.jobs.jobs import jobs
@@ -144,7 +145,15 @@ def test_refused_repair_never_degrades_to_deletion(wiki, monkeypatch, delete):
 def test_loop_or_other_namespace_is_not_a_missing_target(wiki, target):
     wiki.moves = {"B": "C", "C": target}
     wiki.pages["Template:T"] = (2, "模板")
-    run()
+    with maintenance.capture() as batch:
+        run()
+    assert batch.completed
+    assert len(batch.events) == 1
+    kind, source, dest, reason = batch.events[0]
+    assert (kind, source, dest) == ("redirect", "A", "B#章节")
+    assert reason == (
+        "UnsupportedPageError" if ":" in target else "CircularRedirectError"
+    )
     wiki.delete.assert_not_called()
     assert not wiki.saves
 
@@ -257,7 +266,9 @@ def test_double_redirect_uses_the_terminal_article(wiki, monkeypatch, fragment, 
     wiki.simple_request = request
     wiki.getredirtarget = APISite.getredirtarget.__get__(wiki)
     cmd = build_cmd(next(j.cmd for j in jobs if j.name == "redirect-do"))
-    redirect.main(*cmd[3:])
+    with maintenance.capture() as batch:
+        redirect.main(*cmd[3:])
+    assert batch.completed and not batch.events
     wiki.delete.assert_not_called()
     if hops == 1:
         assert not wiki.saves
@@ -290,6 +301,20 @@ def test_move_and_redirect_chain_reaches_live_article(wiki, via_move):
     [(text, options)] = wiki.saves
     assert text == "#REDIRECT [[D#章节]]\n<!-- keep -->"
     assert not options["asynchronous"]
+    wiki.delete.assert_not_called()
+
+
+def test_double_redirect_cycle_keeps_origin_and_does_not_save(wiki, monkeypatch):
+    wiki.pages["B"] = (2, "#REDIRECT [[A]]")
+    wiki.double_redirects = lambda: iter([pwb.Page(wiki, "A")])
+    wiki.mediawiki_message = lambda key: "非目标"
+    monkeypatch.setattr(pwb.Page, "properties", lambda *a, **kw: {})
+    with maintenance.capture() as batch:
+        redirect.main("do", "-always")
+    assert batch.completed and batch.events == [
+        ("redirect", "A", "A", "CircularRedirectError")
+    ]
+    assert not wiki.saves
     wiki.delete.assert_not_called()
 
 

@@ -381,6 +381,8 @@ class FakePage:
         return self._title in self._wiki["texts"]
 
     def save(self, summary="", bot=True, **kwargs):
+        if self._title == ts.REPORT_PAGE:
+            assert kwargs.pop("apply_cosmetic_changes") is False
         if self.exists():
             assert kwargs == {"baserevid": 41, "nocreate": True}
         else:
@@ -402,6 +404,9 @@ def _install_fake_wiki(monkeypatch, texts, redirs=None, simulate=False):
     monkeypatch.setattr(ts, "zh_site", lambda: site)
     monkeypatch.setattr(ts, "pwb", fake_pwb)
     monkeypatch.setattr(ts, "config", SimpleNamespace(simulate=simulate))
+    monkeypatch.setattr(ts.reports, "pwb", fake_pwb)
+    monkeypatch.setattr(ts.reports, "config", ts.config)
+    monkeypatch.setattr(ts.reports, "check_zh_site", lambda *a, **kw: None)
     return wiki, site
 
 
@@ -799,13 +804,13 @@ def test_main_series_identity_uses_final_en_titles_two_runs_and_simulate(
     if should_write:
         assert "|[[小说:45卷|45]]\n|[[小说:46卷|46]]" in saved_tab
         assert "小说:46卷" in ts.link_sets(saved_tab)[1]
-        assert "== 未覆盖与未写入遗留 ==\n（无）" in report
+        assert "=== 未覆盖与未写入遗留 ===\n（无）" in report
         assert "跨系列" not in report
     else:
         assert saved_tab == LN_TAB
         assert "小说:46卷" not in ts.link_sets(saved_tab)[1]
-        section = report.split("== 未覆盖与未写入遗留 ==\n", 1)[1].split(
-            "== 拆分对应失配 ==", 1
+        section = report.split("=== 未覆盖与未写入遗留 ===\n", 1)[1].split(
+            "=== 拆分对应失配 ===", 1
         )[0]
         assert "小说:46卷" in section and "跨系列边界" in section
 
@@ -840,7 +845,7 @@ def test_main_source_en_alias_resolves_to_final_for_series_key(monkeypatch):
     )
     ts.main()
     assert "|[[小说:46卷|46]]" in wiki["texts"]["Template:Tab/LN"]
-    assert "== 未覆盖与未写入遗留 ==\n（无）" in wiki["texts"][ts.REPORT_PAGE]
+    assert "=== 未覆盖与未写入遗留 ===\n（无）" in wiki["texts"][ts.REPORT_PAGE]
 
     # 挂载表决同样按邻居 en_final（而非别名原文）判系列
     pages: dict[str, dict] = {
@@ -1016,7 +1021,7 @@ def test_main_placeholder_redirect_dedup_converges_without_fake_leftover(monkeyp
     assert sum(1 for t, _ in wiki["saves"] if t == "Template:Tab/Ex") == 1
     report = wiki["texts"][ts.REPORT_PAGE]
     assert "待激活占位目标" not in report and "小说:45卷" not in report
-    assert "== 未覆盖与未写入遗留 ==\n（无）" in report
+    assert "=== 未覆盖与未写入遗留 ===\n（无）" in report
 
     # 已有活条目 + 同目标重定向注释占位的纯冗余模板：零保存、零假遗留
     ex2 = "{{Tab\n|[[小说:44卷|44]]\n|[[小说:45卷|45]]\n<!--|[[小说:45卷旧|45]]-->\n}}"

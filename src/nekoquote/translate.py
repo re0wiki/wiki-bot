@@ -308,14 +308,17 @@ class _TranslationCache:
         if not _settled(record, field):
             record.update({field: value, "provider": provider, "model": model})
 
+    def body_blocked(self, text):
+        return ("zh", text) in self.blocked_keys or any(
+            self.done.get(tid, {}).get("zh_blocked") for tid in self.by_text[text]
+        )
+
     def pending_bodies(self):
         todo = []
         for text, tids in self.by_text.items():
-            records = [self.done.get(tid, {}) for tid in tids]
-            if ("zh", text) in self.blocked_keys or any(
-                r.get("zh_blocked") for r in records
-            ):
+            if self.body_blocked(text):
                 continue
+            records = [self.done.get(tid, {}) for tid in tids]
             # 同文只复用带真实署名的首条译文；已有逐条译稿与署名不动。
             source = _signed_body(records)
             if source is not None:
@@ -327,13 +330,16 @@ class _TranslationCache:
                 todo.append(text)
         return todo
 
-    def pending_questions(self, questions):
+    def restore_blocked_questions(self, questions):
         # 先恢复所有隔离文本，再筛选同文不同 ID 的提问，不依赖输入顺序。
         for qid, text in questions.items():
             if ("qzh", qid) in self.blocked_keys or self.done.get(qid, {}).get(
                 "qzh_blocked"
             ):
                 self.blocked_questions.add(text)
+
+    def pending_questions(self, questions):
+        self.restore_blocked_questions(questions)
         return [
             (qid, text)
             for qid, text in questions.items()
@@ -372,6 +378,25 @@ class _TranslationCache:
     def block_question(self, qid, text):
         self.blocked_questions.add(text)
         self._block("qzh", qid, text, [qid])
+
+
+def isolated_fields(data, tweets, existing_ids):
+    """沿用实际翻译的同文隔离判定，仅返回仍在用且待处理的 ID 与字段。"""
+    by_text, questions = _collect_inputs(tweets, existing_ids)
+    cache = _TranslationCache(data, None, by_text)
+    cache.restore_blocked_questions(questions)
+    for text, ids in by_text.items():
+        if cache.body_blocked(text):
+            for tid in ids:
+                record = cache.done.get(tid, {})
+                if not (record.get("zh") or record.get("zh_deleted")):
+                    yield tid, "正文"
+    for qid, text in questions.items():
+        record = cache.done.get(qid, {})
+        if text in cache.blocked_questions and not (
+            record.get("qzh") or record.get("qzh_deleted")
+        ):
+            yield qid, "提问"
 
 
 def _run_translation():

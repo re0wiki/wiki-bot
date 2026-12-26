@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 import pywikibot as pwb
+from pywikibot import maintenance
 from pywikibot.exceptions import EditConflictError
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
@@ -1391,11 +1392,13 @@ def test_auto_future_plus_valid_deploys_valid_and_keeps_future_unresolved(
     session.set_pages([f_item, _tl_item(valid2, "正常乙"), _tl_item(base_id, "边界")])
     data, _, w = _auto_real_chain_env(monkeypatch, tmp_path, session, base_id)
 
-    with pytest.raises(SystemExit):
+    with maintenance.capture() as batch, pytest.raises(SystemExit):
         auto.main()
     state = _read_json(auto.STATE)
     assert state["last_original_id"] == valid2
     assert future in state.get("unresolved_ids", [])
+    assert batch.completed and future in str(batch.events)
+    assert valid2 not in str(batch.events) and "时间越界" not in str(batch.events)
     assert "正常乙" in w["Module:NekoQuote/2026-10"]
     assert "时间越界" not in w["Module:NekoQuote/2026-10"]
     assert future not in _read_json(data / "tweets.json")

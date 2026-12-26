@@ -24,7 +24,9 @@ from test_image import (
     setup_main_env,
 )
 
+from pywikibot import maintenance
 from pywikibot.site import BaseSite
+from src.reports import render
 
 
 @pytest.fixture
@@ -266,10 +268,12 @@ def test_main_rechecks_initial_zh_snapshot_and_preserves_late_edit(
         ),
     )
 
-    with pytest.raises(RuntimeError, match="同步失败"):
+    with maintenance.capture() as batch, pytest.raises(RuntimeError, match="同步失败"):
         img.main()
     assert uploads == []
     assert zh_site.files[name] == b"later-zh-edit"
+    assert batch.completed and len(batch.events) == 1
+    assert name in render("image_sync", batch.events) and "变动" in str(batch.events)
     assert zh_site.images[name]["ts"] == PNG_NEW["ts"]
     # 负向控制确认夹具本身允许上传：无并发改动时能上传同一 payload
     zh2 = FakeWikiSite("zh")
@@ -484,15 +488,24 @@ def test_same_name_video_conflict_diagnostics(
     monkeypatch.setattr(img.http, "request", fake_post)
 
     if variant == "same":
-        img.main()
+        with maintenance.capture() as batch:
+            img.main()
+        assert batch.completed and not batch.events
         assert posts == []
         assert zh_site.video_ids["Movie"] == "vid-A"
         errors = "\n".join(log_texts(capture_logs["error"]))
         assert "同名" not in errors or "冲突" not in errors
     else:
         for _ in range(2):  # 连续两轮也不覆盖、不重投
-            with pytest.raises(RuntimeError, match="同步失败"):
+            with (
+                maintenance.capture() as batch,
+                pytest.raises(RuntimeError, match="同步失败"),
+            ):
                 img.main()
+            assert batch.completed and len(batch.events) == 1
+            text = render("image_sync", batch.events)
+            assert "[[:File:Movie]]" in text and "[[:en:File:Movie]]" in text
+            assert ("不同" if variant == "different" else "非视频") in text
             assert posts and all(p["url"].endswith("vid-new") for p in posts)
             assert len(posts) == 1  # 独立新视频首轮导入成功，冲突项两轮均零投递
             assert "Movie-2" not in zh_site.images

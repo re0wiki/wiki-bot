@@ -150,7 +150,7 @@ def test_manga_volume():
 def test_only_single_revision_redirect_can_be_replaced(monkeypatch, revisions):
     site = object()
     page = Mock(title=lambda: "源", namespace=lambda: 0)
-    target = Mock(site=site, namespace=lambda: 0)
+    target = Mock(site=site, title=lambda: "目标", namespace=lambda: 0)
     target.exists.return_value = True
     target.isRedirectPage.return_value = True
     target.getRedirectTarget.return_value = page
@@ -158,7 +158,13 @@ def test_only_single_revision_redirect_can_be_replaced(monkeypatch, revisions):
     monkeypatch.setattr(mv.pwb, "Page", Mock(return_value=target))
     monkeypatch.setattr(mv.pwb.config, "simulate", False)
     bot = SimpleNamespace(site=site, moved_sources=[], planned_targets=set())
-    mv.MoveBot._do_move(bot, page, "目标", "测试")
+    from pywikibot import maintenance
+
+    with maintenance.capture() as batch:
+        mv.MoveBot._do_move(bot, page, "目标", "测试")
+    assert bool(batch.events) == (revisions > 1)
+    if revisions > 1:
+        assert "[[:源]] → [[:目标]]：目标已存在" in batch.events[0][-1]
     assert page.move.call_count == int(revisions == 1)
     assert bot.moved_sources == (["源"] if revisions == 1 else [])
 

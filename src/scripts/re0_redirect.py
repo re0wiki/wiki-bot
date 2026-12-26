@@ -21,7 +21,7 @@ from pathlib import Path
 import regex as re
 
 import pywikibot as pwb
-from pywikibot import config
+from pywikibot import config, maintenance
 from pywikibot.exceptions import (
     InvalidTitleError,
     PageCreatedConflictError,
@@ -30,6 +30,7 @@ from pywikibot.exceptions import (
 from pywikibot.pagegenerators import GeneratorFactory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.reports import add, link, literal
 from src.wiki_cli import script_args, zh_site
 from src.wiki_text import normalize
 
@@ -82,6 +83,7 @@ def resolve_redirect_target(
         if ":" in name:
             prefix = _norm_prefix(name.split(":", 1)[0])
             if not prefix or prefix in blocked_prefixes:
+                add(f"{literal(stem)} → {link(target)}：词干含真实命名空间或跨站前缀")
                 pwb.warning(f"重定向标题 {name} 属其他命名空间或跨站前缀，跳过")
                 return None
     try:
@@ -89,9 +91,11 @@ def resolve_redirect_target(
         target_page = pwb.Page(site, target)
         # Page 到首次访问 site / namespace 才会解析链接，此处仍可能抛标题异常。
         if any(p.site != site or int(p.namespace()) != 0 for p in (page, target_page)):
+            add(f"{literal(stem)} → {link(target)}：源或目标不在本站主空间")
             pwb.warning(f"重定向源或目标非本站主空间，拒绝写入: {stem} -> {target}")
             return None
     except (InvalidTitleError, SiteDefinitionError, ValueError) as e:
+        add(f"{literal(stem)} → {link(target)}：重定向标题无效")
         pwb.warning(f"重定向源或目标标题非法，跳过 {stem} -> {target}: {e}")
         return None
     return page, target_page
@@ -139,6 +143,8 @@ def main() -> None:
     pwb.info(
         f"词干 {len(stem_to_prefixed)} 个，缺失 {len(missing)} 个，创建 {created} 个重定向"
     )
+    if stem_to_prefixed:
+        maintenance.complete()
 
 
 if __name__ == "__main__":

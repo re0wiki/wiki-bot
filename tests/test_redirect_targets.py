@@ -125,13 +125,34 @@ def _run_wrapper(args):
     wrapper.run_python_file(str(path), list(args))
 
 
+def test_scheduled_report_uses_real_wrapper_and_only_full_job(rd_env, monkeypatch):
+    from src import reports
+    from src.jobs import report_job
+
+    site, _, _ = rd_env
+    save = Mock()
+    monkeypatch.setattr(reports, "publish", save)
+    report_job.main(["re0_redirect", *_job_args(False)])
+    assert {e["title"] for e in site.edits} == CREATED_ALLOWED
+    save.assert_called_once()
+    assert save.call_args.args[:2] == (site, "User:IchiSanNi/redirect")
+    assert "角色:en :跨站空白" in save.call_args.args[2]
+
+
 @pytest.mark.parametrize("simulate", [False, True])
 def test_r01_wrapper_real_page_and_save_only_creates_mainspace(rd_env, simulate):
+    from pywikibot import maintenance
+
     site, infos, _warnings = rd_env
     args = _job_args(simulate)
     if simulate:
         args = [a for a in args if a != "-simulate"] + ["-s"]
-    _run_wrapper(args)
+    with maintenance.capture() as batch:
+        _run_wrapper(args)
+    assert batch.completed
+    assert len(batch.events) == 5
+    assert "角色:en :跨站空白" in str(batch.events)
+    assert "冲突词" not in str(batch.events)
 
     if simulate:
         assert site.edits == []
