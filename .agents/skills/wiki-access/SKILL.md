@@ -219,7 +219,8 @@ uv run python src/tools/verify_wiki_access.py
 
 ### 跨站任务报 `assertuserfailed`
 
-只给 zh 配账号不等于隔离 Cookie。单站登录检查通过后，用只读 POST `action=query&meta=userinfo&assert=user` 检查 zh，在请求前插入 en 匿名读取。记录每次响应的错误码，不只看 `submit()` 最终返回值，不记录 Cookie 或令牌。
+re0 的匿名站点由 fork 隔离 Cookie（见 **pywikibot-update**）。优先用站点 API；需要底层调用时用 `http.request(site, ...)`，裸 `http.fetch(url)` 没有站点信息，不会按站点分流。
 
 - 2026-12-26 实测：同一 HTTP 会话中，共用 Cookie 容器时，en 查询后 zh 首次断言失败，重载登录态后重试成功；只隔离 en 的 Cookie 容器，zh 首次断言即通过。`Forcing re-login` 不代表重新提交了凭据，也不能据此断定服务端已作废会话。
-- `interwiki -async` 读取外站可与 zh 保存交错。首次请求和重试前各插入一次 en `preloadpages`，只读请求也会连续两次收到 `assertuserfailed`，由 `Request.submit()` 抛错。`-simulate` 跳过编辑请求，不能验证这个重试窗口。
+- `interwiki -async` 读取外站可与 zh 保存交错。复验时在 zh 只读 POST `action=query&meta=userinfo&assert=user` 的每次发送前（含重试）插入 en `preloadpages`。应首次即返回 zh 账号，无重登；检查每次响应，不只看 `submit()` 最终结果，不记录 Cookie 或令牌。`-simulate` 跳过编辑请求，不能验证这个重试窗口。
+- 回放断点用 `uv run python pwb/pwb.py interwiki -async -localonly -restore -auto -force -simulate`。通过 `python -c` 插桩时，在导入 pywikibot 前将 `pwb/` 放到 `sys.path` 首位，否则可能找不到 `scripts.i18n` 的编辑摘要。按标题核对模拟差异和 `Aborted processing`；脚本正常退出也可能有跨语言链接冲突跳过的页面。
