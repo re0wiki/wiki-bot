@@ -9,6 +9,7 @@ from bisect import bisect_right
 from functools import lru_cache
 
 import regex as re
+import wikitextparser as wtp
 
 from src.wiki_text import active_text
 
@@ -47,17 +48,60 @@ def _gallery_content_spans(masked: str) -> list[tuple[int, int]]:
     return _tag_content_spans(masked, _GALLERY_TOKEN)
 
 
+def _mask_calls(node: wtp.WikiText) -> str:
+    """等长遮住当前层的模板、参数、解析函数和内链；保留分栏分隔符中的 {{!}}。"""
+    chars = list(node.string)
+    offset = node.span[0]
+    for obj in (
+        *node.templates,
+        *node.parameters,
+        *node.parser_functions,
+        *node.wikilinks,
+    ):
+        if obj.string == "{{!}}":
+            continue
+        start, end = obj.span
+        # 不用空白，防止分栏起点越过整个模板落到后面的散文上。
+        chars[start - offset : end - offset] = "\0" * (end - start)
+    return "".join(chars)
+
+
+def gallery_markup(text: str) -> tuple[str, list[tuple[int, str]]]:
+    """图库同步和分栏翻译共用的外层源码与内层 (原文起点, 正文) 视图。
+
+    只打开字面 tabber 内直接调用的 {{#tag:tabber|正文|属性…}}。两层独立
+    匹配，避免跨层配对；正文里的等号是分栏语法，不能取 argument.value。
+    """
+    parsed = wtp.parse(active_text(text))
+    outer = _mask_calls(parsed)
+    tabs = _tag_content_spans(outer, _TABBER_TOKEN)
+    nested = []
+    for func in parsed.parser_functions:
+        if func.name.casefold() != "#tag" or func.ancestors():
+            continue
+        start, end = func.span
+        if not any(s <= start and end <= e for s, e in tabs):
+            continue
+        args = func.arguments
+        if len(args) >= 2 and args[0].string[1:].strip().casefold() == "tabber":
+            body = args[1]
+            nested.append((body.span[0] + 1, _mask_calls(body)[1:]))  # 跳过开头的 |
+    return outer, nested
+
+
 @lru_cache(maxsize=64)
 def _tabber_label_positions(text: str) -> frozenset[int]:
-    """分栏名只出现在 tabber 开头或分隔符后，排除图库中的同形源码。"""
-    masked = active_text(text)
-    galleries = _gallery_content_spans(masked)
-    return frozenset(
-        start + m.end()
-        for start, end in _tag_content_spans(masked, _TABBER_TOKEN)
-        for m in re.finditer(r"(?:\A|\|-\|)\s*", masked[start:end])
-        if not _inside_spans(start + m.end(), galleries)
-    )
+    """只认各层的首栏和同层分隔符，排除图库中的同形源码。"""
+    outer, nested = gallery_markup(text)
+    positions = set()
+    for start, end in _tag_content_spans(outer, _TABBER_TOKEN):
+        for m in re.finditer(r"(?:\A|\|-\|)\s*", outer[start:end]):
+            positions.add(start + m.end())
+    for start, body in nested:
+        for m in re.finditer(r"(?:\A|\{\{!\}\}-\{\{!\}\})\s*", body):
+            positions.add(start + m.end())
+    galleries = _gallery_content_spans(active_text(text))
+    return frozenset(pos for pos in positions if not _inside_spans(pos, galleries))
 
 
 def is_tabber_label_pos(text: str, pos: int) -> bool:
