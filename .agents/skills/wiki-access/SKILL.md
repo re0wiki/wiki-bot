@@ -140,16 +140,20 @@ Fandom 外部视频是 `mime=video/youtube` 的无扩展名伪文件页，文件
 
 ## 图片下载与上传（static CDN）
 
-- `static.wikia.nocookie.net` 会对脚本客户端间歇返回 Cloudflare 403 challenge。原图下载把
-  URL 主机改为 **`images.wikia.com`**，路径不变，并同时携带 `format=original` 与
+- `re0_image.download_original()` 把 `static.wikia.nocookie.net` 换成 `images.wikia.com`，
+  路径不变，并同时携带 `format=original` 与
   `cb=<文件修订时间戳>`；pywikibot `FileInfo` 会剥掉原 URL 的全部查询串，缺 `cb`
-  时 images 可能返回旧版。实现见 `re0_image.download_original()`。
+  时 images 可能返回旧版。
+- 两个主机都可能返回 Cloudflare 验证页。下载 GET 报 403 时查 `CF-Mitigated: challenge`、
+  `Content-Type` 和 `Retry-After`，保留时间和 `CF-Ray` 供站方排查。`image -s` 跳过下载，
+  复验用 en `FilePage` 和临时文件单独调用 `download_original()`，不调用上传或视频导入。
+  `Sleeping for 6.2 seconds` 可来自下载前的 25 倍本地读间隔，不凭此认定服务端限流。
 - 保留 SHA-1 校验。CDN 可能剥掉 JPG 的 18 字节 JFIF APP0；按合法 JFIF 候选
   恢复后必须仍与 API 原始 SHA-1 完全一致才接受，未知候选继续失败，不放宽校验。
 - 上传用显式 `File:` 加裸名构造目标，保留文件名内的冒号。核实实际站点、文件空间及规范名，
   上传前用最新 `imageinfo` 对照 zh 清单版本；原图和兜底图分别独立回读核对各自的 SHA-1。
   响应丢失但原图已落库时直接核销；结果不明、限流或目标已变时不盲目重发。
-- 原图明确被拒（含非 JSON 403）且回读确认线上仍未变时，才用 Pillow 无损重编码兜底。
+- 原图**上传**明确被拒（含非 JSON 403）且回读确认线上仍未变时，才用 Pillow 无损重编码兜底。
   只处理 IHDR 位深为 8 的静态 PNG，重新解码核对 RGBA 像素及
   sRGB/gAMA/DPI；其他位深与 APNG 响亮失败。输出使用同目录独占临时文件，
   原文件及同名候选均不被覆盖，但 zh 重编码文件的压缩字节与 SHA-1 可与 en

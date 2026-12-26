@@ -17,6 +17,11 @@
 - 全新 headless Edge 等 30 秒仍未通过挑战；headful Edge 能取到原图且 SHA-1 一致，
   但需要可见浏览器，不适合作为当前常驻方案。
 
+## 两个 CDN 主机都返回验证页（2026-12-26）
+
+- 12 月 25、26 日两次任务的同一批 6 张图均在 `images.wikia.com` 下载时报 403。26 日用 `download_original()` 逐一复测，6 个 URL 均与日志一致，响应均为 `403`、`CF-Mitigated: challenge`、`text/html`，无 `Retry-After`。已在两站核实 SHA-1 相同的 47 卷封面也收到同样的验证页。
+- `Green Room Spirit.png` 的 en `imageinfo` 查询正常。用同一客户端直接取 API 返回的 `static.wikia.nocookie.net` URL，原样和追加 `format=original` 都收到验证页；在 images 上改用 `src.wiki_http.UA` 也一样。单凭这些响应不能确定触发验证的具体规则或恢复时间。
+
 ## 其他入口
 
 - `Special:FilePath` / `Special:Redirect/file` 最终返回 WebP，不是原图。
