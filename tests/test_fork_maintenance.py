@@ -281,6 +281,91 @@ def test_replace_cli_distinguishes_rejection_from_server_failure(monkeypatch, fa
     assert "MediaWiki:Common.js" not in treated
 
 
+def test_cosmetic_links_do_not_open_interwiki_sites(monkeypatch):
+    """跨站链接按本地前缀表识别，不能连带跳过同页普通链接的整理。"""
+    from pywikibot.cosmetic_changes import CosmeticChangesToolkit
+    from pywikibot.site import APISite, Namespace
+
+    monkeypatch.setattr(APISite, "login", Mock())
+    site = APISite("zh", "re0")
+    monkeypatch.setattr(site, "_build_namespaces", Namespace.builtin_namespaces)
+    monkeypatch.setattr(
+        site,
+        "_siteinfo",
+        {
+            "case": "first-letter",
+            "linktrail": "/^()(.*)$/sD",
+            "interwikimap": [
+                {
+                    "prefix": "w",
+                    "local": True,
+                    "url": "https://community.fandom.com/wiki/$1",
+                },
+                {"prefix": "wp", "url": "https://en.wikipedia.org/wiki/$1"},
+            ],
+        },
+    )
+    toolkit = CosmeticChangesToolkit(
+        pwb.Page(site, "小说:Another World, Another Episode")
+    )
+    open_site = Mock(return_value=BaseSite("en", "w"))
+    monkeypatch.setattr(pwb, "Site", open_site)
+    source = (
+        "[[w:c:isekai-quartet:Pantagruel|Pantagruel]] [[:WP:Some_Page]] "
+        "[[w&#58;Some_Page]] [[wp:Foo%20Bar]] [[en:A_B]] [[File:A_B.png]] "
+        "[[角色:甲_乙]] [[Foo|foo]]"
+    )
+    expected = (
+        source.replace("%20", " ").replace("甲_乙", "甲 乙").replace("Foo|foo", "foo")
+    )
+    assert toolkit.cleanUpLinks(source) == expected
+    open_site.assert_not_called()
+    # 需要目标站点的调用者仍能正常解析同一条跨站前缀。
+    assert pwb.Link("w:c:isekai-quartet:Pantagruel", site).parse_site() == ("w", "en")
+    open_site.assert_called_once_with(
+        url="https://community.fandom.com/wiki/$1", fam=None
+    )
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        "[[de:]]\n[[fr:]]",
+        "[[PT-BR: ]]",
+        "[[de:__]]",
+        "[[de:|首页]]",
+        "[[de:<!--说明-->]]",
+        "<includeonly>[[de:]]</includeonly>",
+        "[[de:<includeonly>内容</includeonly>]]",
+    ],
+)
+def test_cosmetic_empty_language_target_preserves_footer(monkeypatch, declaration):
+    """即使混有普通语言链接和分类，也只跳过页尾整理，不报错或打开目标站。"""
+    from pywikibot import maintenance
+    from pywikibot.cosmetic_changes import CANCEL, CosmeticChangesToolkit
+    from src.tools.llm_translate import _zh_site
+
+    toolkit = CosmeticChangesToolkit(pwb.Page(_zh_site(), "测试"), ignore=CANCEL.METHOD)
+    open_site = Mock(wraps=pwb.Site)
+    monkeypatch.setattr(pwb, "Site", open_site)
+    source = f"[[en:Other]]\n==标题==\n正文\n{declaration}\n[[Category:首页| ]]"
+    assert toolkit.standardizePageFooter(source) == source
+    with maintenance.capture() as batch:
+        assert toolkit.change(source) == source.replace("==标题==", "== 标题 ==")
+    assert not batch.events
+    open_site.assert_not_called()
+
+
+def test_cosmetic_footer_ignores_examples_and_inline_links():
+    from pywikibot.cosmetic_changes import CosmeticChangesToolkit
+    from src.tools.llm_translate import _zh_site
+
+    toolkit = CosmeticChangesToolkit(pwb.Page(_zh_site(), "测试"))
+    body = "正文\n<!--[[de:]]--><nowiki>[[en:]]</nowiki>[[:fr:]][[unknown:]]"
+    source = f"[[en:Other]]\n{body}"
+    assert toolkit.standardizePageFooter(source) == f"{body}\n\n[[en:Other]]"
+
+
 @pytest.mark.parametrize(
     ("job", "source", "expected"),
     [
