@@ -1,10 +1,12 @@
 """src/jobs/run_job.py 命令行拼装的纯函数测试（不触 wiki、不起子进程）。"""
 
+import runpy
 import sys
+import time
 from subprocess import CalledProcessError
 
 import pytest
-from repo_loader import load_module
+from repo_loader import REPO_ROOT, load_module
 
 from src.jobs.jobs import jobs
 
@@ -55,6 +57,57 @@ def test_run_job_raises_on_failure(monkeypatch):
     monkeypatch.setattr(rj, "run", fake_run)
     with pytest.raises(CalledProcessError):
         rj.run_job(["touch"])
+
+
+@pytest.mark.parametrize(
+    ("args", "failed_job", "code", "continues"),
+    [
+        ([], "re0_image", 75, True),
+        (["image", "touch"], "re0_image", 75, False),
+        (["image"], "re0_image", 75, False),
+        (["-s"], "re0_image", 75, False),
+        ([], "re0_image", 1, False),
+        ([], "touch", 75, False),
+    ],
+)
+def test_only_image_challenge_in_live_loop_can_defer(
+    monkeypatch, caplog, args, failed_job, code, continues
+):
+    import src.jobs.jobs as schedule
+    import src.jobs.run_job as runner
+
+    calls = []
+    waits = []
+
+    def run(cmd, simulate):
+        calls.append(cmd[0])
+        if cmd[0] == failed_job and calls.count(failed_job) == 1:
+            raise CalledProcessError(code, cmd)
+
+    def sleep(delay):
+        waits.append(delay)
+        if len(waits) == 2:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(
+        schedule, "jobs", [j for j in jobs if j.name in {"image", "touch"}]
+    )
+    monkeypatch.setattr(runner, "run_job", run)
+    monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(sys, "argv", ["main.py", *args])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(REPO_ROOT / "main.py"), run_name="__main__")
+    if continues:
+        assert exc.value.code == 130
+        assert calls == ["re0_image", "touch"] * 2
+        assert len(waits) == 2 and waits[0] == waits[1] > 0
+        assert "未完成" in caplog.text
+    else:
+        assert exc.value.code == code
+        assert calls == (
+            ["re0_image"] if failed_job == "re0_image" else ["re0_image", "touch"]
+        )
+        assert waits == []
 
 
 @pytest.fixture

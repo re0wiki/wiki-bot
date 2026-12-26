@@ -140,14 +140,9 @@ Fandom 外部视频是 `mime=video/youtube` 的无扩展名伪文件页，文件
 
 ## 图片下载与上传（static CDN）
 
-- `re0_image.download_original()` 把 `static.wikia.nocookie.net` 换成 `images.wikia.com`，
-  路径不变，并同时携带 `format=original` 与
-  `cb=<文件修订时间戳>`；pywikibot `FileInfo` 会剥掉原 URL 的全部查询串，缺 `cb`
-  时 images 可能返回旧版。
-- 两个主机都可能返回 Cloudflare 验证页。下载 GET 报 403 时查 `CF-Mitigated: challenge`、
-  `Content-Type` 和 `Retry-After`，保留时间和 `CF-Ray` 供站方排查。`image -s` 跳过下载，
-  复验用 en `FilePage` 和临时文件单独调用 `download_original()`，不调用上传或视频导入。
-  `Sleeping for 6.2 seconds` 可来自下载前的 25 倍本地读间隔，不凭此认定服务端限流。
+- `re0_image.download_original()` 通过 `src/image_cdn.py` 的独立无头浏览器下载 `images.wikia.com` 原图，不用个人会话。保留 `format=original` 与 `cb=<文件修订时间戳>`，因为 pywikibot `FileInfo` 会剥掉查询串，缺 `cb` 可能拿到旧版。
+- `image -s` 跳过下载。只读复验用 en `FilePage` 和临时目录调用 `download_all()`，核对返回的成功项、推迟数和磁盘文件 SHA-1，不调用上传或视频导入。`Sleeping for 6.2 seconds` 可来自下载前的 25 倍本地读间隔，不凭此认定服务端限流。
+- 下载遇 `403` 且 `CF-Mitigated: challenge` 时记录首个受阻标题、剩余数和 `CF-Ray`，停止本批后续下载。已校验的文件仍可上传，视频单独核对。仅当没有其他错误时返回 `src.jobs.IMAGE_CDN_CHALLENGE`，仅正式常驻循环继续，下一轮重算差量。普通 403、429、`Retry-After`、浏览器故障、校验或写入失败不能按验证页推迟。
 - 保留 SHA-1 校验。CDN 可能剥掉 JPG 的 18 字节 JFIF APP0；按合法 JFIF 候选
   恢复后必须仍与 API 原始 SHA-1 完全一致才接受，未知候选继续失败，不放宽校验。
 - 上传用显式 `File:` 加裸名构造目标，保留文件名内的冒号。核实实际站点、文件空间及规范名，

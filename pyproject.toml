@@ -7,6 +7,7 @@ requires-python = ">=3.14"
 dependencies = [
     "filelock>=4.3.0",
     "opencc>=1.2.0",
+    "playwright>=1.66.1",
     "regex>=2026.7.19",
     "tqdm>=4.67.3",
 ]

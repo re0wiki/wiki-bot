@@ -53,7 +53,9 @@ from pywikibot.exceptions import APIError, ClientError, UploadError
 from pywikibot.tools import compute_file_hash
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src import image_cdn
 from src.atomic_json import write_json
+from src.jobs import IMAGE_CDN_CHALLENGE
 from src.wiki_cli import BOT, check_zh_site, script_args
 
 YOUTUBE_MIME = "video/youtube"
@@ -527,11 +529,9 @@ def _restore_jfif_app0(
     return None
 
 
-def download_original(image: pwb.FilePage, filename: str) -> bool:
-    """经 images.wikia.com 下载原图并校验 SHA-1。
+def download_original(image: pwb.FilePage, filename: str, *, page=None) -> bool:
+    """用无头浏览器经 images.wikia.com 下载原图并校验 SHA-1。
 
-    static.wikia.nocookie.net 会对脚本客户端间歇返回 Cloudflare 403 challenge；
-    images.wikia.com 提供相同内容，且接受 pywikibot 的默认 HTTP 客户端。
     pywikibot 会剥掉 URL 的 cb；必须按修订时间补回，否则 images 可能返回旧版。
     CDN 剥掉 JPG 的 JFIF APP0 时，只允许恢复后与 API SHA-1 完全一致的候选。
     """
@@ -544,43 +544,35 @@ def download_original(image: pwb.FilePage, filename: str) -> bool:
     ) + f"cb={revision.timestamp.totimestampformat()}&format=original"
     throttle = image.site.throttle
     throttle.set_delays(delay=25 * throttle.delay)
-    throttle()
-    throttle.set_delays()
-    response = http.fetch(url, stream=True)
-    if isinstance(response, Exception):
-        raise response
-    with response:
-        if response.status_code != HTTPStatus.OK:
-            pwb.logging.warning(
-                "Unsuccessful request (%s): %s", response.status_code, url
-            )
+    try:
+        throttle()
+    finally:
+        throttle.set_delays()
+    data = image_cdn.fetch_original(url, page=page)
+    if hashlib.sha1(data, usedforsecurity=False).hexdigest() != revision.sha1:
+        restored = _restore_jfif_app0(data, revision.size, revision.sha1)
+        if restored is None:
             return False
-        with Path(filename).open("wb") as f:
-            f.writelines(response.iter_content(chunk_size=100 * 1024))
-    if compute_file_hash(filename) == revision.sha1:
-        return True
-    restored = _restore_jfif_app0(
-        Path(filename).read_bytes(), revision.size, revision.sha1
-    )
-    if restored is None:
-        return False
-    Path(filename).write_bytes(restored)
-    return True
+        data = restored
+    Path(filename).write_bytes(data)
+    return compute_file_hash(filename) == revision.sha1
 
 
 def _local_filename(image: pwb.FilePage, directory: str) -> str:
     return path.join(directory, image.title(with_ns=False, as_filename=True))
 
 
-def download_one(image: pwb.FilePage, tmp_dir: str) -> bool:
-    """下载一张图片；失败时删除残留文件并返回 False。"""
+def download_one(image: pwb.FilePage, tmp_dir: str, *, page=None) -> bool:
+    """下载单图。单项失败清理残留；整批停止信号在写文件前向上传递。"""
     filename = _local_filename(image, tmp_dir)
     try:
-        if download_original(image, filename):
+        if download_original(image, filename, page=page):
             return True
-        pwb.logging.error("FAILED to download %s", image.title())
+        pwb.logging.error("FAILED to download %s: SHA-1 不匹配", image.title())
+    except image_cdn.StopDownloads:
+        raise
     except Exception as e:  # noqa: BLE001 - 整批完成后统一非零报告
-        pwb.logging.error(e)
+        pwb.logging.error("FAILED to download %s: %s", image.title(), e)
     Path(filename).unlink(missing_ok=True)
     return False
 
@@ -968,21 +960,33 @@ def upload_one(
 
 def download_all(
     images: list[pwb.FilePage], tmp_dir: str
-) -> list[tuple[pwb.FilePage, str]]:
-    """返回下载成功的 [(FilePage, 独占本地路径)]；失败文件绝不进入上传清单。
+) -> tuple[list[tuple[pwb.FilePage, str]], int]:
+    """返回下载成功的 [(FilePage, 独占本地路径)] 和因 CDN 验证推迟的图片数。
 
     每项写入独立序号子目录：Map.png/MAP.png（大小写不敏感文件系统）与
     Map A.png/Map?A.png（as_filename 同映射）不会互相覆盖或误删；返回的路径
     与下载时实际写入的路径一致，上传阶段不再按标题重算。
     """
     downloaded: list[tuple[pwb.FilePage, str]] = []
-    for index, image in enumerate(tqdm(images, "Downloading images")):
-        item_dir = Path(tmp_dir) / f"{index:05d}"
-        item_dir.mkdir(parents=True, exist_ok=True)
-        item_dir_str = str(item_dir)
-        if download_one(image, item_dir_str):
-            downloaded.append((image, _local_filename(image, item_dir_str)))
-    return downloaded
+    if not images:
+        return downloaded, 0
+    with image_cdn.open_page() as page:
+        for index, image in enumerate(tqdm(images, "Downloading images")):
+            item_dir = Path(tmp_dir) / f"{index:05d}"
+            item_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                if download_one(image, str(item_dir), page=page):
+                    downloaded.append((image, _local_filename(image, str(item_dir))))
+            except image_cdn.CDNChallenge as exc:
+                deferred = len(images) - index
+                pwb.logging.warning(
+                    "图片 CDN 要求验证，从 %s 起 %d 张未完成：%s",
+                    image.title(),
+                    deferred,
+                    exc,
+                )
+                return downloaded, deferred
+    return downloaded, 0
 
 
 def upload_all(
@@ -1123,6 +1127,7 @@ def main() -> None:
             pwb.logging.info("SIMULATE: would import video %s", title)
         return
     failed = 0
+    deferred = 0
     if diff_titles:
         diff = []
         for title in diff_titles:
@@ -1132,12 +1137,15 @@ def main() -> None:
                 pwb.logging.error("FAILED to build FilePage for %s: %s", title, e)
                 failed += 1
         with TemporaryDirectory() as tmp_dir:
-            downloaded = download_all(diff, tmp_dir)
-            failed += len(diff) - len(downloaded)
+            downloaded, deferred = download_all(diff, tmp_dir)
+            failed += len(diff) - len(downloaded) - deferred
             failed += upload_all(downloaded, site=zh, zh_snapshot=zh_images)
     failed += _sync_videos(en, zh, en_images, zh_images, video_titles)
     if failed:
         raise RuntimeError(f"{failed} 项图片/视频同步失败")
+    if deferred:
+        # 仅在上传回读和视频核对也没有其他失败时，才可让常驻调度继续。
+        raise SystemExit(IMAGE_CDN_CHALLENGE)
 
 
 if __name__ == "__main__":

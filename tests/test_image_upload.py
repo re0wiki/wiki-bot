@@ -17,6 +17,7 @@ from test_image import (
     FakeWikiSite,
     FakeZhFilePage,
     _bytes_response,
+    fake_browser,
     img,
     log_texts,
     make_en_image,
@@ -254,7 +255,7 @@ def test_main_rechecks_initial_zh_snapshot_and_preserves_late_edit(
         return _bytes_response(200, raw)
 
     setup_main_env(monkeypatch, tmp_path, en_site, zh_site)
-    monkeypatch.setattr(img.http, "fetch", fetch)
+    fake_browser(monkeypatch, fetch)
     monkeypatch.setattr(img, "tqdm", lambda items, *a, **kw: items)
     uploads = []
     monkeypatch.setattr(
@@ -275,7 +276,7 @@ def test_main_rechecks_initial_zh_snapshot_and_preserves_late_edit(
     # 负向控制确认夹具本身允许上传：无并发改动时能上传同一 payload
     zh2 = FakeWikiSite("zh")
     setup_main_env(monkeypatch, tmp_path, en_site, zh2)
-    monkeypatch.setattr(img.http, "fetch", lambda *a, **kw: _bytes_response(200, raw))
+    fake_browser(monkeypatch, lambda *a, **kw: _bytes_response(200, raw))
     monkeypatch.setattr(
         img.pwb,
         "FilePage",

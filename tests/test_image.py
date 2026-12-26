@@ -9,10 +9,12 @@ import tempfile
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 from urllib.parse import quote
 
 import pytest
 from PIL import Image, PngImagePlugin
+from playwright import sync_api
 from repo_loader import load_module
 
 img = load_module("re0_image", "src/scripts/re0_image.py")
@@ -160,28 +162,11 @@ def test_download_one_uses_images_alias_and_verifies_original(
     image.site = SimpleNamespace(throttle=throttle)
     calls = []
 
-    class FakeResponse:
-        status_code = 200
-        closed = False
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            self.closed = True
-
-        def iter_content(self, chunk_size):
-            assert chunk_size == 100 * 1024
-            yield content[:4]
-            yield content[4:]
-
-    response = FakeResponse()
-
     def fake_fetch(url, **kwargs):
         calls.append((url, kwargs))
-        return response
+        return _bytes_response(200, content)
 
-    monkeypatch.setattr(img.http, "fetch", fake_fetch)
+    browser = fake_browser(monkeypatch, fake_fetch)
     assert img.download_one(image, str(tmp_path)) is True
     assert (tmp_path / "good.png").read_bytes() == expected_content
     url, kwargs = calls[0]
@@ -190,8 +175,9 @@ def test_download_one_uses_images_alias_and_verifies_original(
         == source_url.replace("static.wikia.nocookie.net", "images.wikia.com")
         + "?cb=20261215221257&format=original"
     )
-    assert kwargs == {"stream": True}
-    assert response.closed is True
+    assert kwargs["timeout"] > 0
+    assert browser.launch.call_args.kwargs["headless"] is True
+    browser.closed.assert_called_once()
     assert throttle.calls == [6.25, "wait", None]
 
 
@@ -220,34 +206,22 @@ def test_download_one_rejects_invalid_downloads(
 
     image.site = SimpleNamespace(throttle=FakeThrottle())
 
-    class FakeResponse:
-        status_code = 200
-
-        def __init__(self):
-            self.closed = False
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            self.closed = True
-
-        def iter_content(self, chunk_size):
-            yield content
-
-    response = FakeResponse()
-    response.status_code = status_code
-    monkeypatch.setattr(img.http, "fetch", lambda url, **kwargs: response)
+    response = _bytes_response(status_code, content)
+    browser = fake_browser(monkeypatch, lambda url, **kwargs: response)
     assert img.download_one(image, str(tmp_path)) is False
     assert not (tmp_path / "bad.png").exists()
-    assert response.closed is True
+    browser.closed.assert_called_once()
 
 
 def test_download_all_filters_failed_files(monkeypatch, tmp_path):
     good = FakeDownloadImage("good.png", True)
     bad = FakeDownloadImage("bad.png", False)
-    monkeypatch.setattr(img, "download_original", lambda image, filename: image.ok)
-    result = img.download_all([good, bad], str(tmp_path))
+    fake_browser(monkeypatch, None)
+    monkeypatch.setattr(
+        img, "download_original", lambda image, filename, **kw: image.ok
+    )
+    result, deferred = img.download_all([good, bad], str(tmp_path))
+    assert not deferred
     assert [item for item, _ in result] == [good]
     assert Path(result[0][1]).name == "good.png"
     assert not list(tmp_path.rglob("bad.png"))
@@ -258,8 +232,10 @@ def test_download_all_assigns_exclusive_paths_even_for_same_filename(
 ):
     a = FakeDownloadImage("Map A.png", True)
     b = FakeDownloadImage("Map?A.png", True)
-    monkeypatch.setattr(img, "download_original", lambda image, filename: True)
-    result = img.download_all([a, b], str(tmp_path))
+    fake_browser(monkeypatch, None)
+    monkeypatch.setattr(img, "download_original", lambda image, filename, **kw: True)
+    result, deferred = img.download_all([a, b], str(tmp_path))
+    assert not deferred
     assert [item for item, _ in result] == [a, b]
     paths = [os.path.normcase(os.path.abspath(fn)) for _, fn in result]
     assert paths[0] != paths[1]
@@ -480,7 +456,7 @@ def test_main_uploads_only_downloaded_and_raises_on_failure(monkeypatch, tmp_pat
     responses = iter([{"bad.png": PNG}, {}])
     monkeypatch.setattr(img, "list_images", lambda site: next(responses))
     monkeypatch.setattr(img.pwb, "FilePage", lambda site, title: title)
-    monkeypatch.setattr(img, "download_all", lambda images, tmp_dir: [])
+    monkeypatch.setattr(img, "download_all", lambda images, tmp_dir: ([], 0))
     uploaded = []
     monkeypatch.setattr(
         img, "upload_all", lambda items, **kw: uploaded.append(items) or 0
@@ -750,6 +726,9 @@ def log_texts(entries):
 
 
 def setup_main_env(monkeypatch, tmp_path, en_site, zh_site):
+    monkeypatch.setattr(
+        sync_api, "sync_playwright", lambda: pytest.fail("意外启动浏览器")
+    )
     monkeypatch.setattr(img, "script_args", lambda: False)
     monkeypatch.setattr(img.pwb.config, "simulate", False)
     sites = {("en", "re0"): en_site, ("zh", "re0"): zh_site}
@@ -782,6 +761,147 @@ def make_en_image(site, name, content, served=None):
     return url, served if served is not None else content
 
 
+def fake_browser(monkeypatch, fetch):
+    """只替换浏览器边界，保留实际 URL 构造、限速、响应分类和校验。"""
+    monkeypatch.setattr(
+        img.http, "fetch", lambda *a, **kw: pytest.fail("原图不应用 http.fetch")
+    )
+    driver = MagicMock()
+    monkeypatch.setattr(sync_api, "sync_playwright", driver)
+    launch = driver.return_value.__enter__.return_value.chromium.launch
+    browser = launch.return_value.__enter__.return_value
+
+    def goto(url, **kwargs):
+        if fetch is None:
+            pytest.fail("意外下载图片")
+        response = fetch(url, **kwargs)
+        if response.url is None:
+            response.url = url
+        return response
+
+    navigate = browser.new_page.return_value.goto
+    navigate.side_effect = goto
+    return SimpleNamespace(
+        launch=launch, goto=navigate, closed=launch.return_value.__exit__
+    )
+
+
+def image_batch(monkeypatch, tmp_path):
+    en = FakeWikiSite("en")
+    zh = FakeWikiSite("zh")
+    names = ["A.png", "B.png", "C.png"]
+    for name in names:
+        en.add_image(name, PNG["mime"], ts=PNG["ts"])
+        make_en_image(en, name, name.encode())
+    setup_main_env(monkeypatch, tmp_path, en, zh)
+    uploads = []
+    monkeypatch.setattr(
+        img.pwb,
+        "FilePage",
+        lambda site, title: (
+            FakeEnFilePage(site, title)
+            if site is en
+            else FakeZhFilePage(site, title, uploads, {})
+        ),
+    )
+    return uploads
+
+
+def test_challenge_stops_batch_and_next_inventory_recovers(
+    monkeypatch, tmp_path, capture_logs
+):
+    uploads = image_batch(monkeypatch, tmp_path)
+    responses = iter(
+        [
+            _bytes_response(200, b"A.png"),
+            _bytes_response(
+                403, b"html", {"cf-mitigated": "challenge", "cf-ray": "example"}
+            ),
+            _bytes_response(200, b"B.png"),
+            _bytes_response(200, b"C.png"),
+        ]
+    )
+    requests = []
+
+    def fetch(url, **kwargs):
+        requests.append(url.split("?")[0].rsplit("/", 1)[1])
+        return next(responses)
+
+    browser = fake_browser(monkeypatch, fetch)
+    with pytest.raises(SystemExit) as exc:
+        img.main()
+    assert exc.value.code == 75
+    assert requests == ["A.png", "B.png"]
+    assert [u["bytes"] for u in uploads] == [b"A.png"]
+    assert browser.launch.call_count == 1
+    browser.closed.assert_called_once()
+    assert any(
+        "example" in msg and "B.png" in msg and "2 张未完成" in msg
+        for msg in log_texts(capture_logs["warning"])
+    )
+    img.main()
+    assert requests == ["A.png", "B.png", "B.png", "C.png"]
+    assert [u["bytes"] for u in uploads] == [b"A.png", b"B.png", b"C.png"]
+    assert browser.launch.call_count == 2
+    img.main()
+    assert browser.launch.call_count == 2  # 无差量时不启动浏览器
+
+
+@pytest.mark.parametrize("error", ["hash", "upload", "video"])
+def test_challenge_cannot_mask_hard_failure(monkeypatch, tmp_path, error):
+    image_batch(monkeypatch, tmp_path)
+    if error == "upload":
+        monkeypatch.setattr(img, "upload_one", lambda *args, **kwargs: False)
+    if error == "video":
+        monkeypatch.setattr(img, "_sync_videos", lambda *args: 1)
+    responses = iter(
+        [
+            _bytes_response(200, b"wrong" if error == "hash" else b"A.png"),
+            _bytes_response(403, b"html", {"cf-mitigated": "challenge"}),
+        ]
+    )
+    browser = fake_browser(monkeypatch, lambda *args, **kwargs: next(responses))
+    with pytest.raises(RuntimeError, match="同步失败"):
+        img.main()
+    assert browser.goto.call_count == 2
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_cdn_backoff_stops_and_is_not_challenge(monkeypatch, tmp_path, status):
+    uploads = image_batch(monkeypatch, tmp_path)
+    headers = {"retry-after": "9000"} if status == 503 else {}
+    browser = fake_browser(
+        monkeypatch, lambda *a, **kw: _bytes_response(status, b"", headers)
+    )
+    with pytest.raises(RuntimeError, match=str(status)):
+        img.main()
+    browser.goto.assert_called_once()
+    browser.closed.assert_called_once()
+    assert not uploads
+
+
+@pytest.mark.parametrize("variant", ["403", "html", "redirect", "timeout"])
+def test_other_browser_errors_are_not_deferred(monkeypatch, tmp_path, variant):
+    uploads = image_batch(monkeypatch, tmp_path)
+
+    def fetch(url, **kwargs):
+        if variant == "timeout":
+            raise TimeoutError("timeout")
+        if variant == "403":
+            return _bytes_response(403, b"challenge")
+        if variant == "html":
+            return _bytes_response(200, b"A.png", {"content-type": "text/html"})
+        response = _bytes_response(403, b"", {"cf-mitigated": "challenge"})
+        response.url = "https://example.invalid/other"
+        return response
+
+    browser = fake_browser(monkeypatch, fetch)
+    with pytest.raises(RuntimeError, match="3 项图片/视频同步失败"):
+        img.main()
+    assert browser.goto.call_count == 3
+    assert not uploads
+
+
 @pytest.mark.parametrize(
     "names",
     [
@@ -800,9 +920,8 @@ def test_colliding_image_names_upload_own_final_bytes(monkeypatch, tmp_path, nam
         urls[url] = body
     setup_main_env(monkeypatch, tmp_path, en_site, zh_site)
 
-    monkeypatch.setattr(
-        img.http,
-        "fetch",
+    fake_browser(
+        monkeypatch,
         lambda url, **kwargs: _bytes_response(
             200,
             urls[
@@ -832,21 +951,14 @@ def test_colliding_image_names_upload_own_final_bytes(monkeypatch, tmp_path, nam
     ]
 
 
-def _bytes_response(status_code, content):
-    class Resp:
-        def __init__(self):
-            self.status_code = status_code
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return None
-
-        def iter_content(self, chunk_size):
-            yield content
-
-    return Resp()
+def _bytes_response(status_code, content, headers=None):
+    return SimpleNamespace(
+        status=status_code,
+        url=None,
+        headers={"content-type": "image/png" if status_code == 200 else "text/html"}
+        | (headers or {}),
+        body=lambda: content,
+    )
 
 
 def test_second_item_download_failure_still_uploads_first_final_bytes(
@@ -870,7 +982,7 @@ def test_second_item_download_failure_still_uploads_first_final_bytes(
         status, body = urls[key]
         return _bytes_response(status, body)
 
-    monkeypatch.setattr(img.http, "fetch", fake_fetch)
+    fake_browser(monkeypatch, fake_fetch)
     uploads = []
     behavior = {}
     monkeypatch.setattr(
@@ -906,9 +1018,8 @@ def test_failed_second_upload_keeps_first_final_bytes_and_processes_rest(
         urls[url] = (200, contents[name])
     setup_main_env(monkeypatch, tmp_path, en_site, zh_site)
 
-    monkeypatch.setattr(
-        img.http,
-        "fetch",
+    fake_browser(
+        monkeypatch,
         lambda url, **kwargs: _bytes_response(
             *urls[
                 url.split("?", 1)[0].replace(
@@ -1774,7 +1885,7 @@ def test_main_wrong_zh_account_blocks_image_upload_and_video_post(
     monkeypatch.setattr(
         img,
         "download_all",
-        lambda images, tmp_dir: [(images[0], "unused.png")],
+        lambda images, tmp_dir: ([(images[0], "unused.png")], 0),
     )
     with pytest.raises(RuntimeError, match="账号"):
         img.main()
