@@ -12,6 +12,7 @@ version: 1.0.0
 
 ## 定制行为清单
 
+- `pywikibot/maintenance.py`：调用方显式采集的任务级诊断。`interwiki` 的强制中止与最终组装冲突、`redirect` 的不可修复链、`cosmetic_changes` 忽略的单方法失败、`bot._save_page` 跳过的单页拒编要在决定点发结构化事件，不串任务、不存异常正文。`replace` 把规则处理后的源码交给本次回调检查（含无改动页），不缓存正文。只有完整遍历、异步写入已确认才标完成，批缺口不能由后续完成信号抹去。主仓消费边界见 `src/jobs/report_job.py`、`tests/test_reports.py`、`tests/test_fork_redirect.py`。
 - 全库 `import re` → `import regex as re`（setup.py 除外）+ requirements.txt 加 regex：译名合并 alternation（1000+ 分支）靠 regex 的 trie 优化（stdlib re 逐位置顺序试探，167KB 页 8.9s → 0.03s）。regex 默认 VERSION0 与 re 行为对齐。
 - `replace.py`：`generate_summary` 用 callable 的 `take_summary_pairs()` 回读本页实际命中的（原文，目标）对并清空，摘要打印真实转换而非整条 pattern。逐页开始前丢弃因交互拒绝或无净改动遗留的命中，同页多轮替换之间不清空。跳页要识别各 fix 按自身正则选项编译的标题例外，任一规则可处理仍须进入正文处理。
 - `bot.py`：`handle_args(init_site=False)` 只解析全局参数，不隐式构造默认 Site；自定义脚本通过 `src/wiki_cli.py` 先校验目标和脚本参数。`_save_page` 即使允许跳过单页拒编，也要向外传播被 `OtherPageSaveError` 包装的站点异常，不能把服务端失败计作成功。见 `tests/test_wiki_cli.py`、`tests/test_fork_maintenance.py`。
