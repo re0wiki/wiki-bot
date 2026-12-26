@@ -17,6 +17,7 @@
 
 - **本项目**：`git clone --recurse-submodules https://github.com/re0wiki/wiki-bot.git`（`pwb/` 是 submodule，指向 re0wiki 的定制 fork，必须拉下来）
 - **Python**：最低 3.14；解释器版本由 `.python-version` 选定，用 [uv](https://docs.astral.sh/uv/) 安装依赖：`uv sync`
+- **图片同步**：Windows 使用已安装的 Microsoft Edge；其他系统运行 `uv run playwright install chromium` 安装浏览器（Linux 缺系统依赖时加 `--with-deps`）。下载时自动使用独立无头会话，不需要打开浏览器或登录个人账号。
 - [机器人密码 | Re:从零开始的异世界生活 Wiki | Fandom](https://rezero.fandom.com/zh/wiki/Special:BotPasswords)
 - **用户配置文件**
     1. 在 [user-config.py](./user-config.py) 的 `usernames["re0"]` 中设置 `zh` 账号（默认 IchiSanNi），外站匿名读取。
@@ -28,7 +29,7 @@
 ## Usage
 
 - `uv run python main.py -h` 查看任务。`uv run python main.py <任务名或编号>...` 按指定顺序执行；任务名稳定，编号随列表调整。
-- `uv run python main.py` 不指定任务时循环执行全部维护任务，包含正式写入。
+- `uv run python main.py` 不指定任务时循环执行全部维护任务，包含正式写入。仅图片下载遇到 CDN 验证页且没有其他错误时，循环会记录未完成项、继续其他任务，下轮按两站差量补图。点名执行 `image` 遇到验证页仍非零退出。
 - 仅对支持模拟的任务加 `-s`，例如 `uv run python main.py move fix:translation -s`。模拟模式下 `nekoquote` 整项跳过，不采集、不改语录状态、不翻译或部署，也不预览新增内容。
 - 所有 pywikibot 自带脚本也可直接用：`uv run python pwb/pwb.py <script> ...`，参见 [pywikibot/scripts at master · wikimedia/pywikibot](https://github.com/wikimedia/pywikibot/tree/master/scripts#readme)
 

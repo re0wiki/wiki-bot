@@ -4,6 +4,7 @@ import sys
 import time
 from subprocess import CalledProcessError
 
+from src.jobs import IMAGE_CDN_CHALLENGE
 from src.jobs.jobs import Job, jobs
 from src.jobs.run_job import run_job
 
@@ -58,6 +59,18 @@ def resolve(job_arg: str) -> Job:
 # 轮间休眠直接削减日总请求量。
 CYCLE_SLEEP = 3600
 
+
+def run_cycle(simulate: bool) -> None:
+    """仅正式常驻循环允许图片 CDN 验证页延至下一轮重新比对差量。"""
+    for job in jobs:
+        try:
+            run_job(job.cmd, simulate)
+        except CalledProcessError as exc:
+            if simulate or job.name != "image" or exc.returncode != IMAGE_CDN_CHALLENGE:
+                raise
+            logger.warning("图片同步未完成：CDN 要求验证，继续其他任务，下一轮重新比对")
+
+
 if __name__ == "__main__":
     args = parser.parse_args()
     try:
@@ -66,12 +79,11 @@ if __name__ == "__main__":
                 run_job(job.cmd, args.simulate)
         else:
             while True:
-                for job in jobs:
-                    run_job(job.cmd, args.simulate)
-                logger.info("一轮完成，休眠 %d 秒", CYCLE_SLEEP)
+                run_cycle(args.simulate)
+                logger.info("本轮结束，休眠 %d 秒", CYCLE_SLEEP)
                 time.sleep(CYCLE_SLEEP)
     except CalledProcessError as e:
-        # 任务失败不继续：退出等待人工修复，避免循环故障期空转锤站
+        # 点名任务和常驻循环中的其他失败仍退出，避免故障期空转锤站。
         logger.error("任务失败（exit %s），退出等待人工修复: %s", e.returncode, e.cmd)
         sys.exit(e.returncode or 1)
     except KeyboardInterrupt:

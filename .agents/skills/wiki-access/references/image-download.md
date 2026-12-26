@@ -17,6 +17,12 @@
 - 全新 headless Edge 等 30 秒仍未通过挑战；headful Edge 能取到原图且 SHA-1 一致，
   但需要可见浏览器，不适合作为当前常驻方案。
 
+## 两个 CDN 主机都返回验证页（2026-12-26）
+
+- 12 月 25、26 日两次任务的同一批 6 张图均在 `images.wikia.com` 下载时报 403。26 日用 pywikibot `http.fetch` 逐一复测，6 个 URL 均与日志一致，响应均为 `403`、`CF-Mitigated: challenge`、`text/html`，无 `Retry-After`。已在两站核实 SHA-1 相同的 47 卷封面也收到同样的验证页。
+- `Green Room Spirit.png` 的 en `imageinfo` 查询正常。用同一客户端直接取 API 返回的 `static.wikia.nocookie.net` URL，原样和追加 `format=original` 都收到验证页；在 images 上改用 `src.wiki_http.UA` 也一样。单凭这些响应不能确定触发验证的具体规则或恢复时间。
+- 在 `images.wikia.com` 用 Playwright 启动独立 Edge 会话，有窗口和无头模式各一批均通过 6/6；无头模式前后用 pywikibot 读同一张 `Green Room Spirit.png` 仍为 403。关闭页面脚本后用 `download_all()` 复验，6 张落盘文件大小与 SHA-1 均匹配 en，其中 JPG 需恢复 JFIF APP0。有窗口的 Edge 访问 static 曾成功也曾停在验证页，不能由一批成功推断长期可用。
+
 ## 其他入口
 
 - `Special:FilePath` / `Special:Redirect/file` 最终返回 WebP，不是原图。

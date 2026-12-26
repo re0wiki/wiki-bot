@@ -570,15 +570,15 @@ def test_chain_failure_preserves_lua_live_and_pending(monkeypatch, tmp_path):
 
 def test_chain_rejects_empty_lua_base_even_with_complete_marker(monkeypatch, tmp_path):
     data = tmp_path / "data"
-    (data / "lua_base").mkdir(parents=True)
+    _chain_baseline(monkeypatch, data)
+    monkeypatch.setattr(chain, "DATA", data)
     (data / "lua").mkdir()
     (data / "lua" / "2026-01.lua").write_text("RAW ONLY\n", encoding="utf-8")
-    (data / "lua_base.complete").touch()
 
-    monkeypatch.setattr(chain, "DATA", data)
-    monkeypatch.setattr(
-        bootstrap, "COMPLETE", data / "lua_base.complete", raising=False
-    )
+    # 旧版空标记不校验文件清单。保留有效的 lua_live，只清空 lua_base。
+    (data / "lua_base.complete").write_bytes(b"")
+    assert not bootstrap.needed()
+    (data / "lua_base" / "2026-01.lua").unlink()
     monkeypatch.setattr(
         chain.subprocess,
         "run",
