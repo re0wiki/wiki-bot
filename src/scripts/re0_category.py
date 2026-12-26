@@ -31,7 +31,7 @@
    结果与原文相同则不保存；仅 en 键在排除集时，映射仅供读者导航，不因此清除
    对应中文分类行。TRACKING_CATEGORIES 是 en 站 MW 追踪分类（解析器带入、非内容），
    完整清单再生成规程见常量注释；
-6. 未映射 en 分类与映射冲突写报告页 REPORT_PAGE（有变更才编辑）；含冲突 en 的
+6. 未映射 en 分类与映射冲突写分类报告，同时用终态映射重算重复认领；含冲突 en 的
    页面整轮保持现状，不按未映射或待删除项处理，冲突解除后下轮自动追平。
 
 人工不要手动增删页面底部的受管分类行（下轮会被改回）——与译名工作流同型，
@@ -57,13 +57,19 @@ from pywikibot import config
 from pywikibot.exceptions import EditConflictError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src import reports
+from src.scripts.re0_transferbot import resolve_claims
 from src.wiki_cli import script_args, zh_site
-from src.wiki_read import fetch_categories, page_text, query_pages, read_namespace
+from src.wiki_read import (
+    category_lists,
+    category_targets,
+    page_text,
+    query_pages,
+    read_namespace,
+)
 from src.wiki_text import active_text, en_title, en_titles, normalize
 
 SUMMARY = "机器人：自英文站同步分类"
-REPORT_PAGE = "User:IchiSanNi/cat_sync"
-REPORT_SUMMARY = "机器人：更新分类同步报告"
 
 # 不同步信号：en 名分类页源码挂 [[Category:自动清空分类]]（zh 站既有惯例，
 # 见该分类页说明），在映射扫描同一趟源码里检出。
@@ -184,6 +190,10 @@ def find_autoempty(cat_pages: dict[str, str]) -> set[str]:
     }
 
 
+def _category_link(name, lang="zh"):
+    return reports.link("Category:" + name, lang)
+
+
 def claim_category_mappings(cat_pages):
     """收集 interwiki 声称、redirect 与直接冲突。"""
     cat_pages = {normalize(name): text for name, text in cat_pages.items()}
@@ -198,12 +208,14 @@ def claim_category_mappings(cat_pages):
             if t.lower().startswith("category:") and t.partition(":")[2].strip()
         }
         if len(en_links) > 1:
-            conflicts.append(f"Category:{name} 有多个 en 链接: {sorted(en_links)}")
+            links = "、".join(_category_link(n, "en") for n in sorted(en_links))
+            conflicts.append(f"{_category_link(name)} 有多个 en 链接：{links}")
             conflicted.update(en_links)
         for en_name in en_links:
             if en_name in mapping and mapping[en_name] != name:
                 conflicts.append(
-                    f"{en_name} 被多个分类声称: {mapping[en_name]} 与 {name}"
+                    f"{_category_link(en_name, 'en')} 被多个分类声称："
+                    f"{_category_link(mapping[en_name])} 与 {_category_link(name)}"
                 )
                 conflicted.add(en_name)
             mapping.setdefault(en_name, name)
@@ -220,16 +232,16 @@ def build_mapping_hints(mapping, redirects, cat_pages, claimed):
             continue
         if en_name in cat_pages:
             hints.append(
-                f"Category:{en_name} 存在但缺 <nowiki>{{Category redirect}}</nowiki>"
+                f"{_category_link(en_name)} 存在但缺 <nowiki>{{{{Category redirect}}}}</nowiki>"
             )
         else:
             hints.append(
-                f"Category:{en_name} 待建"
+                f"{_category_link(en_name)} 待建"
                 f"（挂 <nowiki>{{{{Category redirect|{zh_name}}}}}</nowiki>）"
             )
     for name in sorted(redirects):
         if name not in claimed:
-            hints.append(f"Category redirect {name} 无 interwiki 映射对应")
+            hints.append(f"软重定向 {_category_link(name)} 无 interwiki 映射对应")
     return hints
 
 
@@ -247,8 +259,8 @@ def build_mapping(
     for en_name, zh_name in sorted(mapping.items()):
         if en_name in redirects and redirects[en_name] != zh_name:
             conflicts.append(
-                f"{en_name}: interwiki 映射到 {zh_name}，"
-                f"redirect 指 {redirects[en_name]}"
+                f"{_category_link(en_name)}：interwiki 映射到 {_category_link(zh_name)}，"
+                f"软重定向指向 {_category_link(redirects[en_name])}"
             )
             conflicted.add(en_name)
     claimed = set(mapping)
@@ -382,16 +394,41 @@ def compute_sync(
     return new_text, added, removed, unmapped, init_missing
 
 
+def source_reports(zh_pages, targets):
+    """用分类扫描的终态重算认领，包括已有同名重定向、不再触发搬运的页面。"""
+    claims = {
+        title: source
+        for title, (text, _, _) in zh_pages.items()
+        if (source := parse_en_link(text))
+    }
+    conflicts = resolve_claims(claims, targets).conflicts
+    rows = [
+        (
+            "item",
+            reports.MANUAL,
+            f"{reports.link(source, 'en')} 被多个中文页认领：{'、'.join(map(reports.link, titles))}",
+        )
+        for source, titles in conflicts.items()
+    ]
+    missing = [
+        f"{reports.link(title)} → {reports.link(source, 'en')}"
+        for title, source in sorted(claims.items())
+        if "missing" in targets[source]
+    ]
+    return reports.render("transfer_sync", rows), missing
+
+
 def build_report(
     unmapped: Counter,
     conflicts: list[str],
     hints: list[str],
     excluded: set[str] | frozenset[str],
     init_missing: dict[str, list[str]],
+    missing: list[str] | None = None,
 ) -> str:
     """报告页内容（确定性输出，无变更不触发编辑）。"""
     lines = [
-        "本页由分类同步任务自动维护（有变更才编辑）。",
+        "<noinclude>本页由分类同步任务自动维护（有变更才编辑）。[[User:IchiSanNi/reports|查看维护总览]]",
         "",
         (
             "建立映射：在中文分类页加 <nowiki>[[en:Category:X]]</nowiki>，"
@@ -410,28 +447,31 @@ def build_report(
         "",
         *(f"* <nowiki>[[en:Category:{name}]]</nowiki>" for name in sorted(excluded)),
         "",
-        "== 未映射分类 ==",
+        "</noinclude>",
+        "=== 未映射分类 ===",
     ]
     if unmapped:
         lines += [
-            f"* <nowiki>[[en:Category:{name}]]</nowiki>（{count} 个 en 页面使用）"
+            f"* {_category_link(name, 'en')}（{count} 个 en 页面使用）"
             for name, count in sorted(unmapped.items(), key=lambda kv: (-kv[1], kv[0]))
         ]
     else:
         lines.append("（无）")
-    lines.append("== 映射冲突 ==")
+    lines.append("=== 映射冲突 ===")
     lines += [f"* {c}" for c in sorted(conflicts)] or ["（无）"]
-    lines.append("== Init 覆盖缺失 ==")
+    lines.append("=== 来源缺失（整页暂停同步） ===")
+    lines += [f"* {item}" for item in sorted(missing or [])] or ["（无）"]
+    lines.append("=== Init 覆盖缺失 ===")
     lines.append(
         "映射目标由 Init 按标题前缀×后缀带入的分类不写入源码；以下页面未登记"
         "对应分类——即未归位或缺前缀。同周期新搬运页会短暂出现一轮即消失"
         "（由 move 归位），持续存在的才需人工处理。"
     )
     lines += [
-        f"* [[{page}]]（缺 {', '.join(sorted(cats))}）"
+        f"* {reports.link(page)}（缺 {'、'.join(map(_category_link, sorted(cats)))}）"
         for page, cats in sorted(init_missing.items())
     ] or ["（无）"]
-    lines.append("== 维护提示 ==")
+    lines.append("=== 维护提示 ===")
     lines += [f"* {h}" for h in sorted(hints)] or ["（无）"]
     return "\n".join(lines) + "\n"
 
@@ -544,12 +584,12 @@ def sync_category_pages(
     return unmapped, init_missing, synced
 
 
-if __name__ == "__main__":
+def main():
     script_args()
     zh = zh_site()
     en = pwb.Site("en", "re0")
 
-    # 1. 映射发现（zh 分类命名空间全量源码）+ 报告页的人工不同步清单
+    # 1. 映射发现与人工不同步清单（zh 分类命名空间全量源码）
     cat_pages = {
         title.removeprefix("Category:"): page_text(page)
         for title, page in read_namespace(zh, 14).items()
@@ -586,7 +626,11 @@ if __name__ == "__main__":
     source_titles = sorted(
         {link for text, _, _ in zh_pages.values() if (link := parse_en_link(text))}
     )
-    en_cats = fetch_categories(en, source_titles)
+    if not cat_pages or not zh_pages or not source_titles:
+        raise ValueError("分类或正文快照为空，保留上次报告")
+    targets = category_targets(en, source_titles)
+    en_cats = category_lists(targets)
+    claims, missing = source_reports(zh_pages, targets)
     pwb.info(f"en 对应页 {len(en_cats)} 页")
 
     # 4. 逐页 diff + 写入（无 en 链接的页只做残留清空；保存绑定快照 revid）
@@ -596,19 +640,11 @@ if __name__ == "__main__":
     pwb.info(f"同步 {synced} 页；未映射分类 {len(unmapped)} 类")
 
     # 5. 报告页（有变更才编辑）
-    report = build_report(unmapped, conflicts, hints, excluded, init_missing)
-    report_page = pwb.Page(zh, REPORT_PAGE)
-    if report_page.text.rstrip("\n") != report.rstrip("\n"):
-        if config.simulate:
-            pwb.info(f"报告页 {REPORT_PAGE} 将更新")
-        else:
-            options = (
-                {"baserevid": report_page.latest_revision.revid, "nocreate": True}
-                if report_page.exists()
-                else {"createonly": True}
-            )
-            report_page.text = report
-            report_page.save(summary=REPORT_SUMMARY, bot=True, **options)
-            if pwb.Page(zh, REPORT_PAGE).text.rstrip("\n") != report.rstrip("\n"):
-                raise RuntimeError(f"报告页回读不符：{REPORT_PAGE}")
-            pwb.info(f"报告页 {REPORT_PAGE} 已更新")
+    report = build_report(unmapped, conflicts, hints, excluded, init_missing, missing)
+    reports.update(zh, "cat_sync", report)
+    reports.update(zh, "transfer_sync", claims)
+    reports.update(zh, "reports", reports.overview())
+
+
+if __name__ == "__main__":
+    main()

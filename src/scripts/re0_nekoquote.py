@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pywikibot as pwb
-from pywikibot import config
+from pywikibot import config, maintenance
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -158,6 +158,11 @@ def _main() -> None:
     if new:
         clear_pending(PENDING)
     write_json(STATE, next_state)
+    if maintenance.active():
+        from src.nekoquote import report
+
+        report.collect(DATA, next_state)
+        maintenance.complete()
     if round_unresolved:
         raise SystemExit(
             f"存在格式或月份未决的原创 ID，未让其定义水位，待核查：{sorted(round_unresolved)}"

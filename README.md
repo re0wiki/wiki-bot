@@ -35,7 +35,7 @@
 
 ## Status
 
-维护任务说明见 [User:IchiSanNi/jobs](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/jobs)（手工维护，非实时运行监控）。
+[维护报告](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/reports) 汇总各任务最近一次完整检查的遗留项，按来源页处理即可。已解决项在对应任务下次完整检查后移除。报告只在内容变化时更新，不是实时运行监控。任务说明见 [User:IchiSanNi/jobs](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/jobs)。
 
 ## For AI agents
 

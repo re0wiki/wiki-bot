@@ -49,6 +49,12 @@ p.save(summary="编辑摘要", bot=False, minor=False)  # 手动编辑
 - `main.py` 正式子任务与独立 LLM 发布、修正、打标共用 `src/wiki_write.py` 的写锁，覆盖同一检出，不覆盖其他检出或绕过调度器的脚本。LLM 新修订回读还核对父修订；不符时核查被覆盖的中间版本，不能当成已回滚。
 - **baserevid 冲突验证必须用不同账号的修订**：MediaWiki 会抑制同一账号的自我编辑冲突（2026-10-26 沙盒实证：同账号持旧 baserevid 仍可保存；改用最近编辑者为另一账号的 Sandbox 后，旧 baserevid + basetimestamp 正确返回 `EditConflictError`）。构造反例时先核对 `latest_revision.user`，不能用 bot 自己连续两次编辑充当并发用户。
 
+## 维护报告验收
+
+报告归属与刷新条件见 `docs/pywikibot-scripts.md`。只授权用户子页时，不跑会改内容页的正式任务来刷新报告。先只读采集并审阅清单，正式写入独立持 `wiki_write_lock`，用 `src.reports` 的受管页接口；手工维护的 `jobs` 不参与自动覆盖。用 `query_pages` 回读各目标的 `ids|content`，核对父修订与正文，复跑相同报告不得增加修订。API 返回标题里下划线会变为空格，按原请求名取结果。
+
+总览是转置页，不能只检查自身源码。对线上 `User:IchiSanNi/reports` 用 `action=parse&page=…&prop=text|templates|categories|langlinks&formatversion=2`：核对实际转置的用户子页集合（含嵌套子页）、各区代表项，确认没有把单页的 `noinclude` 说明、真实分类或语言链接带入总览。新建时先子页后总览。
+
 ## 生成器（pagegenerators）
 
 ```python

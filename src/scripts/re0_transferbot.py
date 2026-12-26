@@ -15,10 +15,11 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pywikibot as pwb
-from pywikibot import config
+from pywikibot import config, maintenance
 from pywikibot.exceptions import InvalidTitleError, PageCreatedConflictError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.reports import add, link, literal
 from src.wiki_cli import script_args, zh_site
 from src.wiki_read import page_text, query_pages, read_namespace
 from src.wiki_text import active_text, en_title, normalize
@@ -101,33 +102,34 @@ def collect_covered(zh, en) -> Coverage:
     缺陷类，链接应已在最终目标页上）。en 链接经 redirects=1 解析到 en 终态
     标题；同一 en 终态被多个 zh 页认领时不猜目标，记入 conflicts 并打日志。
     """
-    claims: dict[str, list[str]] = {}
-    for title, page in read_namespace(zh, 0, filterredir=False).items():
-        target = en_title(page_text(page))
-        if target:
-            claims.setdefault(target, []).append(title)
-
+    claims = {
+        title: target
+        for title, page in read_namespace(zh, 0, filterredir=False).items()
+        if (target := en_title(page_text(page)))
+    }
     # 遗漏任一认领可能给已有正文再搬一份，不把取数不全当作无人认领。
-    resolved = query_pages(en, sorted(claims), prop="info", redirects="1")
-    by_final: dict[str, tuple[str, set[str]]] = {}
-    for req in sorted(claims):
+    resolved = query_pages(en, sorted(set(claims.values())), prop="info", redirects="1")
+    coverage = resolve_claims(claims, resolved)
+    for title, titles in coverage.conflicts.items():
+        pwb.warning(
+            f"多页争同 en 页 en:{title}，跳过该 en 页的重定向与搬运: {', '.join(titles)}"
+        )
+    return coverage
+
+
+def resolve_claims(claims: dict[str, str], resolved: dict[str, dict]) -> Coverage:
+    """按 en 最终目标分组。搬运决策和分类任务的常规报告使用同一判据。"""
+    by_final: dict[str, set[str]] = {}
+    for title, req in claims.items():
         p = resolved[req]
-        if "missing" in p:
-            continue
-        final_title = p["title"]
-        entry = by_final.setdefault(normalize(final_title), (final_title, set()))
-        entry[1].update(claims[req])
+        if "missing" not in p:
+            by_final.setdefault(normalize(p["title"]), set()).add(title)
 
     covered: dict[str, str] = {}
     conflicts: dict[str, list[str]] = {}
-    for key, (final_title, zh_titles) in sorted(by_final.items()):
+    for key, zh_titles in sorted(by_final.items()):
         if len(zh_titles) > 1:
-            titles = sorted(zh_titles)
-            conflicts[key] = titles
-            pwb.warning(
-                f"多页争同 en 页 en:{final_title}，跳过该 en 页的重定向与搬运: "
-                f"{', '.join(titles)}"
-            )
+            conflicts[key] = sorted(zh_titles)
         else:
             covered[key] = next(iter(zh_titles))
     return Coverage(covered, conflicts)
@@ -158,12 +160,15 @@ def _resolve_zh_target(zh, title: str):
         page_site = page.site
         ns = page.namespace()
     except InvalidTitleError as exc:
+        add(f"{link(title, 'en')}：中文站目标标题无效（{literal(title)}）")
         pwb.warning(f"zh 建页目标无效 {title}，跳过: {exc}")
         return None
     if page_site != zh:
+        add(f"{link(title, 'en')}：目标在中文站解析为跨站链接")
         pwb.warning(f"建页目标 {title} 解析到非 zh 站点，跳过")
         return None
     if ns != 0:
+        add(f"{link(title, 'en')}：{link(title)} 不在中文站主空间")
         pwb.warning(f"建页目标 {title} 解析到非主空间（ns={int(ns)}），跳过")
         return None
     return page
@@ -203,6 +208,9 @@ def _copy_pages(en, zh, titles: list[str], zh_titles: set[str], cov: Coverage) -
                 continue
             final_title = p["title"]
             if p["ns"] != 0:
+                add(
+                    f"{link(req, 'en')}：英文终态页 {link(final_title, 'en')} 不在主空间"
+                )
                 pwb.warning(f"en 终态页 {final_title} 不在主空间，跳过 {req}")
                 continue
             final_key = normalize(final_title)
@@ -235,9 +243,12 @@ def main() -> None:
         normalize(p.title()) for p in en.allpages(namespace=0, filterredir=False)
     }
     zh_titles = {normalize(p.title()) for p in zh.allpages(namespace=0)}
+    if not en_titles:
+        raise ValueError("英文站主空间快照为空，保留上次报告")
     missing = sorted(en_titles - zh_titles)
     pwb.info(f"en {len(en_titles)} 页，zh {len(zh_titles)} 页，缺失 {len(missing)} 页")
     if not missing:
+        maintenance.complete()
         return
     # zh [[en:X]] 覆盖图：缺失标题里已被覆盖的改建重定向，不搬内容
     cov = collect_covered(zh, en)
@@ -254,6 +265,7 @@ def main() -> None:
     )
     _create_redirects(zh, to_redirect, cov.covered)
     _copy_pages(en, zh, to_copy, zh_titles, cov)
+    maintenance.complete()
 
 
 if __name__ == "__main__":

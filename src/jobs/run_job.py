@@ -4,6 +4,7 @@ import sys
 from contextlib import nullcontext
 from subprocess import run
 
+from src.jobs.jobs import REPORT_PAGES, jobs
 from src.wiki_write import wiki_write_lock
 
 logger = logging.getLogger(__name__)
@@ -20,7 +21,9 @@ def build_cmd(job: list[str], simulate: bool = False) -> list[str]:
     解释器用 sys.executable 而非裸 "python"：后者从 PATH 解析，在 venv 未
     激活的 shell 里可能是没有项目依赖（opencc 等）的其他 Python 版本。
     """
-    cmd = [sys.executable, "pwb/pwb.py", *job]
+    report = any(j.cmd == job and j.name in REPORT_PAGES for j in jobs)
+    entry = "src/jobs/report_job.py" if report and not simulate else "pwb/pwb.py"
+    cmd = [sys.executable, entry, *job]
     if simulate:
         cmd.append("-simulate")
     elif job[0] == "interwiki":

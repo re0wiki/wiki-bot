@@ -109,7 +109,7 @@ def test_build_mapping_basic():
     )
     assert mapping == {"Characters": "角色"}
     assert conflicts == []
-    assert any("Characters 待建" in h for h in hints)
+    assert any("[[:Category:Characters]] 待建" in h for h in hints)
 
 
 def test_build_mapping_redirect_crosscheck_ok():
@@ -233,6 +233,10 @@ def test_build_mapping_hints_nowiki_wrapped():
     for h in hints:
         stripped = re.sub(r"<nowiki>.*?</nowiki>", "", h, flags=re.DOTALL)
         assert "{{Category redirect" not in stripped
+    _, _, hints, _ = rc.build_mapping(
+        {"角色": "[[en:Category:Characters]]", "Characters": ""}
+    )
+    assert "<nowiki>{{Category redirect}}</nowiki>" in hints[0]
 
 
 # endregion
@@ -247,9 +251,11 @@ def _resp(pages, normalized=(), redirects=()):
 
 
 def _fetch(data, titles):
+    from src.wiki_read import fetch_categories
+
     site = Mock()
     site.simple_request.return_value.submit.return_value = data
-    return rc.fetch_categories(site, titles)
+    return fetch_categories(site, titles)
 
 
 def test_resolve_en_cats_plain():
@@ -623,7 +629,7 @@ def test_build_report_deterministic():
     r1 = rc.build_report(Counter({"A": 2, "B": 1}), ["冲突X"], ["提示Y"], set(), {})
     r2 = rc.build_report(Counter({"B": 1, "A": 2}), ["冲突X"], ["提示Y"], set(), {})
     assert r1 == r2
-    assert "<nowiki>[[en:Category:A]]</nowiki>（2 个 en 页面使用）" in r1
+    assert "[[:en:Category:A]]（2 个 en 页面使用）" in r1
     assert "冲突X" in r1 and "提示Y" in r1
 
 
@@ -647,7 +653,7 @@ def test_build_report_lists_init_missing():
 
     r = rc.build_report(Counter(), [], [], set(), {"角色:某页": ["角色"]})
     assert "== Init 覆盖缺失 ==" in r
-    assert "[[角色:某页]]（缺 角色）" in r
+    assert "[[:角色:某页]]（缺 [[:Category:角色]]）" in r
 
 
 def test_build_report_no_stray_transclusion_or_assignment():

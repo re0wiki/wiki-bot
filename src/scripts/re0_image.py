@@ -51,12 +51,13 @@ from tqdm.contrib import DummyTqdmFile
 
 import pywikibot as pwb
 import pywikibot.config
+from pywikibot import maintenance
 from pywikibot.comms import http
 from pywikibot.exceptions import APIError, ClientError, UploadError
 from pywikibot.tools import compute_file_hash
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from src import image_cdn
+from src import image_cdn, reports
 from src.atomic_json import write_json
 from src.jobs import IMAGE_CDN_CHALLENGE
 from src.wiki_cli import BOT, check_zh_site, script_args
@@ -177,7 +178,9 @@ def _video_id_from_page(page: dict) -> str:
     return vid.strip()
 
 
-def fetch_video_ids(site, titles: list[str]) -> tuple[dict[str, str], dict[str, str]]:
+def fetch_video_ids(
+    site, titles: list[str], *, inventory: bool = True
+) -> tuple[dict[str, str], dict[str, str]]:
     """批量取视频名的 YouTube videoId（imageinfo metadata，匿名可读）。
 
     返回 (ids, errors)：两者键均为请求时传入的无前缀标题（保证每项可回溯）。
@@ -203,6 +206,8 @@ def fetch_video_ids(site, titles: list[str]) -> tuple[dict[str, str], dict[str, 
             if isinstance(pages, dict):
                 pages = list(pages.values())
         except Exception as e:  # noqa: BLE001 - 本批失败逐项记录后继续后续批次
+            if inventory:
+                maintenance.incomplete()
             for t in batch:
                 errors[t] = f"metadata query failed: {e}"
                 pwb.logging.error("Bad video metadata for %s: %s", t, errors[t])
@@ -223,6 +228,8 @@ def fetch_video_ids(site, titles: list[str]) -> tuple[dict[str, str], dict[str, 
                     pwb.logging.error("Bad video metadata for %s: %s", req, e)
         for t in batch:
             if t not in out and t not in errors:
+                if inventory:
+                    maintenance.incomplete()
                 errors[t] = "page not found in API response"
                 pwb.logging.error("Bad video metadata for %s: %s", t, errors[t])
     return out, errors
@@ -277,7 +284,7 @@ def readback_video(
         except Exception as e:  # noqa: BLE001 - 回读暂失败稍后再查
             pwb.logging.warning("Video readback list failed for %s: %s", video_id, e)
         if names:
-            found, _ = fetch_video_ids(site, names)
+            found, _ = fetch_video_ids(site, names, inventory=False)
             for name in names:
                 if found.get(name) == video_id:
                     return name
@@ -366,6 +373,21 @@ def _save_pending(path: Path, pending: dict[str, dict]) -> None:
         path.unlink(missing_ok=True)
 
 
+def _file_issue(title, reason, section=reports.BLOCKED):
+    if maintenance.active():
+        label = f"File:{title}"
+        reports.add(
+            f"{reports.link(label, 'en')} → {reports.link(label)}：{reason}", section
+        )
+
+
+def _pending_issue(title, video_id):
+    source = reports.link(f"File:{title}", "en") if title else "视频"
+    reports.add(
+        f"{source}（{reports.literal(video_id)}）：未确认是否已导入，核销前不重投"
+    )
+
+
 def _reconcile_pending(path, known_ids):
     pending = _load_pending(path)
     confirmed = pending.keys() & known_ids
@@ -375,6 +397,7 @@ def _reconcile_pending(path, known_ids):
     if confirmed or (not pending and path.exists()):
         _save_pending(path, pending)
     for vid, rec in pending.items():
+        _pending_issue(rec.get("title"), vid)
         pwb.logging.error(
             "Pending video still unverified (not resending): videoId=%s title=%s reason=%s",
             vid,
@@ -390,6 +413,7 @@ def _video_queue(videos, known_ids, pending):
     failed = set(pending)
     for title, video_id in videos.items():
         if not isinstance(video_id, str) or not video_id.strip():
+            _file_issue(title, "视频 ID 无效")
             pwb.logging.error("Invalid videoId for %s: %r", title, video_id)
             failed.add(f"invalid:{title}")
         elif video_id in known_ids:
@@ -430,10 +454,12 @@ def _confirm_video(site, title, video_id, kind, detail, pending):
     """明确失败可下轮重试；只有独立回读确认或明确失败时才解除待核。"""
     if kind in ("token", "definite_fail"):
         del pending[video_id]
+        _file_issue(title, "视频导入被拒")
         pwb.logging.error("FAILED to import %s (%s): %s", title, video_id, detail)
         return False
     verified_title = readback_video(site, video_id)
     if verified_title is None:
+        _pending_issue(title, video_id)
         reason = f"{kind}: {detail}"[:500]
         pending[video_id]["reason"] = reason
         pwb.logging.error(
@@ -799,6 +825,11 @@ def _verified_upload_site(site):
     return site
 
 
+def _upload_failed(bare: str, reason: str) -> bool:
+    _file_issue(bare, reason)
+    return False
+
+
 def _upload_recompressed(
     image: pwb.FilePage,
     filename: str,
@@ -821,14 +852,14 @@ def _upload_recompressed(
             type(e).__name__,
             e,
         )
-        return False
+        return _upload_failed(bare, "图片上传被拒，重编码失败")
     if recompressed is None:
         pwb.logging.error(
             "FAILED to upload %s: %s; recompression unavailable",
             label,
             original_reason,
         )
-        return False
+        return _upload_failed(bare, "图片上传被拒，无法重编码")
     try:
         recomp_sha1 = compute_file_hash(recompressed)
         # 兜底前与首次上传前的已核实版本比较，避免把并发更新当成新基线。
@@ -841,7 +872,7 @@ def _upload_recompressed(
                 type(e).__name__,
                 e,
             )
-            return False
+            return _upload_failed(bare, "重编码前无法核实目标版本")
         if latest is not None and latest["sha1"] == orig_sha1:
             pwb.logging.info(
                 "Original upload of %s landed late; SHA-1 verified.", label
@@ -854,7 +885,7 @@ def _upload_recompressed(
                 "CONFLICT abort fallback for %s: zh 在核实后又被改动，保留线上版本",
                 label,
             )
-            return False
+            return _upload_failed(bare, "目标已变动，保留线上版本")
 
         pwb.logging.info("Retrying upload of %s with recompressed PNG", label)
         try:
@@ -881,7 +912,7 @@ def _upload_recompressed(
     pwb.logging.error(
         "FAILED to upload %s: %s; %s", label, original_reason, fallback_reason
     )
-    return False
+    return _upload_failed(bare, "原图和重编码版本均未确认上传成功")
 
 
 def upload_one(
@@ -903,7 +934,7 @@ def upload_one(
         orig_sha1 = compute_file_hash(filename)
     except OSError as e:
         pwb.logging.error("FAILED to upload %s: cannot read local file %s", label, e)
-        return False
+        return _upload_failed(bare, "无法读取已下载的图片")
 
     try:
         current = _query_imageinfo(site, bare)
@@ -914,7 +945,7 @@ def upload_one(
             type(e).__name__,
             e,
         )
-        return False
+        return _upload_failed(bare, "上传前无法核实目标版本")
     baseline = current if zh_baseline is _UNSET else zh_baseline
     action, note = _baseline_action(current, baseline, orig_sha1)
     if action == "done":
@@ -922,7 +953,7 @@ def upload_one(
         return True
     if action == "abort":
         pwb.logging.error("CONFLICT skip upload of %s: %s；保留线上版本", label, note)
-        return False
+        return _upload_failed(bare, "目标已变动，保留线上版本")
 
     orig_exc = None
     try:
@@ -951,11 +982,11 @@ def upload_one(
             label,
             original_reason,
         )
-        return False
+        return _upload_failed(bare, "上传后无法核实目标版本，未重传")
 
     if after_info != current:
         pwb.logging.error("CONFLICT: %s 在原图上传期间变动，保留线上版本", label)
-        return False
+        return _upload_failed(bare, "目标已变动，保留线上版本")
     eligible = accepted is False or (
         orig_exc is not None and _is_rejection_or_waf(orig_exc)
     )
@@ -965,7 +996,7 @@ def upload_one(
             label,
             original_reason,
         )
-        return False
+        return _upload_failed(bare, "尚未查到目标版本，未重传")
     return _upload_recompressed(
         image,
         filename,
@@ -999,6 +1030,8 @@ def download_all(
             try:
                 if download_one(image, str(item_dir), page=page):
                     downloaded.append((image, _local_filename(image, str(item_dir))))
+                else:
+                    _file_issue(image.title(with_ns=False), "图片下载或校验失败")
             except image_cdn.CDNChallenge as exc:
                 deferred = len(images) - index
                 pwb.logging.warning(
@@ -1047,6 +1080,10 @@ def upload_all(
                     type(e).__name__,
                     e,
                 )
+                reports.add(
+                    f"{reports.link(image.title(), 'en')}：图片上传异常",
+                    reports.BLOCKED,
+                )
                 ok = False
             if not ok:
                 failed += 1
@@ -1062,6 +1099,7 @@ def _count_video_conflicts(
         occ_mime = zh_images[title]["mime"]
         en_vid = en_videos.get(title)
         if occ_mime != YOUTUBE_MIME:
+            _file_issue(title, "同名位置已被非视频文件占用", reports.MANUAL)
             pwb.logging.error(
                 "同名视频冲突（非视频占名）：File:%s en videoId=%s 被 zh mime=%s 占用；保留现状，不覆盖也不自动导入",
                 title,
@@ -1082,6 +1120,7 @@ def _count_video_conflicts(
                 en_vid,
             )
         else:
+            _file_issue(title, "同名视频的 ID 不同，不自动覆盖", reports.MANUAL)
             pwb.logging.error(
                 "同名视频冲突（不同 videoId）：File:%s en videoId=%s，zh videoId=%s；不覆盖、不重投也不自动建 -2",
                 title,
@@ -1113,6 +1152,10 @@ def _sync_videos(en, zh, en_images, zh_images, video_titles: list[str]) -> int:
         fetch_video_ids(zh, zh_video_names) if zh_video_names else ({}, {})
     )
     failed = len(en_md_errors) + len(zh_md_errors)
+    for lang, errors in (("en", en_md_errors), ("zh", zh_md_errors)):
+        for title in errors:
+            source = reports.link(f"File:{title}", lang)
+            reports.add(f"{source}：{lang} 视频元数据缺少有效 ID", reports.BLOCKED)
     failed += _count_video_conflicts(
         occupied_video_titles, zh_images, en_videos, zh_videos, en_md_errors
     )
@@ -1134,6 +1177,8 @@ def main() -> None:
     zh = pwb.Site("zh", "re0")
     en_images = list_images(en)
     zh_images = list_images(zh)
+    if not en_images and not zh_images:
+        maintenance.incomplete()
     diff_titles, video_titles = calc_diff(en_images, zh_images)
     if pwb.config.simulate:
         # 干跑连下载都跳过（下载同样打 en 站），只报告差量
@@ -1158,12 +1203,15 @@ def main() -> None:
                 diff.append(pwb.FilePage(en, f"File:{title}"))
             except Exception as e:  # noqa: BLE001 - 单项构造失败可追踪，其余继续
                 pwb.logging.error("FAILED to build FilePage for %s: %s", title, e)
+                _file_issue(title, "无法解析文件标题")
                 failed += 1
         with TemporaryDirectory() as tmp_dir:
             downloaded, deferred = download_all(diff, tmp_dir)
             failed += len(diff) - len(downloaded) - deferred
             failed += upload_all(downloaded, site=zh, zh_snapshot=zh_images)
     failed += _sync_videos(en, zh, en_images, zh_images, video_titles)
+    if not deferred:
+        maintenance.complete()
     if failed:
         raise RuntimeError(f"{failed} 项图片/视频同步失败")
     if deferred:

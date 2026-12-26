@@ -16,6 +16,13 @@ uv run python pwb/pwb.py <script> [生成器] [脚本选项] [-simulate]
 - `main.py` 以单个正式子任务为边界，与独立 LLM 发布、修正和打标共用 `.cache/wiki-write.lock`。同一检出内，预载、写入及异步保存结束后才允许另一方写入。锁不覆盖模拟、轮间休眠、其他检出或直接调用的 pwb 脚本；不要并行手动编辑相同目标。
 - 任务名不是脚本名。`transferbot`、`category`、`fixing-redirects` 分别跑 `re0_transferbot`、`re0_category`、`re0_fixing_redirects`。自带 `transferbot` 不接收 `-always`，默认跳过已存在的目标页，`-overwrite` 才允许覆盖。自定义入口按缺页及 en 链接覆盖情况建正文或重定向，使用 create-only。
 
+## [维护报告](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/reports)
+
+- `src/jobs/jobs.py` 的 `REPORT_PAGES` 指定哪些正式任务经 `src/jobs/report_job.py` 采集。只接受登记的完整参数；直接跑这些 pwb 脚本、局部生成器或 `interwiki -restore` 不刷新报告。`category` 和 `tab-sync` 自带全量取数，直接使用同一保存接口。模拟不发布。
+- 在作出跳过决定的位置记录标题与原因，不解析日志。网络重试、外站匿名提示、凭据、异常原文、翻译输入和巡查内容不进报告。新任务只写 `src/reports/` 登记的中文站用户子页，独占一份快照；跨任务组合与入口见 `docs/wiki-structure.md`。
+- 未完成遍历、读取缺批或图片 CDN 中断时保留旧报告。完整扫描中的单项失败可写报告，任务原有失败状态仍向上传播。完整空结果移除旧问题；未变化不编辑。总览不替代进程退出码、断点或投递回执。
+- `fix:heading` 和 `fix:para` 检查实际应用规则后的残留，不另扫站。只报 Note(s) 与「注释」并存、应删而保留的信息框参数、书籍字段中能确认有多个已知语种的堆积；不把分册换行当成多语种。`nekoquote` 在状态锁内从已落账月表、未决 ID 和仍适用的翻译隔离记录重算，不触发补译或重投。视频待核项的处理见 **wiki-access**。
+
 ## 常见任务选用
 
 | 任务 | 脚本 | 说明与示例 |

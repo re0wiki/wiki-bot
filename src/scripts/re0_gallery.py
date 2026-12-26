@@ -15,13 +15,14 @@ from typing import NamedTuple
 import regex as re
 
 import pywikibot as pwb
-from pywikibot import config
+from pywikibot import config, maintenance
 from pywikibot.cosmetic_changes import CANCEL, CosmeticChangesToolkit
 from pywikibot.exceptions import EditConflictError
 from pywikibot.pagegenerators import GeneratorFactory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from src.media_protection import gallery_markup
+from src.reports import BLOCKED, add, link
 from src.scripts.re0_fixing_redirects import load_redirect_context, rewrite_links
 from src.tools.audit_translation_log import _build_replay
 from src.wiki_cli import script_args, zh_site
@@ -87,8 +88,8 @@ def merge_galleries(zh_raw_text: str, en_raw_text: str) -> MergeResult:
             return MergeResult(
                 None,
                 False,
-                f"incorrect tabber format: en tabbers={len(en_tab_spans)}, "
-                f"zh tabbers={len(zh_tab_spans)}",
+                f"分栏结构不支持整体替换：英文站 {len(en_tab_spans)} 个 tabber，"
+                f"中文站 {len(zh_tab_spans)} 个",
             )
 
         en_ts, en_te = en_tab_spans[0]
@@ -98,14 +99,14 @@ def merge_galleries(zh_raw_text: str, en_raw_text: str) -> MergeResult:
             m.span() not in zh_gal_spans
             for m in GALLERY_REGEX.finditer(active_text(zh_raw_text), ts, te)
         ):
-            return MergeResult(None, False, "protected gallery in zh tabber")
+            return MergeResult(None, False, "整体替换将覆盖本地保留图库")
         zh_text = zh_raw_text[:ts] + en_raw_text[en_ts:en_te] + zh_raw_text[te:]
         zh_now = len(_gallery_spans(zh_text))
         if zh_now != len(en_galleries):
             return MergeResult(
                 None,
                 True,
-                f"gallery count still mismatch: en={len(en_galleries)}, zh={zh_now}",
+                f"整体替换后图库数仍不一致：英文站 {len(en_galleries)} 个，中文站 {zh_now} 个",
             )
         return MergeResult(zh_text, True, "")
 
@@ -180,8 +181,10 @@ class GalleryBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
             rvslots="main",
             redirects="1",
         )
-        en_page = pages.get(en_title_str)
-        if en_page is None or "missing" in en_page:
+        pair = f"{link(self.current_page.title())} ← {link(en_title_str, 'en')}"
+        en_page = pages[en_title_str]
+        if "missing" in en_page:
+            add(f"{pair}：英文来源缺失")
             return pwb.logging.warning(
                 "en page %s linked from %s is missing.",
                 en_title_str,
@@ -191,6 +194,7 @@ class GalleryBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
 
         result = merge_galleries(zh_raw_text, en_raw_text)
         if result.text is None:
+            add(f"{pair}：{result.message}")
             return pwb.logging.error(
                 "%s: %s", self.current_page.title(), result.message
             )
@@ -205,6 +209,7 @@ class GalleryBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
             self.current_page, ignore=CANCEL.METHOD
         ).change(result.text)
         if isinstance(zh_text, bool):
+            add(f"{pair}：图库格式整理失败", BLOCKED)
             return pwb.logging.error(
                 "Cosmetic failed for %s.", self.current_page.title()
             )
@@ -232,6 +237,7 @@ class GalleryBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
                 summary=summary, bot=True, baserevid=revid, nocreate=True
             )
         except EditConflictError:
+            add(f"{pair}：编辑冲突，保留线上版本", BLOCKED)
             pwb.logging.warning(
                 "Edit conflict on %s; skipped without overwriting.",
                 self.current_page.title(),
@@ -242,11 +248,14 @@ class GalleryBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
 def main() -> None:
     factory = GeneratorFactory()
     always = script_args(factory)
-    GalleryBot(
+    bot = GalleryBot(
         site=zh_site(),
         generator=factory.getCombinedGenerator(preload=True),
         always=always,
-    ).run()
+    )
+    bot.run()
+    if bot.generator_completed and bot.counter["read"]:
+        maintenance.complete()
 
 
 if __name__ == "__main__":

@@ -42,6 +42,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from src import reports
 from src.tools.series_nav_audit import (
     RE_PLACEHOLDER,
     RE_TAB_CALL,
@@ -66,8 +67,7 @@ from src.wiki_cli import script_args, zh_site
 from src.wiki_text import active_text
 
 SUMMARY = "机器人：同步系列导航 Tab"
-REPORT_PAGE = "User:IchiSanNi/tab_sync"
-REPORT_SUMMARY = "机器人：更新系列导航同步报告"
+REPORT_PAGE = reports.ROOT + "tab_sync"
 # 编辑轮上限：链式收敛（挂 46 卷后 47 卷才有邻居可抄）需多轮，末轮只审不写
 MAX_ROUNDS = 3
 
@@ -355,17 +355,13 @@ def _can_write(write: bool) -> bool:
     return bool(write) and not getattr(config, "simulate", False)
 
 
-def _save_verified(zh, page, title, text, *, summary=SUMMARY, create=False):
-    """保存绑定读到的修订；只有报告页可新建，回读不符则停止本轮。"""
-    options = (
-        {"createonly": True}
-        if create
-        else {"baserevid": page.latest_revision.revid, "nocreate": True}
-    )
+def _save_verified(zh, page, title, text):
+    """只更新已读的页面和模板，保存后独立回读。"""
+    revid = page.latest_revision.revid
     page.text = text
-    page.save(summary=summary, bot=True, **options)
-    got = pwb.Page(zh, title).text.replace("\r\n", "\n").rstrip("\n")
-    if got != text.replace("\r\n", "\n").rstrip("\n"):
+    page.save(summary=SUMMARY, bot=True, baserevid=revid, nocreate=True)
+    got = pwb.Page(zh, title).text
+    if reports.canonical(got) != reports.canonical(text):
         raise RuntimeError(f"{title} 保存后独立回读不符，请核查")
 
 
@@ -547,7 +543,7 @@ def _activate_round(
             resolved.update(activated)
         for t in still:
             pending_leftovers.append(
-                f"{full}：待激活占位目标 [[{t}]]（目标已存在但本轮未写入激活）"
+                f"{reports.link(full)}：待激活占位目标 {reports.link(t)}（目标已存在但本轮未写入激活）"
             )
     return edits, resolved, pending_leftovers
 
@@ -565,14 +561,18 @@ def mount_step(mount_groups: dict, pages: dict, tab_links: dict, zh, write: bool
     for title, cs in sorted(mount_groups.items()):
         tabs, why = mount_candidates(title, cs, pages, tab_links)
         if tabs is None:
-            leftovers.append(f"[[{title}]]：挂 Tab —— {why}")
+            assert why is not None
+            leftovers.append(f"{reports.link(title)}：挂 Tab —— {reports.literal(why)}")
             continue
         why, written = _do_mount(zh, title, tabs, write)
         if why is None:
             if written:
                 edits += 1
         else:
-            leftovers.append(f"[[{title}]]：挂 {'、'.join(tabs)} —— {why}")
+            names = "、".join(reports.link(tab_template_title(t)) for t in tabs)
+            leftovers.append(
+                f"{reports.link(title)}：挂 {names} —— {reports.literal(why)}"
+            )
     return leftovers, edits
 
 
@@ -595,7 +595,8 @@ def _append_entry(
 ) -> tuple[str | None, bool]:
     """返回 (完整遗留报告项或 None, 是否实际写入)。"""
     zh_page, target = c["zh_page"], c["zh_target"]
-    label = f"[[{zh_page}]] → [[{target}]]：补条目 —— "
+    pair = f"{reports.link(zh_page)} → {reports.link(target)}"
+    label = pair + "：补条目 —— "
     src_final = (
         c["en_source_final"]
         if "en_source_final" in c
@@ -625,11 +626,11 @@ def _append_entry(
         assert why is not None  # pick_template 未命中必带原因
         if _target_already_live(zh, target, srcs.values()):
             return None, False  # 同轮前序写入已把目标补入活链接集（勿因防重误判为遗留）
-        return label + why, False
+        return label + reports.literal(why), False
     why, written = _do_append(zh, tab, zh_page, target, c["direction"], write)
     if why is not None:
-        pretty = tab_template_title(tab).removeprefix("Template:")
-        return f"[[{zh_page}]] → [[{target}]]：补 {pretty} —— {why}", False
+        pretty = reports.link(tab_template_title(tab))
+        return f"{pair}：补 {pretty} —— {reports.literal(why)}", False
     return None, written
 
 
@@ -719,7 +720,7 @@ def self_entry_step(
             if written:
                 edits += 1
         else:
-            leftovers.append(f"[[{p}]]：缺自身条目 —— {why}")
+            leftovers.append(f"{reports.link(p)}：缺自身条目 —— {reports.literal(why)}")
     return leftovers, edits
 
 
@@ -762,7 +763,7 @@ def process(
 def build_report(leftovers: list[str], mismatches: list) -> str:
     """报告页内容（确定性输出，无变更不触发编辑）。"""
     lines = [
-        "本页由系列导航同步任务自动维护（有变更才编辑）。",
+        "<noinclude>本页由系列导航同步任务自动维护（有变更才编辑）。[[User:IchiSanNi/reports|查看维护总览]]",
         "",
         (
             "机械可判定的挂载/补条目/占位激活按规则自动处理（同系列键邻居 Tab 全票"
@@ -770,14 +771,15 @@ def build_report(leftovers: list[str], mismatches: list) -> str:
             "以下为本轮后仍未完成项（含需人工项、待激活及未写入候选），规则见系列导航同步 SOP。"
         ),
         "",
-        "== 未覆盖与未写入遗留 ==",
+        "</noinclude>",
+        "=== 未覆盖与未写入遗留 ===",
     ]
     lines += [f"* {item}" for item in sorted(set(leftovers))] or ["（无）"]
-    lines.append("== 拆分对应失配 ==")
+    lines.append("=== 拆分对应失配 ===")
     if mismatches:
-        for base, problems in mismatches:
-            lines.append(f"* [[{base}]]")
-            lines += [f"** {p}" for p in problems]
+        for base, problems in sorted(mismatches):
+            lines.append(f"* {reports.link(base)}")
+            lines += [f"** {reports.literal(p)}" for p in sorted(set(problems))]
     else:
         lines.append("（无）")
     return "\n".join(lines) + "\n"
@@ -794,6 +796,8 @@ def main() -> None:
         simulate = bool(getattr(config, "simulate", False))
         write = round_no <= MAX_ROUNDS and not simulate
         pages, en2zh, split_groups = scan_zh(zh)
+        if not pages:
+            raise ValueError("系列导航主空间快照为空，保留上次报告")
         checks = collect_checks(en, pages, en2zh)
         tab_links, tab_links_live, tab_src = load_tab_links(zh, pages)
         *_, uncovered = classify_checks(pages, checks, tab_links)
@@ -834,25 +838,7 @@ def main() -> None:
     pwb.info(f"拆分对应检查：{n_groups} 组，失配 {len(mismatches)} 组")
 
     report = build_report(leftovers, mismatches)
-    report_page = pwb.Page(zh, REPORT_PAGE)
-    exists = report_page.exists()
-    old = report_page.text if exists else ""
-    # MediaWiki 服务端会剥掉页尾换行；归一 CRLF 并忽略末尾换行差异，避免反复保存
-    canon_old = old.replace("\r\n", "\n").rstrip("\n")
-    canon_report = report.replace("\r\n", "\n").rstrip("\n")
-    if canon_old != canon_report:
-        if getattr(config, "simulate", False):
-            pwb.info(f"模拟模式：报告页 {REPORT_PAGE} 将更新（未写入）")
-        else:
-            _save_verified(
-                zh,
-                report_page,
-                REPORT_PAGE,
-                report,
-                summary=REPORT_SUMMARY,
-                create=not exists,
-            )
-            pwb.info(f"报告页 {REPORT_PAGE} 已更新")
+    reports.publish(zh, REPORT_PAGE, report, "机器人：更新系列导航报告")
 
 
 if __name__ == "__main__":

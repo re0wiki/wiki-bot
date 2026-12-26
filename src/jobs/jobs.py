@@ -15,6 +15,23 @@ class Job(NamedTuple):
     cmd: list[str]
 
 
+# 只给调度表中的完整任务安装采集器。共用报告的不同任务独占各自的子页。
+REPORT_PAGES = {
+    "transferbot": "transfer_sync/targets",
+    "move": "move",
+    "gallery": "gallery_sync",
+    "image": "image_sync",
+    "interwiki": "interwiki",
+    "redirect": "redirect",
+    "redirect-do": "redirect/double",
+    "redirect-br": "redirect/broken",
+    "fix:heading": "heading",
+    "fix:para": "para",
+    "nekoquote": "nekoquote",
+    "cosmetic": "cosmetic",
+}
+
+
 # pwb.py template 的参数是扁平的旧新交替序列，直接写扁平列表插错位会静默
 # 错配，故结构化成 (旧模板, 新模板) 元组再展开。
 _template_replacements = [

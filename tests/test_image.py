@@ -18,6 +18,7 @@ from PIL import Image, PngImagePlugin
 from playwright import sync_api
 from repo_loader import load_module
 
+from pywikibot import maintenance
 from pywikibot.throttle import Throttle
 
 img = load_module("re0_image", "src/scripts/re0_image.py")
@@ -864,9 +865,10 @@ def test_challenge_stops_batch_and_next_inventory_recovers(
         return next(responses)
 
     browser = fake_browser(monkeypatch, fetch)
-    with pytest.raises(SystemExit) as exc:
+    with maintenance.capture() as partial, pytest.raises(SystemExit) as exc:
         img.main()
     assert exc.value.code == 75
+    assert not partial.completed
     assert requests == ["A.png", "B.png"]
     assert [u["bytes"] for u in uploads] == [b"A.png"]
     assert browser.launch.call_count == 1
@@ -875,7 +877,9 @@ def test_challenge_stops_batch_and_next_inventory_recovers(
         "example" in msg and "B.png" in msg and "2 张未完成" in msg
         for msg in log_texts(capture_logs["warning"])
     )
-    img.main()
+    with maintenance.capture() as retry:
+        img.main()
+    assert retry.completed and not retry.events
     assert requests == ["A.png", "B.png", "B.png", "C.png"]
     assert [u["bytes"] for u in uploads] == [b"A.png", b"B.png", b"C.png"]
     assert browser.launch.call_count == 2
@@ -1182,7 +1186,10 @@ def test_fetch_video_ids_batch_exception_does_not_drop_other_batches(monkeypatch
     site = FlakySite()
     monkeypatch.setattr(img.pwb.logging, "error", lambda *a: None)
     titles = [f"T{i}" for i in range(25)] + ["Later"]
-    ids, errors = img.fetch_video_ids(site, titles)
+    with maintenance.capture() as batch:
+        ids, errors = img.fetch_video_ids(site, titles)
+        maintenance.complete()
+    assert not batch.completed
     assert ids == {"Later": "vid-later"}
     assert set(errors) == set(titles[:-1])
     assert site.calls == 2
@@ -1338,8 +1345,9 @@ def test_incomplete_zh_video_inventory_blocks_post(monkeypatch, tmp_path):
     monkeypatch.setattr(
         img.http, "request", lambda *a, **kw: pytest.fail("已有视频身份不明，不得重投")
     )
-    with pytest.raises(RuntimeError):
+    with maintenance.capture() as batch, pytest.raises(RuntimeError):
         img.main()
+    assert batch.completed and "Rotated" in str(batch.events)
 
 
 def test_import_videos_timeout_unseen_persists_pending(monkeypatch, tmp_path):
@@ -1654,7 +1662,10 @@ def test_empty_candidates_with_unresolved_pending_still_fail_nonzero(
     )
     monkeypatch.setattr(img, "PENDING_VIDEOS", state_file, raising=False)
     monkeypatch.setattr(img.time, "sleep", lambda s: None)
-    assert img.import_videos(site, {}, existing_ids=set()) == 1
+    with maintenance.capture() as batch:
+        assert img.import_videos(site, {}, existing_ids=set()) == 1
+    assert "不重投" in str(batch.events) and "old" in str(batch.events)
+    assert "timeout" not in str(batch.events)
     assert state_file.exists()
     # 不登录、不发 POST
     assert site.logged_in is False

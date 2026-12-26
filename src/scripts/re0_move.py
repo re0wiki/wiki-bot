@@ -39,6 +39,7 @@ import regex as re
 
 import pywikibot as pwb
 import pywikibot.config
+from pywikibot import maintenance
 from pywikibot.exceptions import (
     ArticleExistsConflictError,
     CircularRedirectError,
@@ -61,6 +62,7 @@ from pywikibot.fixes import (
 )
 from pywikibot.page import BasePage
 from pywikibot.pagegenerators import GeneratorFactory
+from src.reports import BLOCKED, EXCLUDED, add, link, literal
 from src.wiki_cli import script_args, zh_site
 from src.wiki_read import fetch_categories
 from src.wiki_text import en_title
@@ -78,6 +80,12 @@ RULES = (
 ILLEGAL_TITLE_CHARS = re.compile(r"[#<>\[\]{}|]")
 
 _SUFFIX_MAP = {"image gallery": "图库", "synopsis": "梗概", "relationships": "关系"}
+_PART = re.compile(r"^Manga Arc \d+ Chapter \d+ Part (\d+)(?=$|/)", re.I)
+
+
+def _unknown_part(title: str) -> bool:
+    part = _PART.match(title)
+    return part is not None and part[1] not in ("1", "2")
 
 
 def _manga_chapter(m: re.Match) -> str:
@@ -161,8 +169,7 @@ def resolve_move(
         old
     )  # 标题先归一简体再套规则：正文的繁体保留语义不适用于标题（标题惯例只认简体），且繁体标题可能是与日文原名同字的写法
     # 未知分篇连同它的子页一起留给人工，不能只改子页后缀。
-    part = re.match(r"^Manga Arc \d+ Chapter \d+ Part (\d+)(?=$|/)", old, re.I)
-    if part and part[1] not in ("1", "2"):
+    if _unknown_part(old):
         return None, None
     pattern_hit = False
     for pattern, repl in TITLE_PATTERNS:
@@ -258,6 +265,13 @@ def _category_hits(cats: set[str]) -> set[str]:
     return hits
 
 
+def _prefix_candidates(cats: set[str]) -> set[str]:
+    hits = _category_hits(cats)
+    hits -= {"术语"} if "角色" in hits else set()
+    hits -= {"动画"} if "音乐" in hits else set()
+    return hits
+
+
 def classify_prefix(cats: set[str]) -> str | None:
     """en 分类集合 → zh 伪前缀（纯函数，可离线测试）。
 
@@ -267,10 +281,21 @@ def classify_prefix(cats: set[str]) -> str | None:
     """
     if "Disambiguations" in cats:
         return None
-    hits = _category_hits(cats)
-    hits -= {"术语"} if "角色" in hits else set()
-    hits -= {"动画"} if "音乐" in hits else set()
+    hits = _prefix_candidates(cats)
     return hits.pop() if len(hits) == 1 else None
+
+
+def _report_prefix(old, title, cats):
+    pair = f"{link(old)}（{link(title, 'en')}）"
+    if cats is None:
+        add(f"{pair}：英文来源缺失", BLOCKED)
+    elif "Disambiguations" in cats:
+        add(f"{pair}：消歧义页不自动加前缀", EXCLUDED)
+    elif hits := _prefix_candidates(set(cats)):
+        add(f"{pair}：同时命中多个前缀：{'、'.join(sorted(hits))}")
+    else:
+        names = "、".join(literal(c) for c in sorted(cats)) or "无登记分类"
+        add(f"{pair}：未命中前缀（{names}）")
 
 
 def _skip_move_page(page: BasePage, old: str, moved_sources: Iterable[str]) -> bool:
@@ -317,9 +342,12 @@ class MoveBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
             return
         new, skip = resolve_move(old)
         if new is None:
+            if _unknown_part(old):
+                add(f"{link(old)}：漫画分篇序号无对应规则，请核对篇名和子页")
             self._queue_prefix_candidate(page, old)
             return
         if skip:
+            add(f"{link(old)} → {link(new)}：{skip}")
             pwb.warning(f"SKIP（{skip}）: {old} -> {new}")
             return
         self._do_move(page, new, "译名归一")
@@ -330,6 +358,7 @@ class MoveBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
             new = _resolve_subpage_target(self.site, old, new)
             target = pwb.Page(self.site, new)
             if target.site != self.site or target.namespace() != page.namespace():
+                add(f"{link(old)} → {literal(new)}：跨站或跨命名空间")
                 pwb.warning(f"SKIP（跨站或跨命名空间）: {old} -> {new}")
                 return
             target_key = target.title()
@@ -341,6 +370,7 @@ class MoveBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
                     and len(list(target.revisions(total=2))) == 1
                 )
             ):
+                add(f"{link(old)} → {link(target_key)}：目标已存在，需人工合并")
                 pwb.warning(f"SKIP（目标已存在，需人工合并）: {old} -> {new}")
                 return
         except (
@@ -349,6 +379,7 @@ class MoveBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
             InterwikiRedirectPageError,
             IsNotRedirectPageError,
         ) as exc:
+            add(f"{link(old)} → {link(new)}：标题或重定向异常（{type(exc).__name__}）")
             pwb.warning(f"SKIP（标题或重定向异常）: {old} -> {new}: {exc}")
             return
         if pwb.config.simulate:
@@ -363,6 +394,10 @@ class MoveBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
                 TitleblacklistError,
             ) as exc:
                 self.counter["failed"] += 1
+                add(
+                    f"{link(old)} → {link(new)}：移动失败（{type(exc).__name__}）",
+                    BLOCKED,
+                )
                 pwb.error(f"移动失败: {old} -> {new}: {exc}")
                 return
         self.moved_sources.append(old)
@@ -381,6 +416,7 @@ class MoveBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
             prefix = classify_prefix(set(cats)) if cats is not None else None
             old = page.title()
             if prefix is None:
+                _report_prefix(old, title, cats)
                 pwb.warning(f"SKIP（en 分类未归位）: {old} (en:{title})")
                 continue
             self._do_move(page, f"{prefix}:{old}", "en 分类前缀归位")
@@ -393,6 +429,8 @@ def main() -> None:
     bot.run()
     if not bot.generator_completed:
         raise SystemExit(130)
+    if bot.counter["read"]:
+        maintenance.complete()
     if failed := bot.counter["failed"]:
         raise SystemExit(f"{failed} 项移动失败")
 
