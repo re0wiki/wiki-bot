@@ -1,10 +1,13 @@
 import logging
 import os
 import sys
-from contextlib import nullcontext
-from subprocess import run
+from contextlib import contextmanager
+from pathlib import Path
+from subprocess import CalledProcessError, run
+from tempfile import TemporaryDirectory
 
-from src.jobs.jobs import REPORT_PAGES, jobs
+from src.jobs import ERROR_FILE, IMAGE_CDN_CHALLENGE, INTERRUPTED
+from src.jobs.jobs import jobs
 from src.wiki_write import wiki_write_lock
 
 logger = logging.getLogger(__name__)
@@ -15,14 +18,18 @@ logger = logging.getLogger(__name__)
 CHILD_ENV = os.environ | {"PYTHONIOENCODING": "utf-8"}
 
 
+def _job_name(cmd: list[str]) -> str | None:
+    return next((j.name for j in jobs if j.cmd == cmd), None)
+
+
 def build_cmd(job: list[str], simulate: bool = False) -> list[str]:
     """拼 pwb.py 命令行。
 
     解释器用 sys.executable 而非裸 "python"：后者从 PATH 解析，在 venv 未
     激活的 shell 里可能是没有项目依赖（opencc 等）的其他 Python 版本。
     """
-    report = any(j.cmd == job and j.name in REPORT_PAGES for j in jobs)
-    entry = "src/jobs/report_job.py" if report and not simulate else "pwb/pwb.py"
+    scheduled = not simulate and _job_name(job) is not None
+    entry = "src/jobs/report_job.py" if scheduled else "pwb/pwb.py"
     cmd = [sys.executable, entry, *job]
     if simulate:
         cmd.append("-simulate")
@@ -34,33 +41,63 @@ def build_cmd(job: list[str], simulate: bool = False) -> list[str]:
     return cmd
 
 
-def run_job(job: list[str], simulate=False, capture_output=False) -> str | None:
-    """跑一个任务。
+def _record_result(name: str, code: int | None, path: Path) -> None:
+    """报告故障不能吞掉原始退出码，也不能把成功的写入误判为需要重跑。"""
+    try:
+        from src.reports.errors import record
 
-    子进程非零退出时抛 CalledProcessError——不吞失败。吞掉的后果是循环模式
-    在 wiki 故障/凭据过期时以子进程启动速度空转锤站（叠加 429 惩罚）；
-    直接炸出来让人工介入修复。
-    """
+        detail = path.read_text(encoding="utf-8") if code and path.exists() else ""
+        record(name, code, detail)
+    except Exception, SystemExit:
+        logger.exception("更新 %s 的任务失败报告时出错", name)
+
+
+@contextmanager
+def _track_job(job: list[str], simulate: bool):
+    if simulate:
+        yield CHILD_ENV
+        return
+    # 从子进程预载到父进程更新失败报告，都与同一检出的其他写入互斥。
+    with wiki_write_lock():
+        name = _job_name(job)
+        if name is None:
+            yield CHILD_ENV
+            return
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "error"
+            try:
+                yield CHILD_ENV | {ERROR_FILE: str(path)}
+            except CalledProcessError as exc:
+                if exc.returncode not in INTERRUPTED and not (
+                    name == "image" and exc.returncode == IMAGE_CDN_CHALLENGE
+                ):
+                    _record_result(name, exc.returncode, path)
+                raise
+            except OSError:
+                _record_result(name, None, path)
+                raise
+            else:
+                _record_result(name, 0, path)
+
+
+def run_job(job: list[str], simulate=False, capture_output=False) -> str | None:
+    """非零退出抛 CalledProcessError，由调度器决定是否继续。"""
     cmd = build_cmd(job, simulate)
 
-    # Run the job.
-    # 不用 shell=True：它曾是裸 "python" 时代解释器解析错误的 workaround
-    # （2026-01 ade2716），sys.executable 绝对路径后动机已消；去掉可消除
-    # cmd.exe 二次解析引号的隐患。
-    logger.info("=" * 16 + "start" + "=" * 16)
-    logger.info(cmd)
-    try:
-        # 子进程可能预载旧修订，须从取数到最后一笔保存都与独立 LLM 写入互斥。
-        with nullcontext() if simulate else wiki_write_lock():
+    # 保持任务日志首尾命令一致；调度器自身的报告读写不计入子任务日志。
+    with _track_job(job, simulate) as env:
+        logger.info("=" * 16 + "start" + "=" * 16)
+        logger.info(cmd)
+        try:
             res = run(
                 cmd,
                 capture_output=capture_output,
-                env=CHILD_ENV,
+                env=env,
                 encoding="utf-8",
                 errors="replace",
                 check=True,
             )
-    finally:
-        logger.info(cmd)
-        logger.info("=" * 16 + "end" + "=" * 16)
+        finally:
+            logger.info(cmd)
+            logger.info("=" * 16 + "end" + "=" * 16)
     return res.stdout

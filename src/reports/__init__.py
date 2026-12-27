@@ -2,6 +2,7 @@
 
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from html import escape
 
 import pywikibot as pwb
@@ -12,6 +13,7 @@ from src.wiki_cli import BOT, check_zh_site
 ROOT = f"User:{BOT}/"
 # 多个独立扫描的结果以转置组合，不读改写其他任务的区块。
 PAGES = {
+    "errors": "任务失败",
     "transfer_sync": "搬运与页面对应",
     "move": "标题归一与归位",
     "interwiki": "跨语言链接",
@@ -62,9 +64,9 @@ def include(slug: str) -> str:
 def overview() -> str:
     lines = [
         "__NOEDITSECTION__",
-        "这里汇总[[User:IchiSanNi/jobs|维护任务]]最近一次完整检查的结果。请在来源页处理问题，不要直接修改报告。",
+        "这里汇总[[User:IchiSanNi/jobs|维护任务]]的失败记录和最近一次完整检查的结果。请在来源页处理问题，不要直接修改报告。",
         "",
-        "各项独立刷新，修复后会在下次检查时移除。仅内容变化才编辑；本页不是运行监控。",
+        "各项独立刷新。任务失败后，未完成的检查仍显示上次完整结果。仅内容变化才编辑；本页不是实时运行监控。",
     ]
     for slug, name in PAGES.items():
         lines.extend(["", f"== [[{ROOT}{slug}|{name}]] ==", include(slug)])
@@ -111,14 +113,20 @@ def canonical(text: str) -> str:
     return text.replace("\r\n", "\n").rstrip("\n")
 
 
-def publish(site, title: str, text: str, summary: str) -> bool:
+type ReportText = str | Callable[[str], str]
+
+
+def publish(site, title: str, text: ReportText, summary: str) -> bool:
     """仅操作固定的 bot 子页。保存前绑定已有修订，保存后用新 Page 独立回读。"""
     if not title.startswith(ROOT) or title[len(ROOT) :] not in TITLES:
         raise ValueError(f"不是受管报告页：{title}")
     check_zh_site(site, login=False)
     page = pwb.Page(site, title)
+    previous = page.text
     exists = page.exists()
-    if exists and canonical(page.text) == canonical(text):
+    if not isinstance(text, str):
+        text = text(previous)
+    if exists and canonical(previous) == canonical(text):
         return False
     if config.simulate:
         pwb.info(f"模拟：报告页 {title} 将更新（未写入）")
@@ -137,7 +145,7 @@ def publish(site, title: str, text: str, summary: str) -> bool:
     return True
 
 
-def update(site, slug: str, text: str) -> bool:
+def update(site, slug: str, text: ReportText) -> bool:
     return publish(site, ROOT + slug, text, f"机器人：更新{TITLES[slug]}报告")
 
 

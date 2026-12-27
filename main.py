@@ -4,7 +4,7 @@ import sys
 import time
 from subprocess import CalledProcessError
 
-from src.jobs import IMAGE_CDN_CHALLENGE
+from src.jobs import IMAGE_CDN_CHALLENGE, INTERRUPTED
 from src.jobs.jobs import Job, jobs
 from src.jobs.run_job import run_job
 
@@ -25,7 +25,7 @@ def gen_help(cmd: list[str]) -> str:
 parser = argparse.ArgumentParser(
     description=(
         "下方列出底层脚本参数。通过 main.py 正式执行任务会刷新对应的维护报告"
-        "（User:IchiSanNi/reports），模拟不发布报告。"
+        "（User:IchiSanNi/reports），模拟不发布报告。循环中任务失败后继续，点名执行时失败即停。"
     ),
     epilog="\n\n".join(
         f"{i} {job.name}\n{gen_help(job.cmd)}" for i, job in enumerate(jobs)
@@ -64,14 +64,21 @@ CYCLE_SLEEP = 3600
 
 
 def run_cycle(simulate: bool) -> None:
-    """仅正式常驻循环允许图片 CDN 验证页延至下一轮重新比对差量。"""
+    """每项只尝试一次，失败也走完本轮并按原间隔休眠。"""
     for job in jobs:
         try:
             run_job(job.cmd, simulate)
         except CalledProcessError as exc:
-            if simulate or job.name != "image" or exc.returncode != IMAGE_CDN_CHALLENGE:
-                raise
-            logger.warning("图片同步未完成：CDN 要求验证，继续其他任务，下一轮重新比对")
+            if exc.returncode in INTERRUPTED:
+                raise KeyboardInterrupt from exc
+            if job.name == "image" and exc.returncode == IMAGE_CDN_CHALLENGE:
+                logger.warning("图片同步未完成：CDN 要求验证，下一轮重新比对")
+            else:
+                logger.error(
+                    "任务 %s 失败（exit %s），继续本轮", job.name, exc.returncode
+                )
+        except OSError:
+            logger.exception("无法执行任务 %s，继续本轮", job.name)
 
 
 if __name__ == "__main__":
@@ -86,8 +93,7 @@ if __name__ == "__main__":
                 logger.info("本轮结束，休眠 %d 秒", CYCLE_SLEEP)
                 time.sleep(CYCLE_SLEEP)
     except CalledProcessError as e:
-        # 点名任务和常驻循环中的其他失败仍退出，避免故障期空转锤站。
-        logger.error("任务失败（exit %s），退出等待人工修复: %s", e.returncode, e.cmd)
+        logger.error("任务失败（exit %s），停止点名执行: %s", e.returncode, e.cmd)
         sys.exit(e.returncode or 1)
     except KeyboardInterrupt:
         sys.exit(130)

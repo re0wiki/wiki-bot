@@ -28,14 +28,14 @@
 
 ## Usage
 
-- `uv run python main.py -h` 查看任务。`uv run python main.py <任务名或编号>...` 按指定顺序执行；任务名稳定，编号随列表调整。
-- `uv run python main.py` 不指定任务时循环执行全部维护任务，包含正式写入。仅图片下载遇到 CDN 验证页且没有其他错误时，循环会记录未完成项、继续其他任务，下轮按两站差量补图。点名执行 `image` 遇到验证页仍非零退出。
+- `uv run python main.py -h` 查看任务。`uv run python main.py <任务名或编号>...` 按指定顺序执行，失败时非零退出，不再执行后面的任务。任务名稳定，编号随列表调整。
+- `uv run python main.py` 不指定任务时循环执行全部维护任务，包含正式写入。单个任务失败后继续其余任务，轮末照常休眠，下一轮再试。按 Ctrl+C 停止。
 - 仅对支持模拟的任务加 `-s`，例如 `uv run python main.py move fix:translation -s`。模拟模式下 `nekoquote` 整项跳过，不采集、不改语录状态、不翻译或部署，也不预览新增内容。
 - 所有 pywikibot 自带脚本也可直接用：`uv run python pwb/pwb.py <script> ...`，参见 [pywikibot/scripts at master · wikimedia/pywikibot](https://github.com/wikimedia/pywikibot/tree/master/scripts#readme)
 
 ## Status
 
-[维护报告](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/reports) 汇总各任务最近一次完整检查的遗留项，按来源页处理即可。已解决项在对应任务下次完整检查后移除。报告只在内容变化时更新，不是实时运行监控。任务说明见 [User:IchiSanNi/jobs](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/jobs)。
+[维护报告](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/reports) 顶部列出[执行失败的任务](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/errors)。通过 `main.py` 正式重跑成功后，该任务会从失败清单移除。下方各项保留最近一次完整检查的结果；检查中断不代表问题已解决。模拟不更新报告。任务说明见 [User:IchiSanNi/jobs](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/jobs)。
 
 ## For AI agents
 

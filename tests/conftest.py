@@ -7,8 +7,10 @@ pywikibot 需要找到 user-config.py：设置 PYWIKIBOT_DIR 指向仓库根目�
 import os
 import socket
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
+from requests.adapters import HTTPAdapter
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 os.environ.setdefault("PYWIKIBOT_DIR", str(REPO_ROOT))
@@ -16,8 +18,9 @@ os.environ.setdefault("PYWIKIBOT_DIR", str(REPO_ROOT))
 
 @pytest.fixture(autouse=True)
 def offline_connections(monkeypatch):
-    """测试进程的 DNS 和 TCP 只允许回环；本地 HTTP 重试测试不受影响。"""
+    """请求目标和实际连接都只允许回环；本机代理也不能代发外站请求。"""
     resolve, connect = socket.getaddrinfo, socket.socket.connect
+    send = HTTPAdapter.send
 
     def check(host):
         if host not in {"127.0.0.1", "::1"}:
@@ -32,9 +35,14 @@ def offline_connections(monkeypatch):
             check(address[0])
         return connect(sock, address)
 
+    def local_send(adapter, request, *args, **kwargs):
+        check(urlsplit(request.url).hostname)
+        return send(adapter, request, *args, **kwargs)
+
+    monkeypatch.setattr(HTTPAdapter, "send", local_send)
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
     monkeypatch.setattr(socket.socket, "connect", local_connect)
-    monkeypatch.setenv("NO_PROXY", "127.0.0.1,::1")
+    monkeypatch.setenv("NO_PROXY", "*")
 
 
 @pytest.fixture(scope="session", autouse=True)

@@ -116,6 +116,8 @@ def test_simulation_isolates_sync_and_preserves_next_run(
         raise KeyboardInterrupt
 
     monkeypatch.setattr(run_job, "run", launch)
+    results = []
+    monkeypatch.setattr("src.reports.errors.record", lambda *args: results.append(args))
     monkeypatch.setattr("time.sleep", stop_after_cycle)
     entry = str(auto.ROOT / "main.py")
     before = snapshot()
@@ -127,11 +129,13 @@ def test_simulation_isolates_sync_and_preserves_next_run(
     else:
         runpy.run_path(entry, run_name="__main__")
     assert commands == [["re0_nekoquote", "-simulate"]]
+    assert not results
     assert calls == [] and snapshot() == before
     assert data.exists() == (case != "bootstrap")
 
     monkeypatch.setattr(sys, "argv", [entry, "nekoquote"])
     runpy.run_path(entry, run_name="__main__")
+    assert results == [("nekoquote", 0, "")]
     assert calls == (
         [("200", None)] if case == "bootstrap" else [("100", None), "chain"]
     )
