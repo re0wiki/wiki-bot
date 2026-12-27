@@ -387,6 +387,34 @@ def test_job_failure_is_separate_from_scan_and_clears_per_job(monkeypatch, wiki)
     assert "（无）" in pages[quote]
 
 
+def test_image_cdn_challenge_stays_until_image_succeeds(monkeypatch, wiki):
+    site, pages, writes = wiki
+    monkeypatch.setattr(pwb, "Site", lambda *a, **kw: site)
+    target = "User:IchiSanNi/errors"
+    snapshot = "User:IchiSanNi/image_sync"
+    pages[snapshot] = "上次完整检查"
+    commands = {job.name: job.cmd for job in jobs}
+    monkeypatch.setattr(scheduler, "run", Mock(side_effect=CalledProcessError(75, [])))
+    for name in ("image", "image", "touch"):
+        with pytest.raises(CalledProcessError) as exc:
+            scheduler.run_job(commands[name])
+        assert exc.value.returncode == 75
+    assert [title for title, _ in writes] == [target, target]
+    assert pages[snapshot] == "上次完整检查"
+    assert (
+        "<code>image</code>：图片同步未完成：CDN 要求验证，下一轮重新比对"
+        in pages[target]
+    )
+    assert "<code>touch</code>：退出码 75" in pages[target]
+
+    monkeypatch.setattr(scheduler, "run", Mock(return_value=CompletedProcess([], 0)))
+    scheduler.run_job(commands["image"], simulate=True)
+    assert len(writes) == 2
+    scheduler.run_job(commands["image"])
+    assert "CDN" not in pages[target] and "image" not in pages[target]
+    assert "<code>touch</code>：退出码 75" in pages[target]
+
+
 def test_exit_only_failure_simulation_interruption_and_report_outage(
     monkeypatch, wiki, caplog
 ):
@@ -408,7 +436,7 @@ def test_exit_only_failure_simulation_interruption_and_report_outage(
     fail("move", -2)
     fail("move", 0xC000013A)
     fail("touch", 1, simulate=True)
-    fail("image", 75)
+    fail("image", 75, simulate=True)
     assert not writes
     release.assert_not_called()
     fail("touch", 75)

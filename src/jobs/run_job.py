@@ -6,7 +6,7 @@ from pathlib import Path
 from subprocess import CalledProcessError, run
 from tempfile import TemporaryDirectory
 
-from src.jobs import ERROR_FILE, IMAGE_CDN_CHALLENGE, INTERRUPTED
+from src.jobs import ERROR_FILE, INTERRUPTED
 from src.jobs.jobs import jobs
 from src.wiki_write import wiki_write_lock
 
@@ -68,9 +68,7 @@ def _track_job(job: list[str], simulate: bool):
             try:
                 yield CHILD_ENV | {ERROR_FILE: str(path)}
             except CalledProcessError as exc:
-                if exc.returncode not in INTERRUPTED and not (
-                    name == "image" and exc.returncode == IMAGE_CDN_CHALLENGE
-                ):
+                if exc.returncode not in INTERRUPTED:
                     _record_result(name, exc.returncode, path)
                 raise
             except OSError:

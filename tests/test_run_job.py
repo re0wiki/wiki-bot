@@ -104,11 +104,8 @@ def test_loop_continues_after_failure_but_named_jobs_and_interrupts_stop(
         assert exc.value.code == 130
         assert calls == ["re0_image", "touch"] * 2
         assert len(waits) == 2 and waits[0] == waits[1] > 0
-        if failed_job == "re0_image" and code == 75:
-            assert "未完成" in caplog.text and "ERROR" not in caplog.text
-        else:
-            assert failed_job.removeprefix("re0_") in caplog.text
-            assert f"exit {code}" in caplog.text and "ERROR" in caplog.text
+        assert failed_job.removeprefix("re0_") in caplog.text
+        assert f"exit {code}" in caplog.text and "ERROR" in caplog.text
     else:
         assert exc.value.code == code
         assert calls == (

@@ -1,6 +1,6 @@
 """任务与调度器之间的约定。"""
 
-# 仅图片下载遇 CDN 验证页且没有其他错误时，记作推迟而不是失败。
+# 仅图片下载遇 CDN 验证页且没有其他错误时，使用此码标明失败原因。
 IMAGE_CDN_CHALLENGE = 75
 
 # 脚本主动报告中断、POSIX SIGINT、Windows STATUS_CONTROL_C_EXIT。

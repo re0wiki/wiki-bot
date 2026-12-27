@@ -6,11 +6,16 @@ import requests
 
 import pywikibot as pwb
 from src import reports
+from src.jobs import IMAGE_CDN_CHALLENGE
 from src.jobs.jobs import jobs
 
+_CDN_STATUS = (
+    f"图片同步未完成：CDN 要求验证，下一轮重新比对，退出码 {IMAGE_CDN_CHALLENGE}"
+)
 _DETAIL = r"[A-Za-z][A-Za-z0-9]*|(?:FxTwitter )?HTTP [45][0-9]{2}"
 _ROW = re.compile(
-    rf"\* <code>([a-zA-Z0-9:_-]+)</code>：(启动失败|(?:(?:{_DETAIL})，)?退出码 -?[0-9]+)"
+    rf"\* <code>([a-zA-Z0-9:_-]+)</code>："
+    rf"(启动失败|{re.escape(_CDN_STATUS)}|(?:(?:{_DETAIL})，)?退出码 -?[0-9]+)"
 )
 
 
@@ -44,6 +49,8 @@ def render(previous: str, name: str, code: int | None, detail: str = "") -> str:
         rows.pop(name, None)
     elif code is None:
         rows[name] = "启动失败"
+    elif name == "image" and code == IMAGE_CDN_CHALLENGE:
+        rows[name] = _CDN_STATUS
     else:
         prefix = f"{detail}，" if re.fullmatch(_DETAIL, detail) else ""
         rows[name] = f"{prefix}退出码 {code}"

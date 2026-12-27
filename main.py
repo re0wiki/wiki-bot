@@ -4,7 +4,7 @@ import sys
 import time
 from subprocess import CalledProcessError
 
-from src.jobs import IMAGE_CDN_CHALLENGE, INTERRUPTED
+from src.jobs import INTERRUPTED
 from src.jobs.jobs import Job, jobs
 from src.jobs.run_job import run_job
 
@@ -71,12 +71,7 @@ def run_cycle(simulate: bool) -> None:
         except CalledProcessError as exc:
             if exc.returncode in INTERRUPTED:
                 raise KeyboardInterrupt from exc
-            if job.name == "image" and exc.returncode == IMAGE_CDN_CHALLENGE:
-                logger.warning("图片同步未完成：CDN 要求验证，下一轮重新比对")
-            else:
-                logger.error(
-                    "任务 %s 失败（exit %s），继续本轮", job.name, exc.returncode
-                )
+            logger.error("任务 %s 失败（exit %s），继续本轮", job.name, exc.returncode)
         except OSError:
             logger.exception("无法执行任务 %s，继续本轮", job.name)
 
