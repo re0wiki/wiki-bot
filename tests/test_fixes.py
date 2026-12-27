@@ -312,6 +312,28 @@ def test_isbn_fix_preserves_all_media_filenames_and_normalizes_prose(monkeypatch
     assert out2 == out and n2 == 0
 
 
+def test_only_merge_adjacent_reference_lists_preserving_groups(monkeypatch):
+    grouped = '<references group="Note" />'
+    both = f"== Note ==\n{grouped}\n\n== References ==\n<references />"
+    want = f"== 注释 ==\n{grouped}\n<references />"
+    assert _run_replace_fix(monkeypatch, "heading", both)[0] == want
+    assert _run_replace_fix(monkeypatch, "heading", want) == (want, 0)
+    protected = both.replace("References", "注释")
+    for case in (
+        protected.replace(grouped, grouped + "\n另有正文"),
+        protected.replace('"Note"', '"other"'),
+        "<nowiki>\n" + protected + "\n</nowiki>",
+        "<!--as-is-->\n" + protected + "\n<!--/as-is-->",
+    ):
+        assert _run_replace_fix(monkeypatch, "heading", case)[0] == case
+
+
+def test_season_labels_follow_season_titles(monkeypatch):
+    src = "<tabber>Season 5=Season 5=正文</tabber>"
+    out = _run_replace_fix(monkeypatch, "gallery", src)[0]
+    assert out == "<tabber>第五季=Season 5=正文</tabber>"
+
+
 def test_gallery_inline_tabber_label_preserves_file_and_body(monkeypatch):
     text = (
         "<tabber>Anime=<gallery>Anime=1.png|Anime=1</gallery>\n|-|Arc 2=图注</tabber>"

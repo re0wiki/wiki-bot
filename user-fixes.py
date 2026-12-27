@@ -18,6 +18,7 @@ from src.jobs.starts import starts_base as generator_base
 from src.jobs.starts import starts_more as generator_more
 from src.media_protection import is_tabber_label_pos, overlaps_filename
 from src.translation_protection import LUA_JA_FIELD_EXCEPTION, in_structural_target
+from src.wiki_text import active_text
 
 # 伪命名空间登记前缀（唯一权威清单）：主空间文章页靠标题前缀分类，
 # Module:Init 按这些简体前缀自动分类（繁体前缀不入分类）。
@@ -253,7 +254,7 @@ user_fixes["anti-ve"] = {
 # 多语言堆积拆分的语言表：en 括注 → zh 参数后缀。
 # 与 Module:Infobox book 的 languages 表同集（两个事实源，改动需同步）。
 # 简写/笔写别名（JP/Japenese/Potuguese 均为 en 实测值）归并到对应语言；
-# 集合外的标注（PAL/English/Physical/CN 等区域或形态标注）非语言，整参数保守跳过。
+# 版本标注只认附在语言后的 Physical / Digital，不据地区或介质猜语言。
 CRAM_LANGS = {
     "Japanese": "ja",
     "JP": "ja",
@@ -274,40 +275,28 @@ CRAM_LANGS = {
     "Indonesian": "id",
 }
 CRAM_LINE = re.compile(
-    r"^\|[ \t]*(pages|date|isbn)_ja[ \t]*=[ \t]*(\S[^\n]*?)[ \t]*$", re.IGNORECASE
+    r"^\|[ \t]*(pages|date|isbn)_ja[ \t]*=[ \t]*(\S[^|]*?)[ \t]*$", re.IGNORECASE
 )
-CRAM_SEGMENT = re.compile(r"^(.*?)[ \t]*\(([^()]*)\)$")
+CRAM_SEGMENT = re.compile(r"([^<>|\r\n]+?)[ \t]*\(([^()/]+?)(?:/(Physical|Digital))?\)")
 
 
-def existing_cram_params(lines):
-    """模板内已存在的参数名（小写）。"""
-    existing = set()
-    for line in lines:
-        pm = re.match(r"^\|[ \t]*([a-z_]+)[ \t]*=", line, re.IGNORECASE)
-        if pm:
-            existing.add(pm.group(1).lower())
-    return existing
-
-
-def valid_cram_segments(parts, segs) -> bool:
-    """各段均有已知语言、含 Japanese 且归一后语言不重复。"""
-    if not segs or len(segs) != len(parts):
-        return False
-    if any(lang not in CRAM_LANGS for _, lang in segs):
-        return False
-    langs = {CRAM_LANGS[lang] for _, lang in segs}
-    return "ja" in langs and len(langs) == len(segs)
-
-
-def cram_segments(pm):
-    """从 CRAM_LINE 匹配提取可安全拆分的 (值, 语言) 段。"""
-    parts = re.split(r"<br\s*/?>", pm.group(2)) if pm else []
-    segs = [
-        (m2.group(1).strip(), m2.group(2).strip())
-        for s in parts
-        if (m2 := CRAM_SEGMENT.match(s.strip()))
-    ]
-    return segs if valid_cram_segments(parts, segs) else []
+def cram_segments(family, raw):
+    """只按明确的语种分组，保留每个语种内原有的顺序、分册与介质。"""
+    parts = re.split(r"<br[ \t]*/?>", raw, flags=re.IGNORECASE)
+    groups = {}
+    for part in parts:
+        m = CRAM_SEGMENT.fullmatch(part.strip())
+        if not m or not (lang := CRAM_LANGS.get(m[2].strip())):
+            return {}
+        value = m[1].strip()
+        if family == "date":
+            value = normalize_date_value(value)
+        if m[3]:
+            value += f" ({m[3]})"
+        groups.setdefault(lang, []).append(value)
+    if "ja" not in groups or (len(groups) == 1 and len(parts) > 1):
+        return {}
+    return groups
 
 
 def split_cram_line(line, existing):
@@ -315,19 +304,17 @@ def split_cram_line(line, existing):
     pm = CRAM_LINE.match(line)
     if pm is None:
         return [line], False
-    segs = cram_segments(pm)
-    if not segs:
-        return [line], False
     family = pm.group(1).lower()
+    groups = cram_segments(family, pm[2])
+    if not groups:
+        return [line], False
     existing.discard(f"{family}_ja")
     out = []
-    for value, lang in segs:
-        param = f"{family}_{CRAM_LANGS[lang]}"
+    for lang, values in groups.items():
+        param = f"{family}_{lang}"
         if param in existing:
             continue
-        if family == "date":
-            value = normalize_date_value(value)
-        out.append(f"| {param} = {value}")
+        out.append(f"| {param} = {'<br>'.join(values)}")
         existing.add(param)
     return out, True
 
@@ -338,7 +325,7 @@ def split_crammed_params(m: re.Match) -> str:
     保守判据（不满足即原样返回，留人工）：
     - 每段都带已知语言括注（排除 (Termination)/(BD)/(TV size) 等同形异义）；
     - 含 Japanese 段（拆分后基底参数 pages_ja 等的值来源）；
-    - 同语言不重复出现（分册等多段形态留人工）。
+    - 单语种多分册不动，多语种按原序汇总，不能按语种覆盖前一册。
     目标参数在模板内已存在时跳过该段（保留人工值，防重复行）。
     含嵌套模板的模板体不被作用域正则匹配（保守跳过）。
     """
@@ -348,8 +335,14 @@ def split_crammed_params(m: re.Match) -> str:
     # en 原名模板（新搬运页）本规则不匹配——template 任务先归一名，下轮收敛。
     if head[2:].split("|", 1)[0].strip().lower() != "infobox book":
         return m.group(0)
-    lines = body.split("\n") if body else []
-    existing = existing_cram_params(lines)
+    if active_text(m.string)[m.start() : m.end()] != m[0]:
+        return m[0]
+    # 按参数而非物理行切开；只有 <br> 两侧的换行可被分段消化。
+    lines = re.split(r"\n(?=\|)", body) if body else []
+    # 包括首行、同行和缩进参数；链接的显示文字不算参数。
+    from src.template_cleanup import _param_spans
+
+    existing = {name for name, _, _, _ in _param_spans(m[0])}
     out, changed = [], False
     for line in lines:
         split_lines, line_changed = split_cram_line(line, existing)
@@ -487,6 +480,9 @@ user_fixes["para"]["replacements"] = [
 
 
 # region gallery
+SEASONS = {f"Season {i}": f"第{n}季" for i, n in enumerate("一二三四五六七八九", 1)}
+
+
 class _TabberLabelSub(_FilenameProtectedSub):
     """只翻译活动 tabber 分栏名，不改文件名、图注或正文。"""
 
@@ -502,10 +498,7 @@ user_fixes["gallery"] = base | {
         (rf"(?:{o})(?=[ \t]*=)", _TabberLabelSub(n))
         for o, n in [
             ("Anime", "动画"),
-            ("Season 1", "第一季"),
-            ("Season 2", "第二季"),
-            ("Season 3", "第三季"),
-            ("Season 4", "第四季"),
+            *SEASONS.items(),
             ("Memory Snow OVA", "OVA1"),
             ("Bonds of Ice OVA", "OVA2"),
             ("Light Novels?", "小说"),
@@ -556,11 +549,15 @@ user_fixes["navbox"] = base | {
 
 
 # region heading
-# Note(s) 节（<references group="Note">）改名 注释；页面已有 注释 节时跳过——
-# 防双节并立（改名与 References 改名同趟完成，故顺序在其后），跳过的页面
-# 留 LLM/人工合并。\A 锚定的整页匹配只用于回读上下文，捕获组原样回吐，
-# 正文内容不被改写。
+# References 改名后只合并紧邻且各自仅有引用列表的两节，其他并存情况留人工。
 _NOTE_ABSENT = r"(?:(?!^== *注释 *==[ \t]*$)[\s\S])*"
+
+
+def _merge_reference_lists(m):
+    if active_text(m.string)[m.start() : m.end()] != m[0]:
+        return m[0]
+    return f"== 注释 ==\n{m[1]}\n{m[2]}"
+
 
 user_fixes["heading"] = base | {
     "generator": generator_more,
@@ -598,6 +595,13 @@ user_fixes["heading"] = base | {
         ]
     ]
     + [
+        (
+            (
+                r'(?m)^== *Notes? *==[ \t]*\n(<references +group="Note" */>)[ \t]*\n+'
+                r"== *注释 *==[ \t]*\n(<references */>)[ \t]*$"
+            ),
+            _merge_reference_lists,
+        ),
         (
             rf"(?ms)\A({_NOTE_ABSENT}?)^== *Notes? *==[ \t]*$(?={_NOTE_ABSENT}\Z)",
             r"\1== 注释 ==",

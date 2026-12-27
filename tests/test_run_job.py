@@ -1,4 +1,4 @@
-"""src/jobs/run_job.py 命令行拼装的纯函数测试（不触 wiki、不起子进程）。"""
+"""任务命令行、循环调度与写锁的离线测试。"""
 
 import runpy
 import sys
@@ -49,7 +49,7 @@ def test_interwiki_simulate_takes_precedence():
 
 
 def test_run_job_raises_on_failure(monkeypatch):
-    """子进程非零退出必须抛出——不吞失败（吞了循环模式会故障期空转锤站）。"""
+    """子进程非零退出必须抛出，由调用方决定是否继续。"""
 
     def fake_run(*args, **kwargs):
         raise CalledProcessError(1, ["x"])
@@ -65,12 +65,15 @@ def test_run_job_raises_on_failure(monkeypatch):
         ([], "re0_image", 75, True),
         (["image", "touch"], "re0_image", 75, False),
         (["image"], "re0_image", 75, False),
-        (["-s"], "re0_image", 75, False),
-        ([], "re0_image", 1, False),
-        ([], "touch", 75, False),
+        (["-s"], "re0_image", 1, True),
+        ([], "re0_image", 1, True),
+        ([], "touch", 75, True),
+        (["image", "touch"], "re0_image", 1, False),
+        (["image", "touch", "-s"], "re0_image", 1, False),
+        ([], "re0_image", 130, False),
     ],
 )
-def test_only_image_challenge_in_live_loop_can_defer(
+def test_loop_continues_after_failure_but_named_jobs_and_interrupts_stop(
     monkeypatch, caplog, args, failed_job, code, continues
 ):
     import src.jobs.jobs as schedule
@@ -101,13 +104,43 @@ def test_only_image_challenge_in_live_loop_can_defer(
         assert exc.value.code == 130
         assert calls == ["re0_image", "touch"] * 2
         assert len(waits) == 2 and waits[0] == waits[1] > 0
-        assert "未完成" in caplog.text
+        assert failed_job.removeprefix("re0_") in caplog.text
+        assert f"exit {code}" in caplog.text and "ERROR" in caplog.text
     else:
         assert exc.value.code == code
         assert calls == (
             ["re0_image"] if failed_job == "re0_image" else ["re0_image", "touch"]
         )
         assert waits == []
+
+
+def test_loop_survives_launch_error_and_all_jobs_failing(monkeypatch, caplog):
+    import src.jobs.jobs as schedule
+    import src.jobs.run_job as runner
+
+    calls = []
+
+    def run(cmd, simulate):
+        calls.append(cmd[0])
+        if cmd[0] == "re0_nekoquote":
+            raise OSError("cannot start")
+        raise CalledProcessError(1, cmd)
+
+    def stop(delay):
+        assert delay > 0
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(
+        schedule, "jobs", [j for j in jobs if j.name in {"nekoquote", "touch"}]
+    )
+    monkeypatch.setattr(runner, "run_job", run)
+    monkeypatch.setattr(time, "sleep", stop)
+    monkeypatch.setattr(sys, "argv", ["main.py"])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(REPO_ROOT / "main.py"), run_name="__main__")
+    assert exc.value.code == 130
+    assert calls == ["re0_nekoquote", "touch"]
+    assert "nekoquote" in caplog.text and "touch" in caplog.text
 
 
 @pytest.fixture
@@ -131,14 +164,23 @@ def writer_available(isolated_write_lock):
 def test_formal_job_excludes_writers_and_releases_on_error(
     monkeypatch, simulate, writer_available
 ):
+    from src.reports import errors
+
+    results = []
+
+    def record(name, code, detail):
+        results.append((name, code, writer_available()))
+
     def fail(*args, **kwargs):
         assert writer_available() is simulate
         raise CalledProcessError(17, args[0])
 
+    monkeypatch.setattr(errors, "record", record)
     monkeypatch.setattr(rj, "run", fail)
     with pytest.raises(CalledProcessError) as exc:
         rj.run_job(["re0_tab_sync"], simulate)
     assert exc.value.returncode == 17
+    assert results == ([] if simulate else [("tab-sync", 17, False)])
     assert writer_available()
 
 

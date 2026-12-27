@@ -53,6 +53,8 @@ p.save(summary="编辑摘要", bot=False, minor=False)  # 手动编辑
 
 报告归属与刷新条件见 `docs/pywikibot-scripts.md`。只授权用户子页时，不跑会改内容页的正式任务来刷新报告。先只读采集并审阅清单，正式写入独立持 `wiki_write_lock`，用 `src.reports` 的受管页接口；手工维护的 `jobs` 不参与自动覆盖。用 `query_pages` 回读各目标的 `ids|content`，核对父修订与正文，复跑相同报告不得增加修订。API 返回标题里下划线会变为空格，按原请求名取结果。
 
+离线复现任务故障要同时隔离子进程和父进程的报告写入。只替换 `subprocess.run` 不会拦截调度器对 `errors` 的更新；用内存站点或替换 `src.reports.errors.record`。本机 HTTP 代理也能转发外站请求，`tests/conftest.py` 在连接地址之外还检查 requests 目标；新起的解释器不继承 pytest 的拦截。
+
 总览是转置页，不能只检查自身源码。对线上 `User:IchiSanNi/reports` 用 `action=parse&page=…&prop=text|templates|categories|langlinks&formatversion=2`：核对实际转置的用户子页集合（含嵌套子页）、各区代表项，确认没有把单页的 `noinclude` 说明、真实分类或语言链接带入总览。新建时先子页后总览。
 
 检查换行时看 `parse.text` 的 HTML 结构，不能只看源码或去标签后的换行。普通段落间用空行，同组 `*` 列表项间用单换行；在单页和总览分别确认说明与分组标题不共用 `<p>`、列表未拆成多个 `<ul>`，以及 `</noinclude>`、`__NOEDITSECTION__` 附近没有多出的 `<p><br /></p>`。
@@ -151,7 +153,7 @@ Fandom 外部视频是 `mime=video/youtube` 的无扩展名伪文件页，文件
 - `re0_image.download_original()` 通过 `src/image_cdn.py` 的独立无头浏览器下载 `images.wikia.com` 原图，不用个人会话。保留 `format=original` 与 `cb=<文件修订时间戳>`，因为 pywikibot `FileInfo` 会剥掉查询串，缺 `cb` 可能拿到旧版。
 - `image -s` 跳过下载。只读复验用 en `FilePage` 和临时目录调用 `download_all()`，核对返回的成功项、推迟数和磁盘文件 SHA-1，不调用上传或视频导入。`Sleeping for 6.2 seconds` 可来自下载前的 25 倍本地读间隔，不凭此认定服务端限流。
 - 复验进度条和日志用 `uv run pytest tests/test_image.py -k image_progress`，覆盖终端和重定向。保留 `pywiki` 分级输出的处理器：用 `logging_redirect_tqdm` 合并它们会沿用首个处理器的级别上限，导致终端漏报警告和错误。
-- 下载遇 `403` 且 `CF-Mitigated: challenge` 时记录首个受阻标题、剩余数和 `CF-Ray`，停止本批后续下载。已校验的文件仍可上传，视频单独核对。仅当没有其他错误时返回 `src.jobs.IMAGE_CDN_CHALLENGE`，仅正式常驻循环继续，下一轮重算差量。普通 403、429、`Retry-After`、浏览器故障、校验或写入失败不能按验证页推迟。
+- 下载遇 `403` 且 `CF-Mitigated: challenge` 时记录首个受阻标题、剩余数和 `CF-Ray`，停止本批后续下载。已校验的文件仍可上传，视频单独核对。仅当没有其他错误时返回 `src.jobs.IMAGE_CDN_CHALLENGE`。`main.py` 将验证受阻记入 `errors`，保留 `image_sync` 的上次完整检查，下一轮重算差量。普通 403、429、`Retry-After`、浏览器故障、校验或写入失败不能按验证页推迟。
 - 保留 SHA-1 校验。CDN 可能剥掉 JPG 的 18 字节 JFIF APP0；按合法 JFIF 候选
   恢复后必须仍与 API 原始 SHA-1 完全一致才接受，未知候选继续失败，不放宽校验。
 - 上传用显式 `File:` 加裸名构造目标，保留文件名内的冒号。核实实际站点、文件空间及规范名，
@@ -204,7 +206,7 @@ Fandom 外部视频是 `mime=video/youtube` 的无扩展名伪文件页，文件
 
 检查 `/猫语` 的 `{{Q}}` 时，按 `Module:NekoQuote` 的任一参数子串匹配规则对比前后命中的条目，不能只比数量。完整译名更新后，其他参数可能仍是旧名片段，甚至命中别的角色。月表改动后按 **nekoquote-incremental** 回写。
 
-1. 在仓库根目录用 `terminal` 跑 `uv run python main.py move fix:translation -s`，将完整 stdout、stderr 合并保存为独占的 UTF-8 日志（先建日志目录，Bash 可用 `set -C` 禁止覆盖，再重定向 `> logs/dry.log 2>&1`；各阶段使用不同的新文件）。确认进程成功，独立检查移动清单、碰撞与跳过项。模拟移动不改变后续替换读到的标题。正式移动时才发现的页面保护、标题黑名单、源页消失或目标被占会逐项报错，其余独立移动仍可完成；批末非零退出，不会自动进入下一任务。
+1. 在仓库根目录用 `terminal` 跑 `uv run python main.py move fix:translation -s`，将完整 stdout、stderr 合并保存为独占的 UTF-8 日志（先建日志目录，Bash 可用 `set -C` 禁止覆盖，再重定向 `> logs/dry.log 2>&1`；各阶段使用不同的新文件）。确认进程成功，独立检查移动清单、碰撞与跳过项。模拟移动不改变后续替换读到的标题。正式移动时才发现的页面保护、标题黑名单、源页消失或目标被占会逐项报错，其余独立移动仍可完成；批末非零退出时，点名执行不会进入下一任务，常驻循环则会继续。
 2. 用 `uv run python src/tools/audit_translation_log.py logs/dry.log` 核对正文。只接受与本次意图一致的替换；逐项看 `by_target` 和实际 diff，复核 `kana_pages` 中的日文引文及纯汉字原文，需保护时按 AGENTS.md 处理后重新干跑。`partial_hunks` 列出段头范围大于可见行对的片段，回查上下文，不把日志当成完整页面。
 3. 正式执行须单独获准。执行后重跑同一模拟命令，用 `uv run python src/tools/audit_translation_log.py logs/dry.log --applied logs/apply.log --verify logs/after.log`。仅对干跑正文日志中出现过且已核实的移动源标题追加 `--move '旧标题' '新标题'`。对照相同版本的规则、逐页增删内容、保存回执和复跑范围；失败时先核实已写入的页面，不盲目重跑正式任务。
 4. 脚本只审每份日志中唯一的 `fix:translation` 任务，按当前规则回放可见行。`changed_pages` 是页面数，`line_pairs` 是差异行对，`replacements` 是逐次实际改写（同一行可多次，分阶段规则分别计）；不要从摘要去重后的词对数推算次数。干跑可含模拟保存回执，但模拟标记、保存页和写计数必须对账；正式日志不接受模拟标记。中断即使有成功尾行仍判失败。不等长差异按页核销；可见的 `jt`/`jq` 赋值（含行内、转义和长括号）未完整闭合等跨行保护无法可靠回放时列入 `manual_review`，命令非零退出且不输出通过报告，须复核完整上下文。同页多次交互预览造成的重叠差异段不能确定最终稿，须重新取得一份完整且无歧义的干跑日志，不手删旧段。标题移动另查复跑零剩余，并回读新标题、重定向和需保护的引文。

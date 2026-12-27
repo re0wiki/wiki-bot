@@ -1215,7 +1215,7 @@ def main() -> None:
     if failed:
         raise RuntimeError(f"{failed} 项图片/视频同步失败")
     if deferred:
-        # 仅在上传回读和视频核对也没有其他失败时，才可让常驻调度继续。
+        # 仅在上传回读和视频核对也没有其他失败时，才记作推迟。
         raise SystemExit(IMAGE_CDN_CHALLENGE)
 
 

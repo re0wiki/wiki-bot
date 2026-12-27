@@ -11,7 +11,7 @@ version: 1.1.0
 ## 不变量
 
 - `transferbot` 不负责挂 Tab。`tab-sync` 负责给新页挂 Tab、补模板条目和激活占位；遗留问题查 `User:IchiSanNi/tab_sync`。
-- `fix:para` 清理匹配的独立 previous/next 参数行，内联或嵌套等残留另核。
+- `fix:para` 只清理能确认完整边界的信息框直接 previous/next 参数（包括同行参数），不能确定归属或值范围的残留另核。
 - 系列拆分页按 en Part 结构一一对应。涉及 zh 原创例外时查 `docs/wiki-structure.md`，不机械合并。
 
 ## 审计工具：`src/tools/series_nav_audit.py`

@@ -3,8 +3,8 @@
 只处理主空间（ns0）非重定向页（分类成员中的文件/模板/分类页与重定向跳过；
 普通 ns0 由生成器分类范围与源码 en 链接准入，不要求固定 /图库 后缀）。
 从 en 导入的图库图注在比较前用真实 fix:translation 与 fix:misc 规则回放归一
-（并按下游顺序回放 HTML、isbn、specialpages 与重定向链接解析，不改变图库行结构），
-文件名、图库外源码与规则内保护（如 <!--as-is-->）均不改，避免与后续整理任务互改。
+（并按下游顺序回放 HTML、isbn、specialpages 与重定向链接解析，不改变图库行结构）。
+同步成功的 /图库 清除搬运页首的空白待办，保留带说明的人工待办与待整理分类。
 """
 
 import sys
@@ -222,6 +222,12 @@ class GalleryBot(pwb.bot.SingleSiteBot, pwb.bot.ExistingPageBot):
         zh_text = normalize_gallery_captions(
             zh_text, site=self.current_page.site, redirect_context=ctx
         )
+        if (
+            self.current_page.title().endswith("/图库")
+            and zh_text.startswith("{{Init}}\n{{To do}}\n")
+            and _gallery_spans(zh_text)
+        ):
+            zh_text = zh_text.replace("{{To do}}\n", "", 1)
 
         # Check if text changed.
         if zh_text == zh_raw_text:

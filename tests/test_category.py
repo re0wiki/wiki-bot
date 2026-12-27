@@ -123,6 +123,29 @@ def test_build_mapping_redirect_crosscheck_ok():
     assert conflicts == []
 
 
+def test_same_name_mapping_is_a_category_not_a_missing_redirect():
+    assert rc.build_mapping({"Elf": "[[en:Category:Elf]]"}) == (
+        {"Elf": "Elf"},
+        [],
+        [],
+        set(),
+    )
+
+
+def test_count_distinct_final_sources_not_claims():
+    a = {"title": "A", "categories": [{"title": "Category:New"}]}
+    pages = {"Old": a, "A": a, "B": {**a, "title": "B"}}
+    sources = {
+        f"页{i}": (f"[[en:{name}]]", set(), i)
+        for i, name in enumerate(["A", "Old", "A", "B"], 1)
+    }
+    unmapped, missing, synced = rc.sync_category_pages(
+        object(), sources, pages, {}, set(), set(), set(), set()
+    )
+    assert unmapped == {"New": 2} and not missing and not synced
+    assert "同名" in rc.build_report(unmapped, [], [], set(), {})
+
+
 def test_build_mapping_conflict():
     mapping, conflicts, _, conflicted = rc.build_mapping(
         {

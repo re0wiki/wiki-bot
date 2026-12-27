@@ -1,11 +1,14 @@
 """只读/正式任务共用的报告提交边界。"""
 
 import json
+import os
 from collections import Counter
+from subprocess import CalledProcessError, CompletedProcess
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import requests
 from repo_loader import load_module
 
 import pywikibot as pwb
@@ -13,6 +16,7 @@ from pywikibot import config, maintenance
 from pywikibot.cosmetic_changes import CANCEL, CosmeticChangesToolkit
 from pywikibot.site import BaseSite
 from src.jobs import report_job as runner
+from src.jobs import run_job as scheduler
 from src.jobs.jobs import jobs
 from src.jobs.run_job import build_cmd
 from src.reports import add, link, publish, render
@@ -28,9 +32,10 @@ def test_scheduled_reports_have_one_owner_and_only_full_jobs_publish():
         "cat_sync",
         "tab_sync",
         "transfer_sync",
+        "errors",
         "reports",
     }
-    for j in commands:
+    for j in jobs:
         assert build_cmd(j.cmd)[1] == "src/jobs/report_job.py"
         assert build_cmd(j.cmd, True)[1] == "pwb/pwb.py"
     for slug in reports.PAGES:
@@ -123,6 +128,7 @@ def test_fork_emits_structured_errors_only_during_capture(monkeypatch):
 
 @pytest.fixture
 def wiki(monkeypatch):
+    monkeypatch.setattr(pwb, "_sites", {})
     site = SimpleNamespace(
         code="zh",
         family=SimpleNamespace(name="re0"),
@@ -327,6 +333,142 @@ def test_job_exact_scope_and_failure_publication(monkeypatch, wiki):
     assert "目标已存在" in pages[target] and len(writes) == 1
 
 
+def test_job_failure_is_separate_from_scan_and_clears_per_job(monkeypatch, wiki):
+    from src.nekoquote.fxtwitter import TIMELINE_URL
+
+    site, pages, writes = wiki
+    monkeypatch.setattr(pwb, "Site", lambda *a, **kw: site)
+    target = "User:IchiSanNi/errors"
+    quote = "User:IchiSanNi/nekoquote"
+    pages[quote] = "上次完整检查"
+    commands = {job.name: job.cmd for job in jobs}
+    failing = {"re0_nekoquote", "touch"}
+
+    def script(argv):
+        if argv[0] == "touch":
+            assert not maintenance.active()
+            if "touch" in failing:
+                raise RuntimeError("私密 [[Category:错误]]")
+            return
+        if "re0_nekoquote" in failing:
+            response = requests.Response()
+            response.status_code = 500
+            response.url = TIMELINE_URL + "?cursor=私密"
+            response.raise_for_status()
+        maintenance.complete()
+
+    def launch(cmd, *, env, **kwargs):
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "environ", env.copy())
+            try:
+                runner.main(cmd[2:])
+            except (requests.HTTPError, RuntimeError) as exc:
+                raise CalledProcessError(1, cmd, stderr=str(exc)) from exc
+        return CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(runner, "run_script", script)
+    monkeypatch.setattr(scheduler, "run", launch)
+    for name in ("nekoquote", "nekoquote", "touch"):
+        with pytest.raises(CalledProcessError) as exc:
+            scheduler.run_job(commands[name])
+        assert exc.value.returncode == 1
+    assert pages[quote] == "上次完整检查"
+    assert [title for title, _ in writes] == [target, target]
+    text = pages[target]
+    assert "nekoquote" in text and "FxTwitter" in text and "HTTP 500" in text
+    assert "touch" in text and "RuntimeError" in text and "退出码 1" in text
+    assert all(x not in text for x in ("私密", "https://", "[[Category:", "Traceback"))
+
+    failing.clear()
+    scheduler.run_job(commands["touch"])
+    assert "touch" not in pages[target] and "HTTP 500" in pages[target]
+    scheduler.run_job(commands["nekoquote"])
+    assert "（无）" in pages[target] and "nekoquote" not in pages[target]
+    assert "（无）" in pages[quote]
+
+
+def test_image_cdn_challenge_stays_until_image_succeeds(monkeypatch, wiki):
+    site, pages, writes = wiki
+    monkeypatch.setattr(pwb, "Site", lambda *a, **kw: site)
+    target = "User:IchiSanNi/errors"
+    snapshot = "User:IchiSanNi/image_sync"
+    pages[snapshot] = "上次完整检查"
+    commands = {job.name: job.cmd for job in jobs}
+    monkeypatch.setattr(scheduler, "run", Mock(side_effect=CalledProcessError(75, [])))
+    for name in ("image", "image", "touch"):
+        with pytest.raises(CalledProcessError) as exc:
+            scheduler.run_job(commands[name])
+        assert exc.value.returncode == 75
+    assert [title for title, _ in writes] == [target, target]
+    assert pages[snapshot] == "上次完整检查"
+    assert (
+        "<code>image</code>：图片同步未完成：CDN 要求验证，下一轮重新比对"
+        in pages[target]
+    )
+    assert "<code>touch</code>：退出码 75" in pages[target]
+
+    monkeypatch.setattr(scheduler, "run", Mock(return_value=CompletedProcess([], 0)))
+    scheduler.run_job(commands["image"], simulate=True)
+    assert len(writes) == 2
+    scheduler.run_job(commands["image"])
+    assert "CDN" not in pages[target] and "image" not in pages[target]
+    assert "<code>touch</code>：退出码 75" in pages[target]
+
+
+def test_exit_only_failure_simulation_interruption_and_report_outage(
+    monkeypatch, wiki, caplog
+):
+    site, pages, writes = wiki
+    monkeypatch.setattr(pwb, "Site", lambda *a, **kw: site)
+    target = "User:IchiSanNi/errors"
+    commands = {job.name: job.cmd for job in jobs}
+
+    def fail(name, code, simulate=False):
+        error = CalledProcessError(code, ["私密参数"], stderr="私密日志")
+        monkeypatch.setattr(scheduler, "run", Mock(side_effect=error))
+        with pytest.raises(CalledProcessError) as exc:
+            scheduler.run_job(commands[name], simulate)
+        assert exc.value is error
+
+    release = Mock()
+    monkeypatch.setattr(pwb, "stopme", release)
+    fail("move", 130)
+    fail("move", -2)
+    fail("move", 0xC000013A)
+    fail("touch", 1, simulate=True)
+    fail("image", 75, simulate=True)
+    assert not writes
+    release.assert_not_called()
+    fail("touch", 75)
+    release.assert_called_once()
+    assert "touch" in pages[target] and "退出码 75" in pages[target]
+    assert "私密" not in pages[target]
+    monkeypatch.setattr(scheduler, "run", Mock(return_value=CompletedProcess([], 0)))
+    scheduler.run_job(commands["touch"], simulate=True)
+    assert len(writes) == 1
+    monkeypatch.setattr(pwb, "Site", Mock(side_effect=ConnectionError("unavailable")))
+    fail("move", 9)
+    assert "报告" in caplog.text and "move" in caplog.text
+    assert len(writes) == 1
+    assert release.call_count == 2
+
+
+def test_launch_error_and_unrecognized_existing_failure(monkeypatch, wiki, caplog):
+    site, pages, writes = wiki
+    monkeypatch.setattr(pwb, "Site", lambda *a, **kw: site)
+    target = "User:IchiSanNi/errors"
+    cmd = next(job.cmd for job in jobs if job.name == "fix:translation")
+    monkeypatch.setattr(scheduler, "run", Mock(side_effect=OSError("私密路径")))
+    with pytest.raises(OSError, match="私密路径"):
+        scheduler.run_job(cmd)
+    assert "fix:translation" in pages[target] and "启动失败" in pages[target]
+    assert "私密" not in pages[target]
+    pages[target] += "\n* [[Category:不应转发]]"
+    monkeypatch.setattr(scheduler, "run", Mock(return_value=CompletedProcess([], 0)))
+    scheduler.run_job(cmd)
+    assert len(writes) == 1 and "无法识别任务失败记录" in caplog.text
+
+
 def test_quote_snapshot_only_lists_current_blockers_not_text_or_history(tmp_path):
     from src.nekoquote import build, report
 
@@ -375,7 +517,8 @@ def test_quote_snapshot_only_lists_current_blockers_not_text_or_history(tmp_path
         ("heading", "== Notes ==\n内容", None),
         ("heading", "<!--as-is-->\n== Note ==\n<!--/as-is-->\n== 注释 ==", None),
         ("heading", "<nowiki>\n== Notes ==\n</nowiki>\n== 注释 ==", None),
-        ("para", "{{Infobox character|age=A|name_ja_romaji=X}}", "name_ja_romaji"),
+        ("para", "{{Infobox character|age=A|name_ja_romaji=X}}", None),
+        ("para", "{{Infobox character|name_ja_romaji=A\nB}}", "name_ja_romaji"),
         ("para", "{{Infobox character\n|name_ja_romaji=X\n}}", None),
         ("para", "{{Infobox anime|name_ja_romaji=X}}", None),
         ("para", "{{Infobox book\n|date_ja=A (Japanese)<br>B (English)\n}}", None),

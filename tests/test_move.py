@@ -76,6 +76,30 @@ def test_ln_volume():
     assert mv.resolve_move("Re:Zero Light Novel Volume 46") == ("小说:46卷", None)
 
 
+def test_season_title_not_bd_or_episode():
+    for title in ("Season 5", "动画:Season 5"):
+        assert mv.resolve_move(title) == ("动画:第五季", None)
+    for title in ("Season 5 BD", "Season 5 Episode 1", "游戏:Season 5", "Season 0"):
+        assert mv.resolve_move(title) == (None, None)
+
+
+def test_prefix_treats_source_punctuation_as_title_not_prefix_or_subpage():
+    bot = SimpleNamespace(pending=[])
+    for title, source in [
+        ("Re:Zero Anecdotes", "Re:Zero Anecdotes"),
+        ("A: ~B~", "A: ~B~"),
+        ("A / B", "A / B"),
+        ("Pooka/Game Canon", "Pooka/Game Canon"),
+        ("小说:A / B", "A / B"),
+        ("小说:A", "小说:A"),
+        ("Re:从零开始的异世界生活", "Re:Zero"),
+    ]:
+        page = SimpleNamespace(text=f"[[en:{source}]]", namespace=lambda: 0)
+        mv.MoveBot._queue_prefix_candidate(bot, page, title)
+    assert [name for _, name in bot.pending] == ["Re:Zero Anecdotes", "A: ~B~", "A / B"]
+    assert mv.classify_prefix({"Side Story", "Short Story", "Browse"}) == "小说"
+
+
 def test_tanpenshuu_volume_synopsis_subpage():
     """系列题名规则与子页后缀规则组合生效。"""
     assert mv.resolve_move("Re:Zero Tanpenshuu Volume 14/Synopsis") == (
