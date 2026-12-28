@@ -1,6 +1,6 @@
-"""语录管线 LLM 客户端（默认 Kimi K3.1 Pro，配置在 secrets.json 的 llm 字段）。
+"""语录管线 OpenAI Chat Completions 客户端。
 
-- 429/5xx 指数退避（尊重 Retry-After）；reasoning 模型 max_tokens 恒 32768
+- 临时限流和网关错误指数退避（尊重 Retry-After），额度耗尽停止
 - finish_reason 只接纳 stop 且 content 非空（不回退 reasoning_content）；
   length/content_filter 单独抛错且不返回部分内容
 - 共享 HTTP 预算（RequestBudget）在实际 requests.post 前扣减，超限在出网前拦截；
@@ -13,11 +13,14 @@ import hashlib
 import json
 import re
 import time
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
 import requests
 
+PROVIDER = "openai"
+ENDPOINT = "https://api.openai.com/v1/chat/completions"
 KEYS_FILE = Path(__file__).parents[2] / "secrets.json"
 LOG_FILE = Path(__file__).parents[2] / "logs" / "nekoquote_llm.jsonl"
 
@@ -100,21 +103,46 @@ SYSTEM_PROMPT = """你是 Re:Zero（Re:从零开始的异世界生活）的日�
 - 只输出译文本身：不要原文、不要解释、不要注音、不要引号包裹"""
 
 
-def get_config(provider="kimi"):
-    """返回 (base_url, api_key, model)，读 secrets.json 的 llm 字段。"""
-    cfg = (
-        json.loads(KEYS_FILE.read_text(encoding="utf-8"))
-        .get("llm", {})
-        .get(provider, {})
-        if KEYS_FILE.exists()
-        else {}
-    )
-    base_url = cfg.get("base_url", "").rstrip("/")
-    key = cfg.get("api_key")
-    model = cfg.get("model")
-    if not (key and model):
-        raise FileNotFoundError(f"无 LLM 配置（{KEYS_FILE} 的 llm.{provider} 字段）")
-    return base_url, key, model
+@dataclass(frozen=True)
+class OpenAIConfig:
+    api_key: str = field(repr=False)
+    model: str
+    reasoning_effort: str
+
+    def authorize(self, request):
+        # 显式 auth 阻止 requests 用全局 .netrc 覆盖项目密钥。
+        request.headers["Authorization"] = f"Bearer {self.api_key}"
+        return request
+
+
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("重复的 JSON 字段")
+    return obj
+
+
+def get_config() -> OpenAIConfig:
+    """仅用本项目密钥；整轮请求与署名共享同一份配置。"""
+    try:
+        settings = json.loads(
+            KEYS_FILE.read_text(encoding="utf-8"), object_pairs_hook=_unique_object
+        )
+        config = settings["llm"][PROVIDER]
+    except KeyError, FileNotFoundError:
+        raise FileNotFoundError("未配置 secrets.json 的 llm.openai") from None
+    except ValueError, TypeError:
+        raise ValueError("secrets.json 的 llm.openai 配置无效") from None
+    if (
+        not isinstance(config, dict)
+        or set(config) != {"api_key", "model", "reasoning_effort"}
+        or not all(
+            isinstance(v, str) and re.fullmatch(r"[!-~]+", v) for v in config.values()
+        )
+        or config["reasoning_effort"] not in ("low", "medium", "high", "xhigh", "max")
+    ):
+        raise ValueError("请检查 llm.openai 的 api_key、model 和 reasoning_effort")
+    return OpenAIConfig(**config)
 
 
 def _log_event(event):
@@ -128,57 +156,52 @@ def _log_event(event):
         print(f"  LLM 诊断日志写入失败: {e}", flush=True)
 
 
-def _log_http_response(resp, context):
-    """记录状态、关联 ID、用量与错误摘要，不记录正文内容。"""
-    headers = getattr(resp, "headers", {})
+def _response_data(resp, api_key):
+    try:
+        data = resp.json(object_pairs_hook=_unique_object)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict) or api_key in json.dumps(data, ensure_ascii=False):
+        return {}
+    return data
+
+
+def _log_http_response(resp, data, context, api_key):
+    """只记用量和诊断字段，不记正文或服务端错误详情。"""
+
+    def header(name):
+        value = getattr(resp, "headers", {}).get(name)
+        return value if isinstance(value, str) and api_key not in value else None
+
     event = {
         **context,
         "event": "http_response",
         "status": resp.status_code,
-        "request_id": headers.get("x-request-id") or headers.get("request-id"),
-        "retry_after": headers.get("Retry-After"),
-        "cf_ray": headers.get("cf-ray"),
-        "server": headers.get("server"),
+        "request_id": header("x-request-id") or header("request-id"),
+        "retry_after": header("Retry-After"),
+        "cf_ray": header("cf-ray"),
+        "server": header("server"),
     }
     if resp.status_code == 200:
         try:
-            data = resp.json()
             choice = data["choices"][0]
             message = choice["message"]
-        except (KeyError, IndexError, TypeError, ValueError) as e:
-            event["parse_error"] = f"{type(e).__name__}: {e}"
-        else:
             event.update(
                 response_id=data.get("id"),
                 finish_reason=choice.get("finish_reason"),
                 usage=data.get("usage"),
                 content_chars=len(message.get("content") or ""),
-                reasoning_chars=len(message.get("reasoning_content") or ""),
             )
+        except (KeyError, IndexError, TypeError, AttributeError) as e:
+            event["parse_error"] = type(e).__name__
     else:
-        # 错误响应可能回显请求正文，记录规模而非原文。
-        event["error_chars"] = len(getattr(resp, "text", "") or "")
+        event["error_chars"] = len(resp.text)
     _log_event(event)
     return event
 
 
-def chat(
-    user_text,
-    system=SYSTEM_PROMPT,
-    max_tokens=4000,
-    max_attempts=6,
-    provider="kimi",
-    timeout=120,
-    budget=None,
-):
-    """带退避的 chat 调用；返回 content。失败到最后抛异常。"""
-    return _chat_openai(
-        user_text, system, max_tokens, max_attempts, provider, timeout, budget=budget
-    )
-
-
 class LengthError(RuntimeError):
-    """模型输出被 max_tokens 截断；即使已有部分 content 也不能当成功译文。"""
+    """模型输出被 max_completion_tokens 截断；即使已有部分 content 也不能当成功译文。"""
 
 
 class ContentFilterError(RuntimeError):
@@ -210,105 +233,124 @@ class RequestBudget:
         self.used += 1
 
 
-def _response_content(resp):
-    data = resp.json()
-    choice = data["choices"][0]
-    msg = choice["message"]
-    raw = msg.get("content") if isinstance(msg, dict) else None
-    # 只接纳明确契约的最终正文字段 content；reasoning_content 是推理过程，不作译文
-    content = raw.strip() if isinstance(raw, str) else ""
-    return data, choice, content
-
-
-def _handle_response(resp, attempt, max_attempts, tokens, delay):
-    if resp.status_code == 200:
-        _, choice, content = _response_content(resp)
-        finish = choice.get("finish_reason")
-        if finish == "length":
-            raise LengthError(f"finish_reason=length（max_tokens={tokens}）")
-        if finish == "content_filter":
-            raise ContentFilterError(
-                f"content_filter（finish_reason=content_filter，max_tokens={tokens}）"
-            )
-        if finish != "stop":
-            raise RuntimeError(
-                f"非 stop 的 finish_reason={finish!r}，不接纳响应（max_tokens={tokens}）"
-            )
-        if not content:
-            raise RuntimeError(f"空 content（finish_reason=stop，max_tokens={tokens}）")
-        return "success", content
-    body = (getattr(resp, "text", "") or "").lower()
-    if "content_filter" in body or "content_policy" in body:
-        raise ContentFilterError(f"content_filter（HTTP {resp.status_code}）")
-    if resp.status_code in (429, 500, 502, 503, 504):
-        headers = getattr(resp, "headers", {}) or {}
-        retry_after = headers.get("Retry-After")
-        try:
-            wait = float(retry_after) if retry_after else delay
-        except ValueError:
-            wait = delay
-        if attempt == max_attempts:
-            raise RuntimeError(f"HTTP {resp.status_code} 重试耗尽")
-        print(
-            f"  [重试 {attempt}/{max_attempts}] HTTP {resp.status_code}，{wait:.0f}s 后重试"
+def _response_content(data, model):
+    if data.get("model") != model:
+        raise RuntimeError("OpenAI 响应模型缺失或与配置不符")
+    usage = data.get("usage")
+    if (
+        not isinstance(usage, dict)
+        or not all(
+            type(usage.get(k)) is int and usage[k] >= 0
+            for k in ("prompt_tokens", "completion_tokens", "total_tokens")
         )
-        return "retry", wait
-    raise RuntimeError(f"HTTP {resp.status_code}：请求被拒绝")
+        or usage["total_tokens"] != usage["prompt_tokens"] + usage["completion_tokens"]
+    ):
+        raise RuntimeError("OpenAI 响应用量无效")
+    choices = data.get("choices")
+    if (
+        not isinstance(choices, list)
+        or len(choices) != 1
+        or not isinstance(choices[0], dict)
+    ):
+        raise RuntimeError("OpenAI 响应 choices 无效")
+    choice = choices[0]
+    finish = choice.get("finish_reason")
+    message = choice.get("message")
+    if finish == "content_filter" or (
+        isinstance(message, dict) and message.get("refusal")
+    ):
+        raise ContentFilterError("content_filter：模型拒绝翻译")
+    if finish == "length":
+        raise LengthError("finish_reason=length")
+    if finish != "stop" or not isinstance(message, dict) or message.get("tool_calls"):
+        raise RuntimeError("OpenAI 未正常完成文本翻译")
+    raw = message.get("content")
+    if not isinstance(raw, str) or not raw.strip():
+        raise RuntimeError("空 content（finish_reason=stop）")
+    return raw.strip()
 
 
-def _chat_openai(
-    user_text, system, max_tokens, max_attempts, provider, timeout=120, budget=None
+def _retry_wait(resp, data, delay):
+    error = data.get("error")
+    if not isinstance(error, dict):
+        error = {}
+    code = error.get("code") or error.get("type")
+    if code in ("content_filter", "content_policy_violation"):
+        raise ContentFilterError("content_filter：请求被拒绝")
+    if code in (
+        "credit_balance_exhausted",
+        "insufficient_quota",
+        "billing_hard_limit_reached",
+        "organization_usage_limit_exceeded",
+        "organization_spend_limit_exceeded",
+        "project_spend_limit_exceeded",
+        "api_key_spend_limit_exceeded",
+    ):
+        raise RuntimeError(f"OpenAI 额度不足：{code}")
+    if resp.status_code == 429 and code != "rate_limit_exceeded":
+        raise RuntimeError("HTTP 429：请检查 OpenAI 用量和限额")
+    if resp.status_code not in (429, 500, 502, 503, 504):
+        raise RuntimeError(f"HTTP {resp.status_code}：请求被拒绝")
+    try:
+        return float(resp.headers.get("Retry-After", delay))
+    except TypeError, ValueError:
+        return delay
+
+
+def chat(
+    user_text,
+    system=SYSTEM_PROMPT,
+    max_tokens=32768,
+    max_attempts=6,
+    *,
+    config: OpenAIConfig | None = None,
+    timeout=1800,
+    budget=None,
 ):
-    base_url, key, model = get_config(provider)
-    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-    # 不伪装第三方客户端 UA，保留 requests 真实客户端标识
+    config = config or get_config()
     payload = {
-        "model": model,
+        "model": config.model,
         "messages": [
-            {"role": "system", "content": system},
+            {"role": "developer", "content": system},
             {"role": "user", "content": user_text},
         ],
-        "max_tokens": max_tokens,
+        "max_completion_tokens": max_tokens,
+        "reasoning_effort": config.reasoning_effort,
+        "store": False,
     }
-    if provider == "kimi":
-        # K3.1 Pro 是 reasoning 模型，推理量随任务不随上限；API 按实际生成计费，
-        # 低上限烧穿 = 推理费白付 + 重试再付——恒用最高档一次到位（32768 上限本身防失控）。
-        payload["max_tokens"] = 32768
-        timeout = max(timeout, 1800)  # 长生成期间无字节流，读超时须覆盖
+    payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    context = {
+        "provider": PROVIDER,
+        "model": config.model,
+        "reasoning_effort": config.reasoning_effort,
+        "max_attempts": max_attempts,
+    }
     delay = 5.0
-    attempt = 0
-    while attempt < max_attempts:
+    for attempt in range(1, max_attempts + 1):
         if budget is not None:
             budget.consume()
-        attempt += 1
-        context = {
-            "provider": provider,
-            "model": model,
-            "attempt": attempt,
-            "max_attempts": max_attempts,
-        }
-        payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        context["attempt"] = attempt
         _log_event(
             {
                 **context,
                 "event": "request_start",
                 "user_chars": len(user_text),
                 "system_chars": len(system),
-                "max_tokens": payload["max_tokens"],
+                "max_completion_tokens": max_tokens,
                 "timeout": timeout,
                 "payload_sha256": hashlib.sha256(payload_json.encode()).hexdigest(),
             }
         )
         print(
-            f"  [请求 {attempt}/{max_attempts}] {provider}/{model}，"
-            f"输入 {len(user_text)} 字",
+            f"  [请求 {attempt}/{max_attempts}] {PROVIDER}/{config.model}，输入 {len(user_text)} 字",
             flush=True,
         )
         started = time.perf_counter()
         try:
             resp = requests.post(
-                f"{base_url}/chat/completions",
-                headers=headers,
+                ENDPOINT,
+                auth=config.authorize,
+                headers={"Content-Type": "application/json"},
                 json=payload,
                 timeout=timeout,
                 allow_redirects=False,
@@ -320,38 +362,32 @@ def _chat_openai(
                     "event": "network_error",
                     "elapsed_s": round(time.perf_counter() - started, 3),
                     "error_type": type(e).__name__,
-                    "error": str(e),
                 }
             )
-            if attempt == max_attempts:
-                raise
-            print(
-                f"  [重试 {attempt}/{max_attempts}] 网络错误: {e}，{delay:.0f}s 后重试"
-            )
-            time.sleep(delay)
-            delay *= 2
-            continue
+            raise RuntimeError(
+                f"OpenAI 网络错误 {type(e).__name__}，请求结果未知"
+            ) from None
         elapsed = time.perf_counter() - started
+        data = _response_data(resp, config.api_key)
         response_event = _log_http_response(
-            resp, {**context, "elapsed_s": round(elapsed, 3)}
+            resp, data, {**context, "elapsed_s": round(elapsed, 3)}, config.api_key
         )
         print(
             f"  [响应 {attempt}/{max_attempts}] HTTP {resp.status_code}，"
             f"{elapsed:.1f}s，request_id={response_event['request_id']}",
             flush=True,
         )
-        action, result = _handle_response(
-            resp, attempt, max_attempts, payload["max_tokens"], delay
+        if resp.status_code == 200:
+            return _response_content(data, config.model)
+        wait = _retry_wait(resp, data, delay)
+        if attempt == max_attempts:
+            raise RuntimeError(f"HTTP {resp.status_code} 重试耗尽")
+        print(
+            f"  [重试 {attempt}/{max_attempts}] HTTP {resp.status_code}，{wait:.0f}s 后重试"
         )
-        if action == "success":
-            return result
-        time.sleep(result)
+        time.sleep(wait)
         delay *= 2
     raise AssertionError("unreachable")
-
-
-def translate_ja2zh(ja_text, provider="kimi"):
-    return chat(ja_text, provider=provider)
 
 
 def _main(argv=None) -> int:
@@ -370,7 +406,7 @@ def _main(argv=None) -> int:
     if not args.self_test:
         parser.print_help()
         return 0
-    out = translate_ja2zh("今週はメモリースノーです！  #rezeroneko")
+    out = chat("今週はメモリースノーです！  #rezeroneko")
     print("自检翻译:", out)
     return 0
 

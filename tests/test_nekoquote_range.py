@@ -23,6 +23,7 @@ from test_nekoquote_pull_wiki import SEP_TITLE, TID, make_world
 import pywikibot as pwb
 from src.nekoquote import bootstrap, build, chain, deploy, translate, verify_rt
 from src.nekoquote import state as nq_state
+from src.nekoquote.llm import OpenAIConfig
 from src.nekoquote.lua_table import field_value, parse_table
 from src.scripts import re0_nekoquote as auto
 
@@ -346,7 +347,7 @@ def _auto_instance(monkeypatch, tmp_path, fixed_now, src_val, marker):
     nq_state.write_json(auto.STATE, {"source": auto.SOURCE, "last_original_id": prev})
 
     def cfg(*a, **k):
-        return ("offline", None, "fixture")
+        return OpenAIConfig("test-key", "fixture", "low")
 
     def chat(prompt, *a, **kw):
         pairs = re.findall(r"(?m)^(\d+)\t([^\n]+)$", prompt)

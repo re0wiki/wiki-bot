@@ -22,6 +22,7 @@ from src.nekoquote import (
     pull_wiki,
     verify_rt,
 )
+from src.nekoquote.llm import OpenAIConfig
 from src.nekoquote.lua_table import field_value
 
 
@@ -57,7 +58,7 @@ def _offline_translate(monkeypatch, data: Path, text: str) -> None:
 
     monkeypatch.setattr(translate, "DATA", data)
     monkeypatch.setattr(
-        translate, "get_config", lambda provider: ("https://example.invalid", "k", "K3")
+        translate, "get_config", lambda: OpenAIConfig("test-key", "fixture", "low")
     )
 
     def fake_chat(prompt, **kwargs):
@@ -116,9 +117,10 @@ def test_r06_pull_keeps_untranslated_raw_in_queue_then_translates_and_deploys(
     assert "译乙" in wiki[OCT_TITLE] and "九月人工修订" in wiki[SEP_TITLE]
 
 
+@pytest.mark.parametrize("provider, label", [("kimi", "Kimi"), ("openai", "OpenAI")])
 @pytest.mark.parametrize("oct_has_base", [False, True])
 def test_r06_signed_backfill_before_pull_survives_in_lua_and_deploy(
-    monkeypatch, tmp_path, oct_has_base
+    monkeypatch, tmp_path, oct_has_base, provider, label
 ):
     data, harness, wiki = _setup_online_raw(
         monkeypatch,
@@ -129,7 +131,7 @@ def test_r06_signed_backfill_before_pull_survives_in_lua_and_deploy(
     )
     _write_json(
         data / "zh.json",
-        {TID2: {"zh": "译乙", "provider": "kimi", "model": "K3"}},
+        {TID2: {"zh": "译乙", "provider": provider, "model": "fixture"}},
     )
     build.main(data)
     assert "译乙" in (data / "lua/2026-10.lua").read_text(encoding="utf-8")
@@ -142,14 +144,14 @@ def test_r06_signed_backfill_before_pull_survives_in_lua_and_deploy(
     assert pull_wiki.main() == 0
     rec = json.loads((data / "zh.json").read_text(encoding="utf-8"))[TID2]
     assert rec["zh"] == "译乙" and "zh_deleted" not in rec
-    assert rec["provider"] == "kimi" and rec["model"] == "K3"
+    assert rec["provider"] == provider and rec["model"] == "fixture"
     assert TID2 not in build.base_status_ids(data)
     assert bootstrap.needed() is False
 
     lua_text = (data / "lua/2026-10.lua").read_text(encoding="utf-8")
     fields = _entry_by_tid(lua_text, TID2)
     assert field_value(fields, "t") == "译乙"
-    assert field_value(fields, "src").endswith(" · 译：Kimi K3")
+    assert field_value(fields, "src").endswith(f" · 译：{label} fixture")
     if oct_has_base:
         base_text = (data / "lua_base/2026-10.lua").read_text(encoding="utf-8")
         assert "十月基线人工修订" in base_text and TID2 not in base_text
@@ -159,7 +161,7 @@ def test_r06_signed_backfill_before_pull_survives_in_lua_and_deploy(
     assert verify_rt.main(data) == 0
     assert deploy.main() == 0
     assert harness.saved
-    assert "译乙" in wiki[OCT_TITLE] and " · 译：Kimi K3" in wiki[OCT_TITLE]
+    assert "译乙" in wiki[OCT_TITLE] and f" · 译：{label} fixture" in wiki[OCT_TITLE]
     if oct_has_base:
         assert "十月基线人工修订" in wiki[OCT_TITLE]
     assert pull_wiki.main() == 0

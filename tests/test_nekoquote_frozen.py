@@ -32,6 +32,7 @@ from src.nekoquote import (
     translate,
     verify_rt,
 )
+from src.nekoquote.llm import OpenAIConfig
 from src.nekoquote.lua_table import field_value, parse_table
 from src.scripts import re0_nekoquote as auto
 
@@ -127,7 +128,7 @@ def _instance(
     def get_config(*_a, **_k):
         if not x.online:
             raise FileNotFoundError("fixture offline")
-        return ("offline", None, "fixture")
+        return OpenAIConfig("test-key", "fixture", "low")
 
     by_text = {NAMES[t]: WORDS[t] for t in NAMES}
 
@@ -206,7 +207,7 @@ def _assert_recovered_clean(x):
     assert OCT_DOC in w and "NekoQuoteDoc" in w[OCT_DOC]
     row_a = _target_rows(w, A)
     assert len(row_a) == 1 and row_a[0].get("t") == WORDS[A]
-    assert "Kimi fixture" in row_a[0]["src"]
+    assert "OpenAI fixture" in row_a[0]["src"]
     assert _target_rows(w, B)[0].get("t") == WORDS[B]
 
 

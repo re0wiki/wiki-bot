@@ -1,4 +1,4 @@
-"""中文翻译：raw 推 ja→zh（Kimi K3.1 Pro，批量断点续跑）。
+"""中文翻译：raw 推 ja→zh（OpenAI API，批量断点续跑）。
 
 产物 zh.json：{tid: {"zh": 推文译文, "qzh": 提问推译文(如有),
 "provider": 翻译提供者, "model": 翻译模型}}。正文译文缺失署名元数据时构建报错。
@@ -13,6 +13,7 @@ import re
 import sys
 import time
 from collections import defaultdict
+from functools import partial
 from itertools import batched
 from pathlib import Path
 
@@ -20,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).parents[2]))
 from src.nekoquote import DATA, build
 from src.nekoquote.build import is_valid_tweet_month
 from src.nekoquote.llm import (
-    SYSTEM_PROMPT,
+    PROVIDER,
     BudgetExceededError,
     ContentFilterError,
     LengthError,
@@ -90,21 +91,21 @@ def parse_batch_output(out, items):
 
 
 def _split_and_solve(
-    items, prompt_prefix, label, budget, on_blocked, on_result, is_blocked=None
+    items, prompt_prefix, label, request, on_blocked, on_result, is_blocked=None
 ):
     half = len(items) // 2
     print(f"  {label}二分（{len(items)}→{half}+{len(items) - half}）", flush=True)
     left = _solve_batch(
-        items[:half], prompt_prefix, budget, on_blocked, on_result, is_blocked
+        items[:half], prompt_prefix, request, on_blocked, on_result, is_blocked
     )
     right = _solve_batch(
-        items[half:], prompt_prefix, budget, on_blocked, on_result, is_blocked
+        items[half:], prompt_prefix, request, on_blocked, on_result, is_blocked
     )
     return {**left, **right}
 
 
 def _isolate_filter(
-    items, prompt_prefix, budget, on_blocked, on_result, is_blocked=None
+    items, prompt_prefix, request, on_blocked, on_result, is_blocked=None
 ):
     """content_filter 二分隔离；单条触线记录并立即持久化，绝不重发其原文。"""
     if len(items) == 1:
@@ -113,7 +114,7 @@ def _isolate_filter(
             on_blocked(items[0][0], items[0][1])
         return {}
     return _split_and_solve(
-        items, prompt_prefix, "触线", budget, on_blocked, on_result, is_blocked
+        items, prompt_prefix, "触线", request, on_blocked, on_result, is_blocked
     )
 
 
@@ -130,7 +131,7 @@ def _filter_blocked(pending, is_blocked, on_blocked):
     return pending
 
 
-def _solve_batch(items, prompt_prefix, budget, on_blocked, on_result, is_blocked=None):
+def _solve_batch(items, prompt_prefix, request, on_blocked, on_result, is_blocked=None):
     if not items:
         return {}
     solved = {}
@@ -140,15 +141,7 @@ def _solve_batch(items, prompt_prefix, budget, on_blocked, on_result, is_blocked
         if not pending:
             break
         try:
-            # chat 内部已做 429/5xx/网络退避；实际 HTTP 发送经 llm 共享预算扣减
-            out = chat(
-                batch_prompt(pending, prompt_prefix),
-                system=SYSTEM_PROMPT,
-                max_tokens=32768,
-                timeout=1800,
-                provider="kimi",
-                budget=budget,
-            )
+            out = request(batch_prompt(pending, prompt_prefix))
             got = parse_batch_output(out, pending)
         except LengthError as e:
             if len(pending) == 1:
@@ -158,7 +151,7 @@ def _solve_batch(items, prompt_prefix, budget, on_blocked, on_result, is_blocked
                     pending,
                     prompt_prefix,
                     "截断",
-                    budget,
+                    request,
                     on_blocked,
                     on_result,
                     is_blocked,
@@ -173,16 +166,16 @@ def _solve_batch(items, prompt_prefix, budget, on_blocked, on_result, is_blocked
             ) from e
         except BudgetExceededError as e:
             raise SystemExit(f"LLM HTTP 请求预算耗尽：{e}") from e
-        except Exception as e:
-            if not isinstance(e, ContentFilterError) and "content_filter" not in str(e):
-                raise SystemExit(f"批次翻译请求失败（{len(pending)} 条）：{e}") from e
+        except ContentFilterError:
             solved.update(
                 _isolate_filter(
-                    pending, prompt_prefix, budget, on_blocked, on_result, is_blocked
+                    pending, prompt_prefix, request, on_blocked, on_result, is_blocked
                 )
             )
             pending = []
             break
+        except RuntimeError as e:
+            raise SystemExit(f"批次翻译请求失败（{len(pending)} 条）：{e}") from e
         by_key = {pending[i][0]: zh for i, zh in got.items() if zh}
         solved.update(by_key)
         if by_key and on_result is not None:
@@ -194,7 +187,14 @@ def _solve_batch(items, prompt_prefix, budget, on_blocked, on_result, is_blocked
 
 
 def run_batch(
-    items, prompt_prefix, budget=None, on_blocked=None, on_result=None, is_blocked=None
+    items,
+    prompt_prefix,
+    budget=None,
+    on_blocked=None,
+    on_result=None,
+    is_blocked=None,
+    *,
+    config=None,
 ):
     """items: [(key, text)]；返回 {key: zh}。
 
@@ -204,7 +204,10 @@ def run_batch(
     """
     if budget is None:
         budget = RequestBudget(max(20, 20 * max(1, len(items))))
-    return _solve_batch(items, prompt_prefix, budget, on_blocked, on_result, is_blocked)
+    request = partial(chat, config=config, budget=budget)
+    return _solve_batch(
+        items, prompt_prefix, request, on_blocked, on_result, is_blocked
+    )
 
 
 PROMPT_T = "把以下作者推文逐条翻译成简体中文（编号与推文一一对应，推内换行已折叠为空格，译文保持单条一段）。"
@@ -350,12 +353,12 @@ class _TranslationCache:
     def record_bodies(self, batch):
         for text, zh in batch.items():
             for tid in self.by_text[text]:
-                self._fill(tid, "zh", zh, "kimi", self.model)
+                self._fill(tid, "zh", zh, PROVIDER, self.model)
         write_json(self.zh_path, self.done)
 
     def record_questions(self, batch):
         for qid, zh in batch.items():
-            self._fill(qid, "qzh", zh, "kimi", self.model)
+            self._fill(qid, "qzh", zh, PROVIDER, self.model)
         write_json(self.zh_path, self.done)
 
     def _block(self, field, key, text, tids):
@@ -401,14 +404,14 @@ def isolated_fields(data, tweets, existing_ids):
 
 def _run_translation():
     try:
-        model = get_config("kimi")[2]
+        config = get_config()
     except FileNotFoundError as exc:
         print(f"跳过翻译：{exc}（新推将以日文上线，配置 key 后再次进入全链才补译）")
         return
     existing_ids = build.base_status_ids(DATA)
     tweets = json.loads((DATA / "tweets.json").read_text(encoding="utf-8"))
     by_text, questions = _collect_inputs(tweets, existing_ids)
-    cache = _TranslationCache(DATA, model, by_text)
+    cache = _TranslationCache(DATA, config.model, by_text)
     t0 = time.time()
     todo_texts = cache.pending_bodies()
     todo_qs = cache.pending_questions(questions)
@@ -424,6 +427,7 @@ def _run_translation():
             [(t, t) for t in b],
             PROMPT_T,
             budget=budget,
+            config=config,
             on_blocked=cache.block_body,
             on_result=cache.record_bodies,
             is_blocked=lambda text: ("zh", text) in cache.blocked_keys,
@@ -438,6 +442,7 @@ def _run_translation():
             [(qid, text) for qid, text in b if text not in cache.blocked_questions],
             PROMPT_Q,
             budget=budget,
+            config=config,
             on_blocked=cache.block_question,
             on_result=cache.record_questions,
             is_blocked=lambda text: text in cache.blocked_questions,

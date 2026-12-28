@@ -90,7 +90,7 @@ def run_translate_without_llm(monkeypatch, tmp_path, tw, zh):
     monkeypatch.setattr(
         llm,
         "get_config",
-        lambda provider: ("https://example.invalid", "key", "model"),
+        lambda: llm.OpenAIConfig("test-key", "model", "low"),
     )
 
     def unexpected_chat(*args, **kwargs):
