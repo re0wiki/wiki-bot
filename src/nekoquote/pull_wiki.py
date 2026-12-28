@@ -437,7 +437,7 @@ def _verify_pending_backfills(
             value = rec.get("zh") or ""
             provider, model = rec.get("provider"), rec.get("model")
             credit = (
-                f"{provider.capitalize()} {model}"
+                build.translation_credit(provider, model)
                 if isinstance(provider, str)
                 and isinstance(model, str)
                 and provider.strip()

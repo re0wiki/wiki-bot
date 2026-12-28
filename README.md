@@ -22,7 +22,8 @@
 - **用户配置文件**
     1. 在 [user-config.py](./user-config.py) 的 `usernames["re0"]` 中设置 `zh` 账号（默认 IchiSanNi），外站匿名读取。
     2. 同目录下创建 `user-password.py` 并填写，格式为 `('<UserName>', BotPassword('<BotName>', '<BotPassword>'))`
-- **语录同步**（可选，循环任务 `nekoquote` 用）：FxTwitter v2 采集无需密钥；自动翻译需根目录创建 `secrets.json`，格式 `{"llm": {"kimi": {"base_url": ..., "api_key": ..., "model": "k3.1-pro"}}}`。未配置时新推先以日文上线；配置后，在有新推或有未完成任务、再次进入翻译阶段时补译本地待译记录。仅更改配置不会触发全链。
+- **语录同步**（可选，循环任务 `nekoquote` 用）：FxTwitter v2 采集无需密钥。自动翻译直连 OpenAI Chat Completions，在根目录 `secrets.json` 配置 `{"llm": {"openai": {"api_key": "项目专用密钥", "model": "gpt-6.3-astra", "reasoning_effort": "low"}}}`。请在计费组织中为 wiki-bot 单建 API Project，按需设置支出限额，使用该项目的密钥和能原样返回所选模型 ID 的模型。不要提交密钥。
+    - 缺少 `llm.openai` 时新推先以日文上线，不使用全局环境变量或其他服务。配置不完整或请求失败会停止本次部署。配置后，在有新推或有未完成任务、再次进入翻译阶段时补译本地缺项；仅更改配置不会触发全链或重译已有译文。
 - **Hermes agent 使用本仓库时**：在仓库目录跑一次 `hermes skills trust`，启用 `.agents/skills/` 下的 project-local skills（读写配方、审计 SOP 等流程知识）。
 - **Hermes 定时任务**（可选）：工作目录设为仓库根，profile 的 `scripts/` 中只放转发脚本，保留标准输出和退出码。[翻译](docs/llm-translation.md) 由项目虚拟环境运行 `src/tools/llm_translate.py daily`，会写正式页；[巡查](docs/recent-changes.md) 用 `runpy.run_path` 以 `__main__` 运行 `src/tools/recent_changes_watchdog.py`，wiki 只读。两者按脚本注入的规则执行，排期、启停和投递目标单独配置。
 

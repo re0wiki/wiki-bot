@@ -307,6 +307,11 @@ def _question_fields(rec, tw, zh_map):
     return fields
 
 
+def translation_credit(provider: str, model: str) -> str:
+    name = "OpenAI" if provider == "openai" else provider.capitalize()
+    return f"{name} {model}"
+
+
 def _add_translation(entry, zh_record):
     zh = zh_record.get("zh")
     if not zh:
@@ -316,7 +321,7 @@ def _add_translation(entry, zh_record):
     provider, model = zh_record["provider"], zh_record["model"]
     if not all(isinstance(x, str) and x.strip() for x in (provider, model)):
         raise ValueError("正文译文缺少真实 provider 或 model")
-    translator = f"{provider.capitalize()} {model}"
+    translator = translation_credit(provider, model)
     entry["fields"][0] = (
         "src",
         '"',

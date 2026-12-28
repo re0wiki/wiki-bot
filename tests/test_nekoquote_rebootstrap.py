@@ -39,6 +39,7 @@ from src.nekoquote import (
     verify_rt,
 )
 from src.nekoquote import state as nq_state
+from src.nekoquote.llm import OpenAIConfig
 from src.nekoquote.lua_table import field_value, parse_table
 from src.scripts import re0_nekoquote as auto
 
@@ -52,7 +53,7 @@ PREV = str(int(A) - 1)
 C = str(int(B) + 1)
 NAMES = {A: "甲原文", B: "乙原文", C: "丙原文"}
 WORDS = {A: "贝阿托莉丝", B: "乙译", C: "丙译"}
-CREDIT = " · 译：Kimi fixture"
+CREDIT = " · 译：OpenAI fixture"
 CONF = build_cmd(next(j.cmd for j in jobs if j.name == "nekoquote"))[2:]
 
 
@@ -101,7 +102,7 @@ def _make_instance(monkeypatch, tmp_path):
     def fake_get_config(*args, **kwargs):
         if not state.online:
             raise FileNotFoundError("offline fixture without key")
-        return ("offline", None, "fixture")
+        return OpenAIConfig("test-key", "fixture", "low")
 
     def fake_chat(prompt, *args, **kwargs):
         items = re.findall(r"(?m)^(\d+)\t([^\n]+)$", prompt)
@@ -197,7 +198,7 @@ def _seed_failed_backfill(state) -> None:
     assert _watermark(d) == A
     zh = json.loads((d / "zh.json").read_text(encoding="utf-8"))
     assert zh[A]["zh"] == WORDS[A]
-    assert zh[A]["provider"] == "kimi" and zh[A]["model"] == "fixture"
+    assert zh[A]["provider"] == "openai" and zh[A]["model"] == "fixture"
     assert not _target_rows(state.w[O], B)
     assert state.paid == [[A, B]]
 
@@ -241,7 +242,7 @@ def test_auto_rebuild_keeps_signed_backfill_identity_and_finishes(
     # 增量身份未被基线吞掉，后续补译仍由 tweets.json + zh.json 驱动。
     assert not ({A, B, C} & build.base_status_ids(d))
     cached = json.loads((d / "zh.json").read_text(encoding="utf-8"))[A]
-    assert cached == {"zh": WORDS[A], "provider": "kimi", "model": "fixture"}
+    assert cached == {"zh": WORDS[A], "provider": "openai", "model": "fixture"}
     # A、B 的补译不重复请求模型，只为新到的 C 付费。
     assert state.paid == [[A, B], [C]]
 

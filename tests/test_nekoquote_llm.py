@@ -19,6 +19,8 @@ import src.nekoquote as pkg
 from src.nekoquote import build, deploy, llm, translate, verify_rt
 from src.nekoquote import state as nq_state
 
+USAGE = {"prompt_tokens": 12, "completion_tokens": 34, "total_tokens": 46}
+
 
 class FakeResponse:
     status_code = 200
@@ -27,19 +29,21 @@ class FakeResponse:
         self.content = content
         self.finish_reason = finish_reason
 
-    def json(self):
+    def json(self, **kwargs):
         return {
+            "model": "gpt-6.3-astra",
+            "usage": USAGE,
             "choices": [
                 {
                     "message": {"content": self.content, "reasoning_content": ""},
                     "finish_reason": self.finish_reason,
                 }
-            ]
+            ],
         }
 
 
-def _config(provider):
-    return "https://example.invalid", "key", "model"
+def _config():
+    return llm.OpenAIConfig(**_openai_config())
 
 
 @pytest.fixture(autouse=True)
@@ -59,8 +63,195 @@ class DiagnosticResponse:
         self.text = text
         self._data = data
 
-    def json(self):
-        return self._data
+    def json(self, **kwargs):
+        return self._data if self._data is not None else json.loads(self.text)
+
+
+def _openai_config(**changes):
+    return {
+        "api_key": "wiki-only-test-key",
+        "model": "gpt-6.3-astra",
+        "reasoning_effort": "low",
+        **changes,
+    }
+
+
+def _configure_openai(**changes):
+    config = {"llm": {"openai": _openai_config(**changes)}}
+    llm.KEYS_FILE.write_text(json.dumps(config), encoding="utf-8")
+
+
+def test_openai_translation_uses_one_project_config_for_both_fields(
+    monkeypatch, tmp_path
+):
+    _configure_openai()
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-global-key")
+    monkeypatch.setattr(
+        requests.sessions,
+        "get_netrc_auth",
+        lambda *a: ("global-user", "not-this-project"),
+    )
+    monkeypatch.setattr(translate, "DATA", tmp_path)
+    tid, qid = _tids(2)
+    tw = {
+        tid: {"author": "nezumiironyanko", "text": "回答", "reply_to": qid},
+        qid: {"author": "reader", "text": "@name 質問"},
+    }
+    nq_state.write_json(tmp_path / "tweets.json", tw)
+    prompts = []
+
+    def send(self, req, **kwargs):
+        assert req.method == "POST"
+        assert req.url == "https://api.openai.com/v1/chat/completions"
+        assert req.headers["Authorization"] == "Bearer wiki-only-test-key"
+        payload = json.loads(req.body)
+        prompts.append(payload["messages"][1]["content"])
+        assert payload == {
+            "model": "gpt-6.3-astra",
+            "reasoning_effort": "low",
+            "store": False,
+            "max_completion_tokens": 32768,
+            "messages": [
+                {"role": "developer", "content": llm.SYSTEM_PROMPT},
+                {"role": "user", "content": prompts[-1]},
+            ],
+        }
+        _configure_openai(model="different", api_key="changed-test-key")
+        return _adapter_response(req, {"content": "0\t译文"})
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    translate._run_translation()
+    assert [p.splitlines()[-1] for p in prompts] == ["0\t回答", "0\t質問"]
+    signed = {"provider": "openai", "model": "gpt-6.3-astra"}
+    assert json.loads((tmp_path / "zh.json").read_bytes()) == {
+        tid: {**signed, "zh": "译文"},
+        qid: {**signed, "qzh": "译文"},
+    }
+    log = llm.LOG_FILE.read_text(encoding="utf-8")
+    assert all(
+        s not in log for s in ("test-key", "unrelated-global-key", "回答", "質問")
+    )
+    assert all(
+        json.loads(line)["reasoning_effort"] == "low" for line in log.splitlines()
+    )
+
+
+def test_missing_openai_config_never_uses_subscription_or_global_key(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(translate, "DATA", tmp_path)
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-global-key")
+    llm.KEYS_FILE.write_text(json.dumps({"llm": {"kimi": _openai_config()}}))
+    nq_state.write_json(
+        tmp_path / "tweets.json", {TID: {"author": "nezumiironyanko", "text": "原文"}}
+    )
+    monkeypatch.setattr(
+        llm.requests, "post", lambda *a, **kw: pytest.fail("unexpected POST")
+    )
+    translate._run_translation()
+    assert not llm.LOG_FILE.exists()
+    assert not (tmp_path / "zh.json").exists()
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"api_key": " "},
+        {"model": ""},
+        {"reasoning_effort": "typo"},
+        {"base_url": "https://example.invalid"},
+    ],
+)
+def test_invalid_openai_config_fails_before_transport(changes):
+    _configure_openai(**changes)
+    with pytest.raises(ValueError, match="openai"):
+        llm.get_config()
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "insufficient_quota",
+        "credit_balance_exhausted",
+        "organization_usage_limit_exceeded",
+        "project_spend_limit_exceeded",
+        "organization_spend_limit_exceeded",
+        "api_key_spend_limit_exceeded",
+    ],
+)
+def test_openai_exhaustion_is_not_transient(monkeypatch, code):
+    _configure_openai()
+    error = {"error": {"message": "sensitive text", "code": code}}
+    response = DiagnosticResponse(429, text=json.dumps(error), data=error)
+    monkeypatch.setattr(llm.requests, "post", lambda *a, **kw: response)
+    monkeypatch.setattr(llm.time, "sleep", lambda _: pytest.fail("额度耗尽不重发"))
+    budget = llm.RequestBudget(2)
+    with pytest.raises(RuntimeError, match=code):
+        llm.chat("text", budget=budget)
+    assert budget.used == 1
+    assert "sensitive text" not in llm.LOG_FILE.read_text(encoding="utf-8")
+
+
+def test_transient_rate_limit_respects_retry_after(monkeypatch):
+    _configure_openai()
+    error = {"error": {"code": "rate_limit_exceeded"}}
+    responses = [
+        DiagnosticResponse(
+            429, headers={"Retry-After": "7"}, data=error, text=json.dumps(error)
+        ),
+        FakeResponse("译文", "stop"),
+    ]
+    waits = []
+    monkeypatch.setattr(llm.requests, "post", lambda *a, **kw: responses.pop(0))
+    monkeypatch.setattr(llm.time, "sleep", waits.append)
+    assert llm.chat("text") == "译文"
+    assert waits == [7]
+
+
+@pytest.mark.parametrize("failure", ["model", "refusal", "usage", "tool_calls"])
+def test_unverified_response_never_becomes_translation(monkeypatch, failure):
+    _configure_openai()
+    data = FakeResponse("不应接纳", "stop").json()
+    if failure == "model":
+        data["model"] = "another-model"
+    elif failure == "usage":
+        data["usage"] = {"total_tokens": True}
+    else:
+        data["choices"][0]["message"][failure] = "not a translation"
+    monkeypatch.setattr(
+        llm.requests, "post", lambda *a, **kw: DiagnosticResponse(200, data=data)
+    )
+    with pytest.raises(RuntimeError):
+        llm.chat("text")
+
+
+def test_openai_secret_in_response_metadata_is_not_logged(monkeypatch, capsys):
+    _configure_openai()
+    response = DiagnosticResponse(
+        200,
+        headers={"x-request-id": "wiki-only-test-key"},
+        data=FakeResponse("译文", "stop").json(),
+    )
+    monkeypatch.setattr(llm.requests, "post", lambda *a, **kw: response)
+    assert llm.chat("原文") == "译文"
+    log = llm.LOG_FILE.read_text(encoding="utf-8")
+    assert "wiki-only-test-key" not in log + capsys.readouterr().out
+
+
+def test_openai_timeout_is_not_replayed_or_logged_verbatim(monkeypatch, capsys):
+    _configure_openai()
+    budget = llm.RequestBudget(2)
+
+    def timeout(*a, **kw):
+        raise requests.ReadTimeout("wiki-only-test-key")
+
+    monkeypatch.setattr(llm.requests, "post", timeout)
+    with pytest.raises(RuntimeError, match="ReadTimeout") as error:
+        llm.chat("原文", budget=budget)
+    assert budget.used == 1
+    assert "wiki-only-test-key" not in str(
+        error.value
+    ) + capsys.readouterr().out + llm.LOG_FILE.read_text(encoding="utf-8")
 
 
 def test_http_diagnostics_are_logged(monkeypatch, tmp_path):
@@ -72,6 +263,7 @@ def test_http_diagnostics_are_logged(monkeypatch, tmp_path):
             headers={"x-request-id": "req-success", "server": "test-server"},
             data={
                 "id": "chatcmpl-test",
+                "model": "gpt-6.3-astra",
                 "choices": [
                     {
                         "message": {"content": "0\t译文", "reasoning_content": ""},
@@ -98,9 +290,9 @@ def test_http_diagnostics_are_logged(monkeypatch, tmp_path):
     ]
     monkeypatch.setattr(llm.requests, "post", lambda *args, **kwargs: responses.pop(0))
 
-    assert llm._chat_openai("text", "system", 1000, 1, "other") == "0\t译文"
+    assert llm.chat("text", "system", 1000, 1) == "0\t译文"
     with pytest.raises(RuntimeError, match="HTTP 504"):
-        llm._chat_openai("text", "system", 1000, 1, "other")
+        llm.chat("text", "system", 1000, 1)
 
     events = [
         json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()
@@ -111,7 +303,7 @@ def test_http_diagnostics_are_logged(monkeypatch, tmp_path):
     assert requests[0]["payload_sha256"] == requests[1]["payload_sha256"]
     assert requests[0]["user_chars"] == 4
     assert requests[0]["system_chars"] == 6
-    assert requests[0]["max_tokens"] == 1000
+    assert requests[0]["max_completion_tokens"] == 1000
     assert responses[0]["status"] == 200
     assert responses[0]["request_id"] == "req-success"
     assert responses[0]["server"] == "test-server"
@@ -136,21 +328,21 @@ def test_partial_length_response_is_not_returned(monkeypatch):
         lambda *args, **kwargs: FakeResponse("0\t被截断", "length"),
     )
     with pytest.raises(RuntimeError, match="length"):
-        llm._chat_openai("text", "system", 32768, 3, "kimi")
+        llm.chat("text", "system", 32768, 3)
 
 
-def test_kimi_length_at_cap_does_not_retry(monkeypatch):
+def test_openai_length_at_cap_does_not_retry(monkeypatch):
     monkeypatch.setattr(llm, "get_config", _config)
     calls = []
 
     def post(url, headers, json, timeout, **kwargs):
-        calls.append(json["max_tokens"])
+        calls.append(json["max_completion_tokens"])
         return FakeResponse("", "length")
 
     monkeypatch.setattr(llm.requests, "post", post)
     monkeypatch.setattr(llm.time, "sleep", lambda seconds: None)
     with pytest.raises(RuntimeError, match="length"):
-        llm._chat_openai("text", "system", 32768, 3, "kimi")
+        llm.chat("text", "system", 32768, 3)
     assert calls == [32768]
 
 
@@ -159,12 +351,12 @@ def test_length_does_not_escalate_token_limit(monkeypatch):
     calls = []
 
     def post(url, headers, json, timeout, **kwargs):
-        calls.append(json["max_tokens"])
+        calls.append(json["max_completion_tokens"])
         return FakeResponse("", "length")
 
     monkeypatch.setattr(llm.requests, "post", post)
     with pytest.raises(RuntimeError, match="length"):
-        llm._chat_openai("text", "system", 1000, 1, "other")
+        llm.chat("text", "system", 1000, 1)
     assert calls == [1000]
 
 
@@ -203,19 +395,15 @@ def test_new_translation_records_provider_and_model(monkeypatch, tmp_path):
     (tmp_path / "zh.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr(pkg, "DATA", tmp_path)
     monkeypatch.setattr(build, "base_status_ids", lambda data: set(), raising=False)
-    monkeypatch.setattr(
-        llm,
-        "get_config",
-        lambda provider: ("https://example.invalid", "key", "k3.1-pro"),
-    )
+    monkeypatch.setattr(llm, "get_config", _config)
     monkeypatch.setattr(llm, "chat", lambda *args, **kwargs: "0\t译文")
     monkeypatch.delitem(sys.modules, "src.nekoquote.translate", raising=False)
     monkeypatch.setattr(sys, "argv", ["translate"])
     runpy.run_module("src.nekoquote.translate", run_name="__main__")
     record = json.loads((tmp_path / "zh.json").read_text(encoding="utf-8"))[tid]
     assert record["zh"] == "译文"
-    assert record["provider"] == "kimi"
-    assert record["model"] == "k3.1-pro"
+    assert record["provider"] == "openai"
+    assert record["model"] == "gpt-6.3-astra"
 
 
 def _tids(n):
@@ -244,11 +432,7 @@ def _setup_translate(monkeypatch, tmp_path, tw, zh=None, base_ids=None):
             lambda data: set(base_ids(data)) if callable(base_ids) else set(base_ids),
             raising=False,
         )
-    monkeypatch.setattr(
-        llm,
-        "get_config",
-        lambda provider="kimi": ("https://example.invalid", "key", "k3.1-pro"),
-    )
+    monkeypatch.setattr(llm, "get_config", _config)
     monkeypatch.setattr(llm.time, "sleep", lambda seconds: None)
 
 
@@ -258,7 +442,7 @@ def _run_translate(monkeypatch):
     return runpy.run_module("src.nekoquote.translate", run_name="__main__")
 
 
-def test_kimi_does_not_spoof_user_agent(monkeypatch):
+def test_openai_does_not_spoof_user_agent(monkeypatch):
     monkeypatch.setattr(llm, "get_config", _config)
     seen_headers = []
 
@@ -267,7 +451,7 @@ def test_kimi_does_not_spoof_user_agent(monkeypatch):
         return FakeResponse("译文", "stop")
 
     monkeypatch.setattr(llm.requests, "post", post)
-    assert llm.chat("原文", provider="kimi") == "译文"
+    assert llm.chat("原文") == "译文"
     ua = seen_headers[0].get("User-Agent", "")
     assert "claude" not in ua.lower()
 
@@ -283,7 +467,7 @@ def test_finish_reason_only_stop_is_accepted(monkeypatch, finish_reason):
 
     monkeypatch.setattr(llm.requests, "post", post)
     with pytest.raises(RuntimeError):
-        llm._chat_openai("text", "system", 1000, 3, "other")
+        llm.chat("text", "system", 1000, 3)
     assert len(calls) == 1
 
 
@@ -299,7 +483,7 @@ def test_content_filter_response_rejected_without_partial_content(monkeypatch):
     cf_cls = getattr(llm, "ContentFilterError", None)
     assert cf_cls is not None
     with pytest.raises(cf_cls) as exc_info:
-        llm.chat("原文", provider="kimi")
+        llm.chat("原文")
     assert "content_filter" in str(exc_info.value)
     assert "被拦截的部分译文" not in str(exc_info.value)
     assert len(calls) == 1
@@ -323,7 +507,7 @@ def test_http_error_body_content_filter_raises_filter_error(monkeypatch, status)
     cf_cls = getattr(llm, "ContentFilterError", None)
     assert cf_cls is not None
     with pytest.raises(cf_cls):
-        llm.chat("原文", provider="kimi")
+        llm.chat("原文")
     assert "不应落日志的输入" not in llm.LOG_FILE.read_text(encoding="utf-8")
 
 
@@ -344,7 +528,7 @@ def test_shared_http_budget_caps_actual_sends(monkeypatch):
     budget = budget_cls(5)
     for _ in range(3):
         with pytest.raises(RuntimeError):
-            llm.chat("原文", provider="kimi", max_attempts=6, budget=budget)
+            llm.chat("原文", max_attempts=6, budget=budget)
     assert len(posts) == budget.used == 5
 
     # 跨多次 chat 调用共享同一预算，前一次成功也只计一次实际 HTTP 发送
@@ -387,8 +571,8 @@ def test_checkpoint_first_50_saved_when_51st_truncated(monkeypatch, tmp_path):
     saved = json.loads((tmp_path / "zh.json").read_text(encoding="utf-8"))
     for i, tid in enumerate(tids[:50], start=1):
         assert saved[tid]["zh"] == f"译推文{i}"
-        assert saved[tid]["provider"] == "kimi"
-        assert saved[tid]["model"] == "k3.1-pro"
+        assert saved[tid]["provider"] == "openai"
+        assert saved[tid]["model"] == "gpt-6.3-astra"
     assert "zh" not in saved.get(tids[50], {})
 
 
@@ -492,7 +676,9 @@ def test_content_filter_isolated_persisted_and_not_rebilled(monkeypatch, tmp_pat
                     }
                 ],
             }
-        return DiagnosticResponse(200, headers={}, data=data)
+        return DiagnosticResponse(
+            200, data={**data, "model": "gpt-6.3-astra", "usage": USAGE}
+        )
 
     monkeypatch.setattr(llm.requests, "post", post)
     _run_translate(monkeypatch)
@@ -528,7 +714,7 @@ def test_content_filter_block_persisted_before_later_failure(monkeypatch, tmp_pa
         if "z_截断" in prompt:
             raise llm.LengthError("finish_reason=length")
         if "a_禁词" in prompt:
-            raise RuntimeError("content_filter")
+            raise llm.ContentFilterError("content_filter")
         pairs = re.findall(r"(?m)^(\d+)\t(.*)$", prompt)
         return "\n".join(f"{idx}\t译{txt}" for idx, txt in pairs)
 
@@ -631,8 +817,8 @@ def test_same_text_reuse_real_attribution_and_preserve_records(monkeypatch, tmp_
     assert "provider" not in done[tid_e]
     assert "model" not in done[tid_e]
     assert done[tid_f]["zh"] == "新模型译"
-    assert done[tid_f]["provider"] == "kimi"
-    assert done[tid_f]["model"] == "k3.1-pro"
+    assert done[tid_f]["provider"] == "openai"
+    assert done[tid_f]["model"] == "gpt-6.3-astra"
     assert prompts and all("同文" not in p for p in prompts)
 
 
@@ -670,8 +856,8 @@ def test_question_translation_attributed_and_tombstone_kept(monkeypatch, tmp_pat
 
     done = json.loads((tmp_path / "zh.json").read_text(encoding="utf-8"))
     assert done[q_ok]["qzh"] == "译:提问甲"
-    assert done[q_ok]["provider"] == "kimi"
-    assert done[q_ok]["model"] == "k3.1-pro"
+    assert done[q_ok]["provider"] == "openai"
+    assert done[q_ok]["model"] == "gpt-6.3-astra"
     assert "zh" not in done[q_ok]
     assert done[q_tomb]["qzh_deleted"] is True and "qzh" not in done[q_tomb]
     assert done[q_keep]["qzh"] == "已有提问译"
@@ -744,7 +930,11 @@ def _adapter_response(req, message, *, status=200, headers=None, finish="stop"):
     r.headers["Content-Type"] = "application/json"
     for k, v in (headers or {}).items():
         r.headers[k] = v
-    payload = {"choices": [{"finish_reason": finish, "message": message}]}
+    payload = {
+        "model": json.loads(req.body)["model"],
+        "usage": USAGE,
+        "choices": [{"finish_reason": finish, "message": message}],
+    }
     r._content = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     return r
 
@@ -763,9 +953,7 @@ def test_llm_cli_help_unknown_and_no_args_never_touch_service(monkeypatch, argv_
     watched = {
         "get_config",
         "_log_event",
-        "translate_ja2zh",
         "chat",
-        "_chat_openai",
     }
 
     def trace(frame, event, arg):
@@ -807,7 +995,7 @@ def test_llm_cli_explicit_self_test_reaches_model(monkeypatch):
         if (
             event == "call"
             and Path(frame.f_code.co_filename).resolve() == _LLM_PY
-            and frame.f_code.co_name in ("get_config", "_chat_openai")
+            and frame.f_code.co_name == "get_config"
         ):
             calls.append(frame.f_code.co_name)
             raise Reached
@@ -820,7 +1008,7 @@ def test_llm_cli_explicit_self_test_reaches_model(monkeypatch):
             runpy.run_module("src.nekoquote.llm", run_name="__main__")
     finally:
         sys.setprofile(None)
-    assert calls and calls[0] in ("get_config", "_chat_openai")
+    assert calls and calls[0] == "get_config"
 
 
 def test_redirect_does_not_bypass_http_budget(monkeypatch):
@@ -844,8 +1032,8 @@ def test_redirect_does_not_bypass_http_budget(monkeypatch):
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send_redirect)
     budget = llm.RequestBudget(1)
     with pytest.raises(RuntimeError, match="307"):
-        llm.chat("原文", provider="kimi", budget=budget)
-    assert attempts == [("POST", "https://example.invalid/chat/completions")]
+        llm.chat("原文", budget=budget)
+    assert attempts == [("POST", "https://api.openai.com/v1/chat/completions")]
     assert budget.used == 1
 
     # 不跳转正例：适配器一次 POST，预算计 1，正常译文可用；下一次预算耗尽不发请求
@@ -857,10 +1045,10 @@ def test_redirect_does_not_bypass_http_budget(monkeypatch):
 
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send_ok)
     budget2 = llm.RequestBudget(1)
-    assert llm.chat("原文", provider="kimi", budget=budget2) == "正常译文"
+    assert llm.chat("原文", budget=budget2) == "正常译文"
     assert len(plain_attempts) == 1 and budget2.used == 1
     with pytest.raises(llm.BudgetExceededError):
-        llm.chat("原文", provider="kimi", budget=budget2)
+        llm.chat("原文", budget=budget2)
     assert len(plain_attempts) == 1
 
 
@@ -876,11 +1064,7 @@ def test_same_question_text_quarantine_rechecked_across_splits_and_restart(
     }
     _setup_translate(monkeypatch, tmp_path, tw, zh={}, base_ids=set())
     monkeypatch.setattr(translate, "DATA", tmp_path)
-    monkeypatch.setattr(
-        translate,
-        "get_config",
-        lambda provider="kimi": ("https://example.invalid", "key", "k3.1-pro"),
-    )
+    monkeypatch.setattr(translate, "get_config", _config)
 
     calls = []
 
@@ -933,7 +1117,7 @@ def _make_world_with_adapter(monkeypatch, tmp_path, responder):
     }
     nq_state.write_json(data / "tweets.json", tw)
     monkeypatch.setattr(translate, "DATA", data)
-    cfg = ("https://offline.invalid", "key", "fixture-model")
+    cfg = llm.OpenAIConfig(**_openai_config(model="fixture-model"))
     monkeypatch.setattr(llm, "get_config", lambda *a, **k: cfg)
     monkeypatch.setattr(translate, "get_config", lambda *a, **k: cfg)
     _offline_session(monkeypatch)
@@ -993,15 +1177,19 @@ def test_pipeline_accepts_unique_ids_and_deploys_correct_fields_and_credit(
     assert len(adapter_calls) == 1 and budgets[0].used == 1
 
     saved = json.loads((data / "zh.json").read_text(encoding="utf-8"))
-    assert saved[TID] == {"zh": "译甲", "provider": "kimi", "model": "fixture-model"}
-    assert saved[TID2] == {"zh": "译乙", "provider": "kimi", "model": "fixture-model"}
+    assert saved[TID] == {"zh": "译甲", "provider": "openai", "model": "fixture-model"}
+    assert saved[TID2] == {"zh": "译乙", "provider": "openai", "model": "fixture-model"}
 
     remote = _deploy_and_verify(data, wiki)
     assert build.fget(remote[TID], "t") == "译甲"
     assert "译甲" not in (build.fget(remote[TID], "src") or "")
-    assert (build.fget(remote[TID], "src") or "").endswith(" · 译：Kimi fixture-model")
+    assert (build.fget(remote[TID], "src") or "").endswith(
+        " · 译：OpenAI fixture-model"
+    )
     assert build.fget(remote[TID2], "t") == "译乙"
-    assert (build.fget(remote[TID2], "src") or "").endswith(" · 译：Kimi fixture-model")
+    assert (build.fget(remote[TID2], "src") or "").endswith(
+        " · 译：OpenAI fixture-model"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1056,12 +1244,14 @@ def test_structural_error_keeps_confirmed_prior_batch_checkpoint(monkeypatch, tm
     assert len(adapter_calls) == 2 and budgets[0].used == 2
 
     saved = json.loads((data / "zh.json").read_text(encoding="utf-8"))
-    assert saved[TID] == {"zh": "译甲", "provider": "kimi", "model": "fixture-model"}
+    assert saved[TID] == {"zh": "译甲", "provider": "openai", "model": "fixture-model"}
     assert "zh" not in saved.get(TID2, {})
 
     remote = _deploy_and_verify(data, wiki)
     assert build.fget(remote[TID], "t") == "译甲"
-    assert (build.fget(remote[TID], "src") or "").endswith(" · 译：Kimi fixture-model")
+    assert (build.fget(remote[TID], "src") or "").endswith(
+        " · 译：OpenAI fixture-model"
+    )
     assert build.fget(remote[TID2], "t") is None
     assert "乙译" not in wiki[OCT_TITLE] and "乙冲突" not in wiki[OCT_TITLE]
 

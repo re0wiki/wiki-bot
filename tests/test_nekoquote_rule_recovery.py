@@ -26,6 +26,7 @@ from src.nekoquote import (
     translate,
     verify_rt,
 )
+from src.nekoquote.llm import OpenAIConfig
 from src.nekoquote.lua_table import field_value, parse_table
 from src.scripts import re0_nekoquote as auto
 from src.tools.audit_translation_log import _build_replay
@@ -345,7 +346,7 @@ def _install_auto(monkeypatch, tmp_path, cross):
     monkeypatch.setattr(auto, "fetch_quotes", fetch)
 
     def cfg(*a, **k):
-        return ("offline", None, "fixture")
+        return OpenAIConfig("test-key", "fixture", "low")
 
     def chat(prompt, *a, **kw):
         pairs = re.findall(r"(?m)^(\d+)\t([^\n]+)$", prompt)
