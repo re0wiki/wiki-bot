@@ -22,7 +22,7 @@ Re:Zero Fandom Wiki（<https://rezero.fandom.com/zh>）的维护机器人，基�
 - `scratch/` 放临时探索脚本和一次性产物；`logs/` 只放可再生成的输出；`.cache/` 放跨运行状态、队列和昂贵缓存。状态路径是接口，迁移须保证断点连续。代码不放后两者，文档不依赖本地临时产物。
 - `uv run python main.py -h` 列任务；用稳定任务名指定执行范围和顺序，点名执行失败即停。**不指定任务会无限循环**，单项失败继续本轮，轮间仍按 `main.py` 的 `CYCLE_SLEEP` 休眠。正式执行的失败清单与完整检查报告分开刷新，见 `docs/pywikibot-scripts.md`；用法错误还要看输出。任务与顺序查 `src/jobs/jobs.py`，模拟和正式参数查 `src/jobs/run_job.py`（保留 `sys.executable` 与 UTF-8 管道），任务和 `user-fixes.py` 共用 `src/jobs/starts.py` 的命名空间生成器。末尾随机 touch 用于刷新缓存。
 - 先查 `docs/pywikibot-scripts.md` 选现成脚本。干跑明确指定已核验的任务。`-s` 下 `nekoquote` 整项跳过；其他任务的裸请求和独立子进程也须单独核实模拟边界。
-- `src/tools/recent_changes_watchdog.py` 由 cron 经 `runpy` 调用，按 `pyproject.toml` 的 `py311` 目标保持兼容。`.cache/rc_watchdog.json` 中取数水位、逐组审查与投递分开记录，恢复和确认命令见脚本注入的 `docs/recent-changes.md`。无待办时保留末行唤醒门 `{"wakeAgent": false}`。
+- 巡查与翻译的 cron 入口配置见 `README.md`。`src/tools/recent_changes_watchdog.py` 在 `.cache/rc_watchdog.json` 中分开记录取数水位、逐组审查与投递，恢复和确认命令见脚本注入的 `docs/recent-changes.md`。无待办时保留末行唤醒门 `{"wakeAgent": false}`。
 - 巡查排除 IchiSanNi、bot 标记及 User 空间；只报机翻覆盖、语法破坏和恶意内容，不查译名。NiSanIchi 的问题仅在巡查回复说明，不发 Discord。排期和投递目标以任务配置为准。
 
 ## wiki 侧结构（zh 站）

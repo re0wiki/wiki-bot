@@ -1,4 +1,4 @@
-"""裸读 API 的时钟和失败路径；本套也在巡查所用的 3.11 环境运行。"""
+"""裸读 API 的时钟和失败路径。"""
 
 from email.utils import formatdate
 from unittest.mock import Mock

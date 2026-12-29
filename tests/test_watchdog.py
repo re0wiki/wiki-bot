@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from filelock import FileLock
 from repo_loader import load_module
 
 wd = load_module("rc_watchdog", "src/tools/recent_changes_watchdog.py")
@@ -354,9 +355,10 @@ def test_compare_error_does_not_advance_waterline(poll, monkeypatch):
     assert path.read_bytes() == before
 
 
-def test_seed_and_filtered_only_preserve_gate(poll, capsys):
+def test_seed_and_filtered_only_preserve_gate(poll, capsys, monkeypatch):
     path, calls, changes = poll
-    path.unlink()
+    path = path.parent / ".cache" / path.name
+    monkeypatch.setattr(wd, "STATE_FILE", str(path))
     wd.main()
     assert json.loads(path.read_bytes())["last_rcid"] == 107
     changes.append(_change(108, "IchiSanNi", "甲", 108, 12))
@@ -436,7 +438,7 @@ def test_concurrent_claim_is_rejected_without_advancing(poll):
     wd.main()
     wd.main(["issue", "101", "待发"])
     before = path.read_bytes()
-    with wd._state_lock():
+    with FileLock(path.with_suffix(".lock"), timeout=0):
         child = subprocess.run(
             [
                 sys.executable,
@@ -452,7 +454,7 @@ def test_concurrent_claim_is_rejected_without_advancing(poll):
             check=False,
             timeout=20,
         )
-    assert child.returncode != 0 and b"_state_lock" in child.stderr
+    assert child.returncode != 0 and b"Timeout:" in child.stderr
     assert path.read_bytes() == before
     assert not (path.parent / "rc_reports").exists()
     wd.main(["begin", "101"])
