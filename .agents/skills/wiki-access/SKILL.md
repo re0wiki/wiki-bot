@@ -47,6 +47,7 @@ p.save(summary="编辑摘要", bot=False, minor=False)  # 手动编辑
 - 验证 bot flag 要查 `list=recentchanges`（rcprop=flags）；`usercontribs` 的 ucprop=flags **不返回 bot 键**（即使编辑带 bot flag），会漏报。
 - 用 `bot=` 代替已弃用的 `botflag=`。批量保存按需处理 `pywikibot.exceptions.PageSaveRelatedError`（含 `EditConflictError`）；失败项必须可追踪，先核实当前修订再决定是否重试。
 - `main.py` 正式子任务与独立 LLM 发布、修正、打标共用 `src/wiki_write.py` 的写锁，覆盖同一检出，不覆盖其他检出或绕过调度器的脚本。LLM 新修订回读还核对父修订；不符时核查被覆盖的中间版本，不能当成已回滚。
+- 为批次加保存范围检查时，预检与 pwb 入口分进程，入口先处理参数再建 `Site`。同一进程先建站再调用 `handle_args` 会触发警告，文件日志格式化也可能报错；不要因此盲重跑，先核对退出码和实际修订。
 - **baserevid 冲突验证必须用不同账号的修订**：MediaWiki 会抑制同一账号的自我编辑冲突（2026-10-26 沙盒实证：同账号持旧 baserevid 仍可保存；改用最近编辑者为另一账号的 Sandbox 后，旧 baserevid + basetimestamp 正确返回 `EditConflictError`）。构造反例时先核对 `latest_revision.user`，不能用 bot 自己连续两次编辑充当并发用户。
 
 ## 维护报告验收
