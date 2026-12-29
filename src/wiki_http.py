@@ -1,4 +1,4 @@
-"""不依赖 pywikibot 的只读 API 客户端；巡查环境仅有 Python 3.11 与 requests。"""
+"""不依赖 pywikibot 的只读 API 客户端。"""
 
 import time
 from email.utils import parsedate_to_datetime
@@ -16,7 +16,7 @@ def _delay(value: str | None, fallback: int) -> float:
             return int(value)
         try:
             return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
-        except (TypeError, ValueError, OverflowError):
+        except TypeError, ValueError, OverflowError:
             pass
     return fallback
 
@@ -33,7 +33,7 @@ def get_json(get, url, params, *, interval=0.25, retries=3) -> dict:
         _last_start = time.monotonic()
         try:
             response = get(url, params=params, headers={"User-Agent": UA}, timeout=60)
-        except (requests.Timeout, requests.ConnectionError):
+        except requests.Timeout, requests.ConnectionError:
             if attempt == retries:
                 raise
             time.sleep(5 * attempt)

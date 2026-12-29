@@ -16,9 +16,6 @@ dependencies = [
 # *.md：docs 内嵌代码块的注释对齐是手工排版的，不让 formatter 动。
 extend-exclude = ['pwb', 'logs', '*.md']
 src = ["."]
-# watchdog 经 runpy 运行在项目 venv 之外，入口和共享模块均须兼容 Python 3.11，
-# 避免 Ruff 按项目版本改成 PEP 758 的无括号 except 等新语法。
-per-file-target-version = { "src/tools/recent_changes_watchdog.py" = "py311", "src/atomic_json.py" = "py311", "src/wiki_http.py" = "py311" }
 
 [tool.ruff.lint]
 extend-select = ["C901"]

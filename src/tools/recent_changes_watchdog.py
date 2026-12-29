@@ -11,13 +11,13 @@ import os
 import re
 import sys
 import time
-from contextlib import contextmanager
 from datetime import date
 from html.parser import HTMLParser
 from pathlib import Path
 from uuid import uuid4
 
 import requests
+from filelock import FileLock
 
 API = "https://rezero.fandom.com/zh/api.php"
 REPO_ROOT = os.path.dirname(
@@ -217,24 +217,6 @@ def _load_state() -> dict:
     if type(state.get("last_rcid")) is not int:
         raise TypeError("巡查水位缺失或损坏，拒绝重新播种")
     return state
-
-
-@contextmanager
-def _state_lock():
-    """runpy 环境没有项目的 filelock；用随进程退出释放的系统锁，重叠时拒绝操作。"""
-    path = Path(STATE_FILE).with_suffix(".lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as lock:
-        if sys.platform == "win32":
-            import msvcrt
-
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield
 
 
 def _seed_waterline() -> int:
@@ -472,10 +454,11 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] == "status":
         print(_command(_load_state(), args))
         return 0
-    with _state_lock():
+    path = Path(STATE_FILE)
+    with FileLock(path.with_suffix(".lock"), timeout=0):
         state = _load_state()
         output = _command(state, args) if args else _poll(state)
-        write_json(Path(STATE_FILE), state)
+        write_json(path, state)
     print(output)
     return 0
 
