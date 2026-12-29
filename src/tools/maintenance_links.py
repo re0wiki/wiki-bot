@@ -11,7 +11,7 @@ from src import reports
 from src.template_cleanup import _KEEP_RE
 from src.tools.redlinks_audit import red_targets
 from src.wiki_read import page_text, query_pages
-from src.wiki_text import active_text, normalize
+from src.wiki_text import active_text, declarations, normalize
 
 
 def read_pages(site, titles, **kwargs):
@@ -125,16 +125,6 @@ def conflicts(report: str):
                 raise ValueError(f"未能解析候选：{line}")
             cases[match[1]].append((match[2], names))
     return dict(cases)
-
-
-def declarations(text, langs):
-    return [
-        (lang.lower(), name.strip())
-        for lang, name in re.findall(
-            r"\[\[([a-zA-Z-]+):([^\[\]|\n]+)(?:\|[^\[\]\n]*)?\]\]", active_text(text)
-        )
-        if lang.lower() in langs and name.strip()
-    ]
 
 
 def _read_targets(langs, requests, known):

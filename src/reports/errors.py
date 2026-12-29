@@ -55,12 +55,11 @@ def render(previous: str, name: str, code: int | None, detail: str = "") -> str:
         prefix = f"{detail}，" if re.fullmatch(_DETAIL, detail) else ""
         rows[name] = f"{prefix}退出码 {code}"
     items = "\n".join(f"* <code>{key}</code>：{rows[key]}" for key in sorted(rows))
-    return (
-        f"<noinclude>本页由机器人自动维护。[[{reports.ROOT}reports|查看维护总览]]</noinclude>\n\n"
-        "仅列出正式执行失败、尚未成功重跑的任务。模拟和手动中断不更新此表。\n\n"
-        + (items or "（无）")
-        + "\n"
+    notice = reports.detail(
+        f"本页由机器人自动维护。[[{reports.ROOT}reports|查看维护总览]]\n\n"
+        "仅列出正式执行失败、尚未成功重跑的任务。模拟和手动中断不更新此表。"
     )
+    return notice + "\n\n" + (items or reports.detail("（无）")) + "\n"
 
 
 def record(name: str, code: int | None, detail: str = "") -> bool:

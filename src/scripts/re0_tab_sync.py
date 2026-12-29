@@ -762,6 +762,12 @@ def process(
 
 def build_report(leftovers: list[str], mismatches: list) -> str:
     """报告页内容（确定性输出，无变更不触发编辑）。"""
+    problems_by_page = []
+    for base, problems in sorted(mismatches):
+        problems_by_page.append(f"* {reports.link(base)}")
+        problems_by_page.extend(
+            f"** {reports.literal(p)}" for p in sorted(set(problems))
+        )
     lines = [
         "<noinclude>本页由系列导航同步任务自动维护（有变更才编辑）。[[User:IchiSanNi/reports|查看维护总览]]",
         "",
@@ -771,17 +777,14 @@ def build_report(leftovers: list[str], mismatches: list) -> str:
             "以下为本轮后仍未完成项（含需人工项、待激活及未写入候选），规则见系列导航同步 SOP。"
         ),
         "</noinclude>",
-        "=== 未覆盖与未写入遗留 ===",
     ]
-    lines += [f"* {item}" for item in sorted(set(leftovers))] or ["（无）"]
-    lines.append("=== 拆分对应失配 ===")
-    if mismatches:
-        for base, problems in sorted(mismatches):
-            lines.append(f"* {reports.link(base)}")
-            lines += [f"** {reports.literal(p)}" for p in sorted(set(problems))]
-    else:
-        lines.append("（无）")
-    return "\n".join(lines) + "\n"
+    sections = [
+        reports.subsection(
+            "未覆盖与未写入遗留", [f"* {item}" for item in sorted(set(leftovers))]
+        ),
+        reports.subsection("拆分对应失配", problems_by_page),
+    ]
+    return "\n".join(lines) + "\n" + "".join(sections)
 
 
 def main() -> None:

@@ -1,0 +1,138 @@
+# 仅登记人工核实、中文站应保留现有直链的冲突。注释中的修订号供回查，不以正文编辑作废。
+
+# zh oldid=295809：波兰语第 27 卷指向英语第 28 卷。
+["小说:27卷"]
+conflicts = { en = ["Re:Zero Light Novel Volume 27", "Re:Zero Light Novel Volume 28"] }
+direct = [
+    "de:Light Novel Band 27",
+    "en:Re:Zero Light Novel Volume 27",
+    "es:Re:Zero (Volumen 27)",
+    "fr:Re:Zero Light Novel Tome 27",
+    "pl:Re:Zero Light Novel Tom 27",
+    "pt-br:Re:Zero Light Novel Volume 27",
+    "ru:Re:Zero Ранобэ Том 27",
+]
+
+# zh oldid=295810：波兰语第 29 卷指向英语第 28 卷。
+["小说:29卷"]
+conflicts = { en = ["Re:Zero Light Novel Volume 28", "Re:Zero Light Novel Volume 29"] }
+direct = [
+    "de:Light Novel Band 29",
+    "en:Re:Zero Light Novel Volume 29",
+    "es:Re:Zero (Volumen 29)",
+    "fr:Re:Zero Light Novel Tome 29",
+    "pl:Re:Zero Light Novel Tom 29",
+    "pt-br:Re:Zero Light Novel Volume 29",
+    "ru:Re:Zero Ранобэ Том 29",
+]
+
+# zh oldid=295808：乌克兰语第 2 卷指向俄语第 1 卷。
+["小说:2卷"]
+conflicts = { ru = ["Re:Zero Ранобэ Том 1", "Re:Zero Ранобэ Том 2"] }
+direct = [
+    "de:Light Novel/Re:Zero -Starting Life in Another World-/Band 2",
+    "en:Re:Zero Light Novel Volume 2",
+    "es:Re:Zero (Volumen 2)",
+    "fr:Re:Zero Light Novel Tome 2",
+    "nl:Re:Zero Light Novel Volume 2",
+    "pl:Re:Zero Light Novel Tom 2",
+    "pt-br:Re:Zero Light Novel Volume 2",
+    "ru:Re:Zero Ранобэ Том 2",
+    "uk:Re:Zero Ранобе Том 2",
+]
+
+# zh oldid=291355：意大利语合述全系列，中文文库对应英语轻小说分项。
+["小说:文库"]
+conflicts = { en = ["Re:Zero kara Hajimeru Isekai Seikatsu", "Re:Zero kara Hajimeru Isekai Seikatsu (light novel)"] }
+direct = [
+    "en:Re:Zero kara Hajimeru Isekai Seikatsu (light novel)",
+    "it:Re:Zero kara Hajimeru Isekai Seikatsu",
+]
+
+# zh oldid=295198：俄语合篇回链英语上篇，中文中篇对应第二篇。
+["小说:王选前日谈 流血的帝国外交（中篇）"]
+conflicts = { en = ["Royal Selection Prequel, Imperial Diplomacy of Bloodshed Part 1", "Royal Selection Prequel, Imperial Diplomacy of Bloodshed Part 2"] }
+direct = [
+    "en:Royal Selection Prequel, Imperial Diplomacy of Bloodshed Part 2",
+]
+
+# zh oldid=295200：俄语合篇回链英语上篇，中文后篇对应第三篇。
+["小说:王选前日谈 流血的帝国外交（后篇）"]
+conflicts = { en = ["Royal Selection Prequel, Imperial Diplomacy of Bloodshed Part 1", "Royal Selection Prequel, Imperial Diplomacy of Bloodshed Part 3"] }
+direct = [
+    "en:Royal Selection Prequel, Imperial Diplomacy of Bloodshed Part 3",
+]
+
+# zh oldid=291486：西语、葡语经 Witches of Sin 指向 Witch 的章节，中文保留整页。
+["术语:大罪魔女"]
+conflicts = { en = ["Witch", "Witch#Witches of Sin"] }
+direct = [
+    "en:Witch",
+    "es:Brujas del Pecado",
+    "it:Streghe del Peccato",
+    "pt-br:Bruxas do Pecado",
+]
+
+# zh oldid=295349：西语奥托指向俄语爱蜜莉雅。
+["角色:奥托·苏文"]
+conflicts = { ru = ["Отто Сувен", "Эмилия"] }
+direct = [
+    "de:Otto Suwen",
+    "en:Otto Suwen",
+    "es:Otto Suwen",
+    "fr:Otto Suwen",
+    "pl:Otto Suwen",
+    "pt-br:Otto Suwen",
+    "ru:Отто Сувен",
+    "uk:Отто Сувен",
+]
+
+# zh oldid=295360：西语 Framir Suwen 回链到英语 Yaktol Suwen。
+["角色:弗拉米尔·苏文"]
+conflicts = { en = ["Framir Suwen", "Yaktol Suwen"] }
+direct = [
+    "en:Framir Suwen",
+    "es:Framir Suwen",
+    "ru:Фрамир Сувен",
+]
+
+# zh oldid=291761：葡语复制体回链的英语旧名转至消歧义页。
+["角色:琉兹·梅埃尔 (复制体)"]
+conflicts = { en = ["Ryuzu Meyer (copy)", "Ryuzu Meyer (disambiguation)"] }
+direct = [
+    "de:Ryuzu Meyer (Kopie)",
+    "en:Ryuzu Meyer (copy)",
+    "es:Ryuzu Meyer (copia)",
+    "fr:Lewes Meyer (copie)",
+    "pl:Ryuzu Meyer",
+    "pt-br:Ryuzu Meyer (Cópia)",
+    "ru:Рюдзу Мейер (копия)",
+    "uk:Льюїс Мейєр (копія)",
+]
+
+# zh oldid=291762：波兰语合述本体与复制体，回链到英语复制体。
+["角色:琉兹·梅埃尔 (本体)"]
+conflicts = { en = ["Ryuzu Meyer (copy)", "Ryuzu Meyer (original)"] }
+direct = [
+    "de:Ryuzu Meyer (Original)",
+    "en:Ryuzu Meyer (original)",
+    "pl:Ryuzu Meyer",
+    "pt-br:Ryuzu Meyer (Original)",
+    "ru:Рюдзу Мейер (оригинал)",
+]
+
+# zh oldid=295900：波兰语使用小写 felt，法语两个拼写的 pageid 相同。
+["角色:菲鲁特"]
+conflicts = { fr = ["Felt", "felt"] }
+direct = [
+    "de:Felt",
+    "en:Felt",
+    "es:Felt",
+    "fr:Felt",
+    "it:Felt",
+    "nl:Felt",
+    "pl:Felt",
+    "pt-br:Felt",
+    "ru:Фельт",
+    "uk:Фельт",
+]

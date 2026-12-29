@@ -23,6 +23,17 @@ def normalize(title: str) -> str:
     return first_upper(" ".join(title.replace("_", " ").split()))
 
 
+def declarations(text: str, langs: set[str]) -> list[tuple[str, str]]:
+    """按源码顺序取语言直链，保留标题大小写、章节和重复声明。"""
+    return [
+        (lang.lower(), name.strip())
+        for lang, name in re.findall(
+            r"\[\[([a-zA-Z-]+):([^\[\]|\n]+)(?:\|[^\[\]\n]*)?\]\]", active_text(text)
+        )
+        if lang.lower() in langs and name.strip()
+    ]
+
+
 def en_titles(text: str) -> Iterator[str]:
     """按源码顺序，不包含 [[:en:…]]、空目标、章节与显示文字。"""
     for match in _EN.finditer(active_text(text)):
