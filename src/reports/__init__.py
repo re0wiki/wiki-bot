@@ -35,6 +35,7 @@ PARTS = {
 MANUAL = "需要人工处理"
 BLOCKED = "同步受阻"
 EXCLUDED = "按规则跳过"
+REVIEWED = "已核对，保留中文站直链"
 TITLES = PAGES | PARTS | {"reports": "维护总览"}
 
 
@@ -61,47 +62,74 @@ def include(slug: str) -> str:
     return "{{#ifexist:" + title + "|{{" + title + "}}|尚无完整报告。}}"
 
 
+def detail(text: str) -> str:
+    """只在报告单页展示，不进入总览和维护清单。"""
+    return f"<noinclude>{text}</noinclude>"
+
+
+def subsection(title: str, rows: list[str], note: str = "") -> str:
+    """各节自带行尾；空节连标题和换行一起隐藏，避免连续空节留下空段落。"""
+    heading = f"=== {title} ===\n"
+    if not rows:
+        return detail(heading + (note + "\n\n" if note else "") + "（无）\n")
+    intro = detail(note + "\n") + "\n" if note else ""
+    return heading + intro + "\n".join(rows) + "\n"
+
+
+def _section(slug: str) -> str:
+    """由 MediaWiki 在转置时判空，嵌套报告更新不必重写父页。"""
+    title = f"[[{ROOT}{slug}|{TITLES[slug]}]]"
+    body = include(slug)
+    if slug in PARTS:
+        heading = f"'''{title}'''\n"
+        empty = "|" + detail(f"<div>\n{heading}\n（无）\n</div>")
+    else:
+        heading = f"== {title} =="
+        empty = ""
+    # 相邻条件间不留换行；div 使非空节的标题和列表各自从行首开始。
+    return "{{#if:" + body + f"|<div>\n{heading}\n{body}\n</div>" + empty + "}}"
+
+
 def overview() -> str:
-    lines = [
-        "__NOEDITSECTION__",
-        "这里汇总[[User:IchiSanNi/jobs|维护任务]]的失败记录和最近一次完整检查的结果。请在来源页处理问题，不要直接修改报告。",
-        "",
-        "各项独立刷新。任务失败后，未完成的检查仍显示上次完整结果。仅内容变化才编辑；本页不是实时运行监控。",
-    ]
-    for slug, name in PAGES.items():
-        lines.extend(["", f"== [[{ROOT}{slug}|{name}]] ==", include(slug)])
-    return "\n".join(lines) + "\n"
+    check = "\n".join(map(include, PAGES))
+    sections = "".join(map(_section, PAGES))
+    return (
+        "__NOEDITSECTION__\n{{#if:" + check + "|" + sections + "|暂无待处理事项。}}\n"
+    )
 
 
-def render(slug: str, events) -> str:
+def render(slug: str, events, *, reviewed=frozenset()) -> str:
     """已有任务的状态行、fork 的结构化事件在这里统一分级、去重、排序。"""
     from .events import format_issue
 
     groups = defaultdict(set)
     for event in events:
         section, line = format_issue(*event)
-        groups[section].add(line)
+        groups[REVIEWED if event in reviewed else section].add(line)
     # MediaWiki 用空行分段；同一组的列表项之间只能用单换行。
-    blocks = [
-        f"<noinclude>本页由机器人自动维护。[[{ROOT}reports|查看维护总览]]</noinclude>"
-    ]
+    notes = [f"本页由机器人自动维护。[[{ROOT}reports|查看维护总览]]"]
     if slug == "transfer_sync":
-        blocks.append(
+        notes.append(
             "多个中文页指向同一英文页时，机器人不代选搬运或重定向目标。请核对语言链接及是否需要合并。"
         )
     if slug == "cosmetic" and groups:
-        blocks.append("只列未完成的整理步骤。超时项会在下轮重试，不一定需要修改正文。")
+        notes.append("只列未完成的整理步骤。超时项会在下轮重试，不一定需要修改正文。")
+    blocks = [detail("\n\n".join(notes))]
     if slug == "redirect":
-        blocks.append("'''词干重定向'''")
-    for group in (MANUAL, BLOCKED, EXCLUDED):
+        label = "'''词干重定向'''"
+        blocks.append(label if MANUAL in groups or BLOCKED in groups else detail(label))
+    for group in (MANUAL, BLOCKED, EXCLUDED, REVIEWED):
         if rows := groups.get(group):
             items = "\n".join(f"* {row}" for row in sorted(rows))
-            blocks.append(f"'''{group}'''（{len(rows)}）\n{items}")
+            block = f"'''{group}'''（{len(rows)}）\n{items}"
+            blocks.append(
+                detail(block + "\n") if group in (EXCLUDED, REVIEWED) else block
+            )
     if not groups:
-        blocks.append("（无）")
-    for part, name in PARTS.items():
-        if part.startswith(slug + "/"):
-            blocks.extend([f"'''[[{ROOT}{part}|{name}]]'''", include(part)])
+        blocks.append(detail("（无）"))
+    parts = "".join(_section(part) for part in PARTS if part.startswith(slug + "/"))
+    if parts:
+        blocks.append(parts)
     return "\n\n".join(blocks) + "\n"
 
 
@@ -153,4 +181,12 @@ def submit(job: str, batch: maintenance.Batch) -> None:
     if not batch.completed:
         raise SystemExit("未完成全量检查，保留上次报告")
     slug = JOBS[job]
-    update(pwb.Site("zh", "re0"), slug, render(slug, batch.events))
+    site = pwb.Site("zh", "re0")
+    if slug == "interwiki":
+        from .interwiki import reviewed_conflicts
+
+        reviewed = reviewed_conflicts(site, batch.events)
+        text = render(slug, batch.events, reviewed=reviewed)
+    else:
+        text = render(slug, batch.events)
+    update(site, slug, text)

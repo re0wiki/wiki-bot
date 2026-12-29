@@ -447,33 +447,34 @@ def build_report(
         "",
         *(f"* <nowiki>[[en:Category:{name}]]</nowiki>" for name in sorted(excluded)),
         "</noinclude>",
-        "=== 未映射分类 ===",
     ]
-    if unmapped:
-        lines += [
-            f"* {_category_link(name, 'en')}（{count} 个 en 页面使用）"
-            for name, count in sorted(unmapped.items(), key=lambda kv: (-kv[1], kv[0]))
-        ]
-    else:
-        lines.append("（无）")
-    lines.append("=== 映射冲突 ===")
-    lines += [f"* {c}" for c in sorted(conflicts)] or ["（无）"]
-    lines.append("=== 来源缺失（整页暂停同步） ===")
-    lines += [f"* {item}" for item in sorted(missing or [])] or ["（无）"]
-    lines.append("=== Init 覆盖缺失 ===")
-    lines.append(
-        "映射目标由 Init 按标题前缀×后缀带入的分类不写入源码；以下页面未登记"
-        "对应分类——即未归位或缺前缀。同周期新搬运页会短暂出现一轮即消失"
-        "（由 move 归位），持续存在的才需人工处理。"
-    )
-    lines.append("")
-    lines += [
-        f"* {reports.link(page)}（缺 {'、'.join(map(_category_link, sorted(cats)))}）"
-        for page, cats in sorted(init_missing.items())
-    ] or ["（无）"]
-    lines.append("=== 维护提示 ===")
-    lines += [f"* {h}" for h in sorted(hints)] or ["（无）"]
-    return "\n".join(lines) + "\n"
+    sections = [
+        reports.subsection(
+            "未映射分类",
+            [
+                f"* {_category_link(name, 'en')}（{count} 个 en 页面使用）"
+                for name, count in sorted(
+                    unmapped.items(), key=lambda kv: (-kv[1], kv[0])
+                )
+            ],
+        ),
+        reports.subsection("映射冲突", [f"* {c}" for c in sorted(conflicts)]),
+        reports.subsection(
+            "来源缺失（整页暂停同步）", [f"* {item}" for item in sorted(missing or [])]
+        ),
+        reports.subsection(
+            "Init 覆盖缺失",
+            [
+                f"* {reports.link(page)}（缺 {'、'.join(map(_category_link, sorted(cats)))}）"
+                for page, cats in sorted(init_missing.items())
+            ],
+            "映射目标由 Init 按标题前缀×后缀带入的分类不写入源码；以下页面未登记"
+            "对应分类——即未归位或缺前缀。同周期新搬运页会短暂出现一轮即消失"
+            "（由 move 归位），持续存在的才需人工处理。",
+        ),
+        reports.subsection("维护提示", [f"* {h}" for h in sorted(hints)]),
+    ]
+    return "\n".join(lines) + "\n" + "".join(sections)
 
 
 def parse_page_snapshot(page: dict) -> tuple[str, set[str], int]:

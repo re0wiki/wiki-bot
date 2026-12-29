@@ -39,7 +39,7 @@
 
 ## Status
 
-[维护报告](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/reports) 顶部列出[执行失败的任务](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/errors)。通过 `main.py` 正式重跑成功后，该任务会从失败清单移除。下方各项保留最近一次完整检查的结果；检查中断不代表问题已解决。模拟不更新报告。任务说明见 [User:IchiSanNi/jobs](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/jobs)。
+[维护总览](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/reports) 只列待办，[执行失败的任务](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/errors) 排在最前。通过 `main.py` 正式重跑成功后，该任务会从失败清单移除。各子页保留最近一次完整检查的结果，包括[按规则跳过的页面](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/move)和[已核对的跨语言冲突](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/interwiki)。检查中断不清空旧结果，模拟不更新报告。任务说明见 [User:IchiSanNi/jobs](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/jobs)。
 
 ## For AI agents
 

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from collections import Counter
 from subprocess import CalledProcessError, CompletedProcess
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from src.jobs.jobs import jobs
 from src.jobs.run_job import build_cmd
 from src.reports import add, link, publish, render
 from src.scripts import re0_category, re0_tab_sync
+from src.tools.series_nav_audit import transcluded_text
 
 
 def test_scheduled_reports_have_one_owner_and_only_full_jobs_publish():
@@ -63,14 +65,22 @@ def test_report_paragraphs_separate_notices_labels_and_includes():
 
     events = [("item", reports.MANUAL, x) for x in ("甲", "乙")]
     text = render("transfer_sync", events)
-    notice, intro, group, label, child = text.rstrip().split("\n\n")
-    assert notice.endswith("</noinclude>") and intro.startswith("多个中文页")
-    assert group == "'''需要人工处理'''（2）\n* 乙\n* 甲"
-    assert label.endswith("|建页限制]]'''")
-    assert child == reports.include("transfer_sync/targets")
-    assert "</noinclude>\n\n（无）" in render("image_sync", [])
-    assert "'''词干重定向'''\n\n（无）" in render("redirect", [])
-    assert "不要直接修改报告。\n\n各项独立刷新" in reports.overview()
+    detail = text.replace("<noinclude>", "").replace("</noinclude>", "")
+    assert "查看维护总览]]\n\n多个中文页" in detail
+    assert "是否需要合并。\n\n'''需要人工处理'''（2）\n* 乙\n* 甲" in detail
+    assert "多个中文页" not in transcluded_text(text)
+    assert "'''词干重定向'''\n\n（无）" not in transcluded_text(render("redirect", []))
+    for slug in reports.PARTS:
+        parent = render(slug.partition("/")[0], [])
+        body = transcluded_text(parent)
+        assert "词干重定向" not in body and "（无）" not in body
+        assert "{{#if:" + reports.include(slug) in body
+        assert f"|{reports.PARTS[slug]}]]'''\n\n" + reports.include(slug) in body
+    overview = reports.overview()
+    assert "暂无待处理事项。" in overview and "维护任务" not in overview
+    for slug in reports.PAGES:
+        assert "{{#if:" + reports.include(slug) in overview
+        assert "尚无完整报告。" in reports.include(slug)
 
 
 def test_report_markup_does_not_leave_empty_paragraphs_before_headings():
@@ -82,6 +92,11 @@ def test_report_markup_does_not_leave_empty_paragraphs_before_headings():
         assert "\n\n</noinclude>\n===" not in text
     assert "持续存在的才需人工处理。\n\n（无）" in cat
     assert "\n__NOEDITSECTION__\n\n" not in reports.overview()
+    mixed = re0_category.build_report(Counter({"A": 1}), [], ["补映射"], set(), {})
+    visible = re.sub(r"<noinclude>.*?</noinclude>", "", mixed, flags=re.DOTALL)
+    assert "\n\n\n" not in visible.strip()
+    redirect = render("redirect", [("item", reports.MANUAL, "词干问题")])
+    assert "}}\n\n{{#if:" not in redirect
 
 
 def test_empty_tab_inventory_cannot_clear_last_report(monkeypatch):
@@ -107,6 +122,42 @@ def test_reports_transclude_only_work_queues():
     assert (
         "[[:Category:示例]]" in bad and "[[Category:" not in bad and "{{T}}" not in bad
     )
+
+
+def test_overview_omits_empty_sections_but_keeps_details_and_active_rows():
+    from src import reports
+    from src.reports import errors
+
+    for empty in (
+        render("image_sync", []),
+        errors.render("", "move", 0),
+        re0_category.build_report(Counter(), [], [], {"Excluded"}, {}),
+        re0_tab_sync.build_report([], []),
+    ):
+        assert "（无）" in empty and not transcluded_text(empty).strip()
+    failure = errors.render("", "move", 1)
+    assert "* <code>move</code>：退出码 1" in failure
+    failed = transcluded_text(failure)
+    assert "退出码 1" in failed and "模拟" not in failed
+    cat = re0_category.build_report(
+        Counter({"War": 3}), [], ["提示"], {"Excluded"}, {"待归位": ["角色"]}
+    )
+    work = transcluded_text(cat)
+    assert "未映射分类" in work and "War" in work and "待归位" in work
+    assert "维护提示" in work and "提示" in work and "Init 覆盖缺失" in work
+    for label in ("映射冲突", "来源缺失", "（无）", "持续存在", "不同步"):
+        assert label in cat and label not in work
+    tab = transcluded_text(re0_tab_sync.build_report([], [("甲", ["原因"])]))
+    assert "未覆盖" not in tab and "拆分对应失配" in tab and "** 原因" in tab
+    cosmetic = render("cosmetic", [("cosmetic", "示例", "method", "Timeout")])
+    assert "下轮重试" in cosmetic and "下轮重试" not in transcluded_text(cosmetic)
+    assert reports.BLOCKED in transcluded_text(cosmetic)
+    skipped = ("item", reports.EXCLUDED, "例外")
+    assert not transcluded_text(render("move", [skipped])).strip()
+    mixed = transcluded_text(
+        render("move", [skipped, ("item", reports.MANUAL, "冲突")])
+    )
+    assert "冲突" in mixed and "例外" not in mixed and reports.EXCLUDED not in mixed
 
 
 def test_fork_emits_structured_errors_only_during_capture(monkeypatch):
@@ -255,6 +306,66 @@ def test_fork_interwiki_both_abort_paths(tmp_path, monkeypatch):
         ("interwiki", "源2", "en", "Bar", "Foo"),
     ]
     assert not (tmp_path / "autonomous_problems.dat").exists()
+
+
+def test_interwiki_review_matches_only_exact_candidates_and_all_direct_links(
+    wiki, monkeypatch
+):
+    from src import reports
+    from src.tools.maintenance_links import conflicts
+
+    site, pages, writes = wiki
+    site.family.langs = {"zh", "en", "es", "it", "pt-br", "fr"}
+    monkeypatch.setattr(pwb, "Site", lambda *a: site)
+    name = "术语:大罪魔女"
+    target = reports.ROOT + "interwiki"
+    case = ("interwiki", name, "en", "Witch#Witches of Sin", "Witch")
+    links = "[[it:Streghe del Peccato]][[en:Witch]][[es:Brujas del Pecado]][[pt-br:Bruxas do Pecado]]"
+    page = {"title": name, "ns": 0}
+    site.simple_request = Mock()
+    site.simple_request.return_value.submit.return_value = {"query": {"pages": [page]}}
+
+    def submit(*events):
+        reports.submit(
+            "interwiki", maintenance.Batch(events=list(events), completed=True)
+        )
+        return transcluded_text(pages[target]).strip()
+
+    # 新冲突即便与已审条目同页，也不默认忽略或触发额外读站。
+    changed = (*case[:-1], "New")
+    assert "New" in submit(changed)
+    site.simple_request.assert_not_called()
+    slot = {"content": links}
+    page["revisions"] = [{"revid": 1, "slots": {"main": slot}}]
+    assert not submit(case)
+    assert "已核对" in pages[target] and name in conflicts(pages[target])
+    assert site.simple_request.call_args.kwargs["titles"] == name
+    assert not submit(case, case)
+    assert len(writes) == 2
+    other = ("interwiki", name, "fr", "Witch", "Witch#Witches of Sin")
+    work = submit(case, other, ("invalid", name))
+    assert "fr 有多个候选" in work and "en 有多个候选" not in work
+    assert "无法读取页面" in work and "需要人工处理'''（1）" in work
+    page["revisions"][0].update(revid=2)
+    slot["content"] = "正文[[:fr:X]]<!--[[fr:Y]]-->" + links
+    assert not submit(case)
+    for drift in (
+        links.replace("en:Witch", "en:Witch#Witches of Sin"),
+        links.replace("es:Brujas", "es:Otras"),
+        links.replace("[[en:Witch]]", ""),
+        links + "[[fr:Ajout]]",
+        links + "[[en:Witch]]",
+    ):
+        slot["content"] = drift
+        assert "en 有多个候选" in submit(case)
+    del page["revisions"]
+    page["missing"] = True
+    assert "en 有多个候选" in submit(case)
+    before = len(writes)
+    site.simple_request.return_value.submit.return_value = {"query": {"pages": []}}
+    with pytest.raises(ValueError, match="响应标题"):
+        submit(case)
+    assert len(writes) == before
 
 
 def test_move_issues_are_actionable_and_exclusions_are_separate(monkeypatch):
