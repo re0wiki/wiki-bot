@@ -13,7 +13,8 @@ Re:Zero Fandom Wiki（<https://rezero.fandom.com/zh>）的维护机器人，基�
 ## 环境与验证
 
 - 在仓库根用 `uv run python …`，不依赖 PATH 上的解释器。pywikibot 从仓库根发现 `user-config.py`。
-- `pwb/` 是定制 fork 子模块，行为清单见 `docs/pywikibot-fork.md`。更新前加载 **pywikibot-update**；push 由用户执行。
+- 主仓只长期保留 `main`。日常改动在 `main` 上验证并提交；大规模重构、实验性功能和高风险改动从 `main` 开临时分支，走 PR，CI 通过后再合并。主仓和子模块均由用户推送。
+- `pwb/` 是定制 fork 子模块，行为清单见 `docs/pywikibot-fork.md`。更新前加载 **pywikibot-update**。
 - 离线验证：`uv run pytest tests/`、`uv run ruff check`、`uv run ruff format --check`、`uv run ty check`。检查范围含 `src/oneoff/`，不要手动扩大到 `pwb/`、`logs/`。新增带 shebang 的脚本注意 Linux 可执行位（Windows 可用 `git update-index --chmod=+x`）。
 - `user-password.py` 与 `secrets.json` 由程序自行加载，勿读、勿打印、勿提交。
 
