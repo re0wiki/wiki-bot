@@ -189,6 +189,27 @@ def apply_translation(text):
     return text
 
 
+def test_three_idiots_title_keeps_part_and_original():
+    old = "三傻同行！诅咒的女神像篇"
+    new = "三笨蛋出发！被诅咒的女神像篇"
+    for part in "前中后":
+        suffix = f"（{part}篇）"
+        source = f"小说:{old}{suffix}"
+        target = f"小说:{new}{suffix}"
+        assert mv.resolve_move(source) == (target, None)
+        assert mv.resolve_move(target) == (None, None)
+        assert apply_translation(f"[[{source}|{old}]]") == f"[[{target}|{new}]]"
+    assert apply_translation("三傻同行！ 被诅咒的女神像篇") == new
+    original = f"<!--as-is-->{old}<!--/as-is-->\n[[File:{old}.jpg]]"
+    assert apply_translation(original) == original
+
+
+def test_character_names_keep_source_text():
+    assert apply_translation("霍基·马尔修波") == "霍吉·马尔修波"
+    text = "Reborn was reborn. [[en:Reborn]]\n| name_ja = リボーン"
+    assert apply_translation(text) == text
+
+
 QUALIFIED_NAMES = [
     ("米尔德·阿拉姆", "米尔蒂·阿拉姆"),
     ("米路德·阿拉姆", "米尔蒂·阿拉姆"),
