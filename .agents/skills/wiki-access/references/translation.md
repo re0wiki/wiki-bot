@@ -4,6 +4,10 @@
 
 ## 干跑与审查
 
+**先分清外文原题和中文异写。** `translations.py` 的 `en`、`ja` 是对照字段，不会触发 `move` 或 `fix:translation`。不要为移动标题把原文登记为无条件别名（如人名 `Reborn` 也会命中英文正文的 `reborn`）。中文异写按下文对账；规则未覆盖的外文原题，按已批准的标题对另批运行 [movepages](../../../../docs/pywikibot-scripts.md#常见任务选用)，避免在对账期间改变页面范围。
+
+枚举子页时区分正文和重定向（如 `/图库` 与 `/Image Gallery`）。要逐对移动正文时用 `-nosubpages`，单列实际子页；保留旧入口，把原有重定向直接指向新标题。核对移动前后页面 ID、源码 `[[en:…]]` 和裸词干终点，再对照首段、信息框、目录、Tab 和[站点导航](../../../../docs/wiki-structure.md#站点导航)的目标与显示名。日文原题、文件名和导航消息键不随显示名改写。
+
 ```bash
 mkdir -p logs && (set -C; uv run python main.py move fix:translation -s > logs/dry.log 2>&1)
 ```

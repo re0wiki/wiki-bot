@@ -121,6 +121,12 @@ ENTRIES: list[Entry] = [
         note="角色；姓：多鲁特洛",
     ),
     Entry(
+        std="平平常常的一天",
+        ja="なんてことのない一日",
+        en="An Ordinary Day",
+        note="短篇；见 Art Works Re:BOX 2 掌篇集目录",
+    ),
+    Entry(
         std="安娜塔西亚",
         ja="アナスタシア",
         en="Anastasia",
@@ -154,6 +160,13 @@ ENTRIES: list[Entry] = [
         en="Appa",
         aliases=("[凛淋萍]果",),
         note="术语",
+    ),
+    Entry(
+        std="阿尔巴雷斯特",
+        ja="アルバレスト",
+        en="Arbalest",
+        aliases=("阿尔巴列斯特",),
+        note="角色；全名 阿尔巴雷斯特·伊斯卡尔。民间译名",
     ),
     Entry(
         std="调停者",
@@ -516,6 +529,11 @@ ENTRIES: list[Entry] = [
         note="角色；全名 柯林·拉布里尔",
     ),
     Entry(
+        std="米雷斯塔龙背桥崩塌事件",
+        en="Collapse of Milesta Dragon-Back Bridge",
+        note="事件；据地名「米雷斯塔龙背桥」拟名",
+    ),
+    Entry(
         std="康伍德",
         ja="コンウッド",
         en="Conwood",
@@ -581,6 +599,12 @@ ENTRIES: list[Entry] = [
         en="Dain",
         aliases=("岱因",),
         note="角色",
+    ),
+    Entry(
+        std="丹顿",
+        ja="ダンドン",
+        en="Dandon",
+        note="角色；全名 丹顿·伊斯卡尔",
     ),
     Entry(
         std="达芙妮",
@@ -822,6 +846,11 @@ ENTRIES: list[Entry] = [
         en="Emerada",
         aliases=("[埃爱艾][梅美]拉[妲达]",),
         note="角色；全名 艾美拉达·卢克尼卡",
+    ),
+    Entry(
+        std="库格尔施赖伯城之战",
+        en="Emergence of Kugelschreiber Castle",
+        note="事件；见角色:库珥修·卡尔斯腾/关系",
     ),
     Entry(
         std="爱蜜莉雅",
@@ -1136,6 +1165,12 @@ ENTRIES: list[Entry] = [
         note="全名 加菲尔·丁赛尔",
     ),
     Entry(
+        std="加菲尔·丁赛尔的幕后斡旋奋斗记",
+        ja="ガーフィール・ティンゼルの根回し奮闘記",
+        en="Garfiel Tinzel's Behind the Scenes Struggle Record",
+        note="短篇。自拟",
+    ),
+    Entry(
         std="葛利奇",
         ja="ガリッチ",
         en="Garitch",
@@ -1267,6 +1302,12 @@ ENTRIES: list[Entry] = [
         en="Great Disaster",
         aliases=("大灾(?!难|厄|害|祸)",),
         note="术语；第九章事件。大灾 为 wiki 旧写法",
+    ),
+    Entry(
+        std="大逃亡",
+        ja="大逃走",
+        en="Great Escape",
+        note="事件；见小说:45卷",
     ),
     Entry(
         std="大兔",
@@ -1463,6 +1504,13 @@ ENTRIES: list[Entry] = [
         note="角色；姓：李凯尔特、阿珍",
     ),
     Entry(
+        std="霍吉",
+        ja="ホギー",
+        en="Hogey",
+        aliases=("霍基",),
+        note="角色；全名 霍吉·马尔修波",
+    ),
+    Entry(
         std="保莉",
         ja="ホーリィ",
         en="Holly",
@@ -1571,6 +1619,12 @@ ENTRIES: list[Entry] = [
             "依鲁鲁库斯",
             "伊鲁[克库]斯",
         ),
+    ),
+    Entry(
+        std="伊斯卡尔",
+        ja="イスカール",
+        en="Iscar",
+        note="姓；阿尔巴雷斯特·伊斯卡尔、丹顿·伊斯卡尔",
     ),
     Entry(
         std="伊索尔德",
@@ -1866,6 +1920,12 @@ ENTRIES: list[Entry] = [
         note="角色",
     ),
     Entry(
+        std="露琪艾蕾卡",
+        ja="ルチエレカ",
+        en="Lucierica",
+        note="角色。民间译名",
+    ),
+    Entry(
         std="卢克尼卡",
         ja="ルグニカ",
         en="Lugunica",
@@ -1993,6 +2053,12 @@ ENTRIES: list[Entry] = [
         en="Marone",
         aliases=("[玛马][洛罗]妮",),
         note="全名 玛洛妮·里兹本",
+    ),
+    Entry(
+        std="马尔修波",
+        ja="マルシュポ",
+        en="Marshepo",
+        note="姓；霍吉·马尔修波",
     ),
     Entry(
         std="马斯卡莱德",
@@ -2187,6 +2253,12 @@ ENTRIES: list[Entry] = [
         ja="モグロ",
         en="Moguro",
         aliases=("莫古洛",),
+    ),
+    Entry(
+        std="莫卡涅",
+        ja="モカネ",
+        en="Mokane",
+        note="角色；约希卡的妹妹。自拟",
     ),
     Entry(
         std="莫雷洛",
@@ -2400,6 +2472,12 @@ ENTRIES: list[Entry] = [
         note="迪克尔·奥斯曼",
     ),
     Entry(
+        std="奥托·苏文的静养奋斗记",
+        ja="オットー・スーウェンの安静奮闘記",
+        en="Otto Suwen's Recuperation Struggle Record",
+        note="短篇。自拟",
+    ),
+    Entry(
         std="欧鲁佐",
         ja="オウルーゾ",
         en="Oulouzo",
@@ -2569,6 +2647,12 @@ ENTRIES: list[Entry] = [
         note="角色；姓：梅尔蒂、梅尔蒂 (虚假的王选候补)",
     ),
     Entry(
+        std="暂定雷姆的疑心暗鬼/鬼亦有情篇",
+        ja="暫定レムの疑心暗鬼/鬼の目にも涙編",
+        en="Provisional Rem's Paranoia / Even the Most Hardhearted Oni Can Be Moved to Tears",
+        note="短篇；见特典SS目录",
+    ),
+    Entry(
         std="帕克",
         ja="パック",
         en="Puck",
@@ -2651,16 +2735,51 @@ ENTRIES: list[Entry] = [
         note="角色",
     ),
     Entry(
+        std="Re:Zero 轶事集",
+        en="Re:Zero Anecdotes",
+        note="长月达平在社交平台发表的短篇合集。自拟",
+    ),
+    Entry(
+        std="角色歌专辑",
+        ja="キャラクターソングアルバム",
+        en="Re:Zero Character Song Album",
+        note="音乐专辑",
+    ),
+    Entry(
+        std="角色歌专辑2",
+        ja="キャラクターソングアルバム2",
+        en="Re:Zero Character Song Album 2",
+        note="音乐专辑",
+    ),
+    Entry(
+        std="角色歌专辑3",
+        ja="キャラクターソングアルバム3",
+        en="Re:Zero Character Song Album 3",
+        note="音乐专辑",
+    ),
+    Entry(
         std="禁书与谜之精灵",
         ja="禁書と謎の精霊",
         en="Re:Zero Forbidden Book and the Mysterious Spirit",
         aliases=("禁书与迷之精灵",),
     ),
     Entry(
+        std="冰结之绊原声音乐集",
+        ja="OVA「Re:ゼロから始める異世界生活 氷結の絆」オリジナルサウンドトラック",
+        en="Re:Zero Frozen Bond Original Soundtrack",
+        note="音乐专辑",
+    ),
+    Entry(
         std="莉亚拉",
         ja="リアラ",
         en="Reala",
         note="角色；全名 莉亚拉·汤普森；婚前名 莉西亚·霆杰尔（不同日文名）另记录，不互转",
+    ),
+    Entry(
+        std="里博恩",
+        ja="リボーン",
+        en="Reborn",
+        note="角色。民间译名",
     ),
     Entry(
         std="雷金",
@@ -2989,6 +3108,12 @@ ENTRIES: list[Entry] = [
         note="角色",
     ),
     Entry(
+        std="圣女会",
+        ja="聖女連",
+        en="Saintess Sect",
+        note="组织。自拟",
+    ),
+    Entry(
         std="莎克拉",
         ja="サクラ",
         en="Sakura",
@@ -3212,6 +3337,12 @@ ENTRIES: list[Entry] = [
         note="角色；全名 希尔菲·埃尔玛特",
     ),
     Entry(
+        std="塔比特",
+        ja="タビット",
+        en="Tabito",
+        note="角色；农场主人。自拟",
+    ),
+    Entry(
         std="塔露兹",
         en="Talutes",
         note="游戏:Lost in Memories 甜点名。语料无据，LLM 自拟",
@@ -3290,6 +3421,71 @@ ENTRIES: list[Entry] = [
         std="青炎之刻印",
         en="The Engravement of the Blue Flame",
         note="游戏:Lost in Memories 伊格莱西亚家传承印记。语料无据，LLM 自拟",
+    ),
+    Entry(
+        std="新生狼之国/佛拉基亚华丽皇妃的工作",
+        ja="新生狼の国／華麗なるヴォラキア皇妃のお仕事",
+        en="The Land of Nascent Wolves / The Magnificence of the Eminent Empress Consort of Vollachia",
+        note="短篇；与「佛拉基亚华丽皇帝的工作」为不同篇目",
+    ),
+    Entry(
+        std="剑圣黎明谭 ～无赖徒步旅行记Ⅱ～",
+        ja="剣聖黎明譚　～無頼道中膝栗毛Ⅱ～",
+        en="The Tale of the Sword Saint's Dawn: ~Along the Treacherous Road on Shank's Mare II~",
+        note="短篇。自拟",
+    ),
+    Entry(
+        std="剑圣黎明谭 ～无赖徒步旅行记～",
+        ja="剣聖黎明譚　～無頼道中膝栗毛～",
+        en="The Tale of the Sword Saint's Dawn: ~Along the Treacherous Road on Shank's Mare~",
+        note="短篇。自拟",
+    ),
+    Entry(
+        std="三笨蛋出发！被诅咒的女神像篇",
+        ja="三馬鹿が行く！呪われた女神像編",
+        en="The Three Idiots Set Out! Cursed Goddess Statue Episode",
+        aliases=(
+            "三傻同行！诅咒的女神像篇",
+            "三傻同行！被诅咒的女神像篇",
+            "三傻同行！ 被诅咒的女神像篇",
+        ),
+        note="短篇；正传第16、17卷译注引题",
+    ),
+    Entry(
+        std="三笨蛋出发！恋爱应援团篇",
+        ja="三馬鹿が行く！恋の応援団編",
+        en="The Three Idiots Set Out! The Cheering Squad of Love Episode",
+        note="短篇；系列名据正传第16、17卷译注，副题自拟",
+    ),
+    Entry(
+        std="三笨蛋出发！迷路军团大搜索篇",
+        ja="三馬鹿が行く！迷子軍団大捜索編",
+        en="The Three Idiots Set Out! The Great Manhunt for the Missing Child Battalion Episode",
+        note="短篇；系列名据正传第16、17卷译注，副题自拟",
+    ),
+    Entry(
+        std="多难的亲龙王国/王选候补风云录",
+        ja="多難親竜王国／王選候補波乱万丈録",
+        en="The Troubled Dragon Kingdom / The Royal Selection Candidate's Turbulence Record",
+        note="短篇。自拟",
+    ),
+    Entry(
+        std="魔女的茶会之余 Witch Trials（前篇）",
+        ja="魔女のアフターティーパーティー／Witch Trials（前編）",
+        en="The Witch's After Tea Party / Witch Trials Part 1",
+        note="短篇；沿用日文原题中的英文副题",
+    ),
+    Entry(
+        std="魔女的茶会之余 Witch Trials（中篇）",
+        ja="魔女のアフターティーパーティー／Witch Trials（中編）",
+        en="The Witch's After Tea Party / Witch Trials Part 2",
+        note="短篇；沿用日文原题中的英文副题",
+    ),
+    Entry(
+        std="魔女的茶会之余 Witch Trials（后篇）",
+        ja="魔女のアフターティーパーティー／Witch Trials（後編）",
+        en="The Witch's After Tea Party / Witch Trials Part 3",
+        note="短篇；沿用日文原题中的英文副题",
     ),
     Entry(
         std="特雷西亚",
@@ -3377,6 +3573,12 @@ ENTRIES: list[Entry] = [
         ja="トネリコ",
         en="Tonerico",
         note="角色；姓：希洛洛",
+    ),
+    Entry(
+        std="托尔内尔",
+        ja="トルネル",
+        en="Tornel",
+        note="角色",
     ),
     Entry(
         std="托斯卡",
@@ -3619,6 +3821,12 @@ ENTRIES: list[Entry] = [
         note="术语。官方：强欲魔女 65 处（贪婪魔女/贪欲魔女 0），wiki 异写收编",
     ),
     Entry(
+        std="魔女战争",
+        ja="魔女戦争",
+        en="Witch Wars",
+        note="事件",
+    ),
+    Entry(
         std="魔兽",
         ja="魔獣",
         en="Witchbeast",
@@ -3645,6 +3853,12 @@ ENTRIES: list[Entry] = [
         note="角色；姓：赫莱茵",
     ),
     Entry(
+        std="约希卡",
+        ja="ヨヒカ",
+        en="Yohika",
+        note="角色；莫卡涅的姐姐。自拟",
+    ),
+    Entry(
         std="尤尔娜",
         ja="ヨルナ",
         en="Yorna",
@@ -3652,6 +3866,12 @@ ENTRIES: list[Entry] = [
             "约尔娜",
             "夜鸣",
         ),
+    ),
+    Entry(
+        std="在雪的尽头呼唤你的名字",
+        ja="雪の果てに君の名を",
+        en="Your Name is When the Snow Ends",
+        note="歌曲。民间译名",
     ),
     Entry(
         std="尤里托",

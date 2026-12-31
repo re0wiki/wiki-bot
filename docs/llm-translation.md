@@ -94,13 +94,21 @@
 5. 翻译正文、参数中的英文散文、链接显示文字和未归一的标题；引号用「」。用注入的已裁决译名与 wiki 通行译名。骨架中保留的 zh 中文字段等原样不动。对照 zh 现文，优质原创段落保留，低质量的舍弃并说明取舍。骨架存疑时查 `<slug>.body.en.txt`。
 6. 仅当对照 en 全文确认无增量（含发售日期、封面、出处等，不能只看 zh 是否已译）且 zh 无英文残留，才用 `skip <slug> "en 无增量"`，只打标后直接报告。限未发布、无未决写入且线上仍为备料修订和原文的非重定向页。失败保留现场并报告，不手工贴标或改跑 `publish`。
 7. **表外专名当场自行裁决并登记到 `translations.py`**。注入候选和翻译中自行发现的专名同样处理：
-   - 查 `std`、`en`、`aliases` 确认未登记。核对 wiki 线索（zh 目标页、`name_ja` 或搜索结果）是否同一实体，缺项自行取证。姓与名分记，组成词已登记的全名不另建条目。
-   - 在 `../re0-corpus` 按 `docs/translation-discovery-runtime.md` 核对外发与计费授权；不明确时只做本地核查或加 `--offline` 回放。本页源名去重后先批量运行 `uv run python scripts/find_translation.py "源名一" "源名二" --direction en:zh-CN --target-authority official`，同批另查 `--target-authority official-derived`（青文转简）、`--target-authority fan-translation`（民汉）；青文原繁用 `--direction en:zh-TW`（仅 `official-derived`）。原繁和转简同源，不重复计票。
-   - 先确认退出码为零。stdout 按实际 Tab 分五列（源名、状态、候选、目标范围计数、分资源明细），保留末尾空列，逐字符还原单元格中的 `\\`、`\t`、`\r`、`\n` 再计数或登记。审查路径见 stderr。发现只提供对齐线索，**不替代计数与裁决**。工具报错时记录并继续 wiki 与本地计数核查；报错、`no-source-hit`、歧义、空候选及占位零都不是已核实的零命中。
-   - 在语料库根用 `uv run python scripts/count_names.py 写法…` 一次精确计数全部候选、wiki 写法和异写（官方简中首选文本，排除未核 OCR，按非重叠子串计）。青文和民汉分别看对应范围的 `target_count` 及分资源明细，不混算。**官方简体（天闻角川） > 官方繁体（青文） > 民间译名**；官方简中不一致取出现最多者。记录低层差异，不用低层覆盖高层。只有全部候选经核实均零命中才参考表内同音节用字自拟。
+   - 先按下方「译名取证」核对。姓与名分记，组成词已登记的全名不另建条目。只有全部候选经核实均零命中才参考表内同音节用字自拟。
    - 先分清同词异写和不同称谓（如普勒阿得斯监视塔与贤者塔）。同词冲突按来源优先级取 `std`，wiki 写法记入 `note` 并报告。确认的同词异写一并写入 `aliases`，只写简体，可带防误伤条件或字符类。`ja` 只用同粒度且可靠的 `name_ja`，否则省略；`note` 记裁决依据，如官方次数或自拟时逐候选的零命中。按 en 忽略大小写插入 `Entry`，空 en 置尾按 std 排序。
    - 回 wiki-bot 根目录运行 `uv run pytest tests/test_translation.py -q`。通过后每个有登记的 tick 提交一次，消息 `feat(translation): add X, Y（<页面>）` 写入 `scratch/_msg_<slug>.txt`，用 `git commit -F` 读取本次文件。
 8. 报告处理或跳过的页面、原创段落取舍、未解析内链、新登记专名、冲突和失败（如有）。
+
+### 译名取证
+
+普通核查、拟名和管线共用以下步骤。查名只提供候选，不授予登记或发布权限。
+
+1. **确定所指。** 查 `translations.py` 的 `std`、`ja`、`en`、`aliases`，对照 wiki 目标页、`name_ja` 和上下文。只核实已有中文写法时直接做最后一步；缺少目标版本的译名时先查候选，再考虑拟名。以下命令在 `../re0-corpus` 根运行。
+2. **按原名查候选。** 直接运行 `uv run python scripts/find_translation.py --direction ja:zh-CN --target-authority official 源名…`；没有可靠日文原名或证据不足时用英文 `--direction en:zh-CN` 补查。脚本复用缓存，缺项按项目配置调用外部模型并可能计费，无需逐批请示。仅在明确要求离线或只验缓存时加 `--offline`。环境与外发范围见语料库的 `docs/translation-discovery-runtime.md`。
+3. **按来源分查。** 同语种源名去重后分批查天角、青文转简（`--target-authority official-derived`）和民汉（`--target-authority fan-translation`）。青文原繁用 `--direction ja:zh-TW` 或 `--direction en:zh-TW`，只选 `official-derived`；原繁和转简同源，不重复计票。
+4. **整名查不到再拆词。** 人名分查姓、名，用全名消歧；作品分查系列名、副标题和核心词，去掉分篇标记补查，注意原文标点。日文长短词分批查，同批长词可能使其内部的短词被判为歧义。保留各词与原题的对应关系，不能把局部命中拼成官方全题。新卷和未收录短篇另查发行资料、民译和站内用例；歌曲、专辑核对官网，编辑性标题核对所指。
+5. **判读结果。** 退出码为零才读本批五列 TSV，保留末尾空列，按 `docs/translation-audit.md`「单命令直接查名」解码。`target-not-missing` 表示表中已有目标，`no-source-hit` 是源名未命中，`no-target` 是同作品缺目标资源。以上状态、歧义、空候选和占位零都不证明中文零命中。缓存缺失只表示无法完整回放，未限定离线时用默认命令补查未完成项。已派发但结果不明时先对账，不盲目重发；不能续跑的单列并转本地核查。
+6. **回原文核实。** 候选**不替代计数与裁决**。用 `uv run python scripts/count_names.py 写法…` 批量核对官方简中的候选、wiki 写法和异写；青文和民汉分层看 `target_count` 及分资源明细。用 `scripts/search.py` 查上下文，青文和民汉须按语言、来源筛选并加 `--all-editions` 才能覆盖非首选版。排除不同实体、称谓和长名内的子串。**官方简体（天闻角川） > 官方繁体（青文） > 民间译名**；官方简中有异写时按同一称谓的可比用例取出现最多者，保留分布和其他版本的差异。
 
 ## 运行与署名
 
