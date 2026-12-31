@@ -7,6 +7,7 @@
 - `src/scripts/re0_transferbot.py` 比对 en 主空间非重定向标题与 zh 主空间全部标题。zh 同名重定向也算存在；缺失标题若已有 zh 正文通过源码 `[[en:X]]` 声明对应，则建指向该正文的重定向，不重复搬运。新搬正文剥掉匹配的 en 分类行，加入页首、来源链接和 `[[Category:新搬运待整理]]`。后者是人工整理队列，处理后摘除。
 - 改前缀走 bot 移动，不手工替换全站。`src/scripts/re0_move.py` 的 `TITLE_PATTERNS` 管季、卷、话和子页等整题模式；译名规则归一标题。季名与图库分栏共用 `user-fixes.py` 的 `SEASONS`。无前缀的非子页可按 en 登记分类归位；与 en 原题一致时，题中的冒号和两侧有空格的 ` / ` 不代表前缀或子页。`classify_prefix` 遇消歧义或未能消解的多命中跳过。
 - 目标已存在时留给人工合并；`-simulate` 同样记录本轮已计划占用的规范站内目标并预报后续同目标冲突（跳过日志与正式一致），移动失败的项不计入已移源也不占用目标。移动通常留重定向，核对联动子页；退役子页另见下文。
+- `re0_redirect` 为 `前缀:词干` 补建缺失的裸词干重定向。前缀不必在 `PSEUDO_PREFIXES` 中：允许多出无害的跳转，但源和目标都须是本站主空间标题。不要据此把未登记前缀当成正式分类。
 
 ## 页首与图库
 
@@ -14,13 +15,15 @@
 - `src/scripts/re0_gallery.py` 只处理主空间（ns0）非重定向页（生成器 `-catr:图库` 成员里的文件、模板、分类页与重定向均跳过；普通 ns0 由分类范围加源码 en 链接准入，不要求固定 `/图库` 后缀），从 zh **源码**解析 `[[en:...]]`，不用 `iterlanglinks`。**摘掉 en 链接即退出图库同步**。例如沃尔夫的图库保留专属内容，不跟随 en 合并页的图库。
 - 按源码顺序同步开闭标签均为小写的 `<gallery>`。**同页保留中文站专属图时，另用 `<Gallery>…</Gallery>`**（如 `游戏:DEATH OR KISS/图库`），不占同步序号。数量不一致时，仅在双方各有一个字面 `<tabber>` 块时才尝试整体替换该块；若会覆盖中文分栏内不参与同步的图库，或替换后数量仍不一致，则跳过并报错。
 - 字面 `<tabber>` 内直接调用的 `{{#tag:tabber|正文}}` 是内层分栏，正文里的图库同样参与同步。普通模板、参数、其他解析函数、`#tag` 属性和禁用区不参与对齐。`fix:gallery` 只翻译各层首栏和本层分隔符（外层 `|-|`，内层 `{{!}}-{{!}}`）后的标签，不改文件名、图注或散文。
-- 合并后先做全页 cosmetic，单项格式错误跳过该方法，不吞取数与保存故障。再以整页为上下文，依次回放图注重定向解链（与 `fixing-redirects` 共用取表及解链逻辑，图库任务内缓存重定向表）、`fix:HTML`、`fix:translation`、`fix:isbn`、`fix:specialpages`、`fix:misc`，只取回放后的受管图库块参与比较，保留跨行、跨块的 `<!--as-is-->` 保护。图注可规范化，但 `fix:anti-ve` 不得将图注内的 `<br>` 拆为换行。
-- 文件身份跨任务共享保护：图库每行首字段（不分标签大小写，含无扩展名视频）、文件链接目标和图片/封面参数中的裸文件名是文件标识，不当散文替换（`isbn`、`HTML`、`specialpages` 与 `translation`/`misc`/`date` 一样经 `overlaps_filename` 跳过文件名区间）。重定向解链在同步图库内由图库前置产出最终写法，`fixing-redirects` 复跑零改；普通正文与未挂 en 链接的摘链页图库仍由 `fixing-redirects` 正常修正一次后收敛。固定 en 输入复跑时，图库和每个后续整理步骤都应无多余保存。
+- 合并后先做全页 cosmetic，单项格式错误跳过该方法，不吞取数与保存故障。`re0_gallery.normalize_gallery_captions` 再按整页上下文回放重定向解链和下游规则，只取受管图库块，保留跨行、跨块的 `<!--as-is-->` 保护。图注可规范化，`fix:anti-ve` 不得将图注内的 `<br>` 拆为换行。
+- 图库每行首字段（不分标签大小写，含无扩展名视频）、文件链接目标和图片/封面参数中的裸文件名是文件标识，不当散文替换（见 `src/media_protection.py`）。同步图库的图注应已解链；普通正文和摘链图库仍由 `fixing-redirects` 修正。固定 en 输入复跑，图库和下游整理都应无多余保存。
+- 文件同步与图库正文分开。`re0_image` 补缺、更新普通图片，不因 en 删除或改名而清理 zh 旧文件：保留旧图通常无害，删除还须同步更新引用。外部视频只补缺，按 ID 查重。
 - 系列导航用 `Tab/*` 与 `{{Tab}}`，增补与合并、拆分按 **series-nav-sync** 审计。信息框用 `Infobox X`（X 小写英文），搬运映射见 `src/jobs/jobs.py` 的 `_template_replacements`。模板索引在 `ReZero Wiki:模板`，注音可查 `Ruby-zh-ja`、`R`、`Ruby-ja`，页首引语与语音见 `QUOTE`。参数与文档约定见 `docs/templates.md`。
 
 ## 站点导航
 
 - `MediaWiki:Wiki-navigation` 用 `{{#invoke:Wiki-navigation|main}}`。`Module:Wiki-navigation` 通过 `mw.title.getContent` 读取 `Project:Wiki-navigation`，只处理 `*` 行，层级加 3、词干剥 `[]`、裸词干补 `|`。维护源页，无需再跑编译脚本。
+- `MediaWiki:` 下的站点 JS 每次修改都需 Fandom 人工审核，不为纯规范化改动。普通消息页仍参与整理；脚本页的排除规则见 `src/jobs/starts.py` 的 `MEDIAWIKI_JS`。
 - 2026-08-16 实测：消息登记了对源页的依赖，但模块返回值不会二次展开模板，源页要直接写展开后的内容。验收先核对源页和展开结果，再登录查看实际导航；匿名视图可能仍是旧缓存。
 - **导航简繁转换（Custom-nav- 消息）**：导航显示文本一律写成 `[[目标|Custom-nav-<英文 key>]]`（裸标签直接 `Custom-nav-<英文 key>`），显示值按**界面语言（uselang，与 ?variant= 无关——variant 只转页面正文）**取 `MediaWiki:Custom-nav-<key>/zh-hans` / `/zh-hant`；缺 hant 时自动 fallback 到 hans 内容（2026-08-16 实测）。约定：hans 值**不包**保护标记——fix:translation 的 generator_more 含 mediawiki 命名空间，译名归一会自动修正；hant 值包 `<!--as-is-->…<!--/as-is-->` 注释对，防止触发别名替换，由繁体使用者维护。key 惯例取 en 站条目名（结构性标签拟名），`/ `需消毒为 ` - `（否则被子页化）。导航片段缓存独立于页面缓存：purge 消息页或内容页都不立即刷新（实测），等其 TTL 自愈。写法约定同步在 Project:Wiki-navigation 页首「简繁转换」节。
 
@@ -33,7 +36,7 @@
 - `/攻略` 指玩法数值数据（如 `游戏:INFINITY/攻略`），不是剧情路线。`游戏:Lost in Memories/梗概` 合并 en `/Synopsis` 和 `/Routes`，只链 `/Synopsis`；不为这个例外增加后缀。
 - 语言链接只加到最终正文页，按语言码字母序并入页尾块；子站清单见 `families/re0_family.py`。改语言范围时核对脚本内的语言码匹配，如 `re0_category.LANGLINK_LINE_RE`。
 - 首页的 `[[de:]]`、`[[en:]]` 等空目标由 Fandom 解析为各站的 `/wiki/` 入口（`action=parse&oldid=294189&prop=langlinks`）。空标题不能构造 `Page`，只在提取时忽略它又会导致重建时丢失链接。因此 `cosmetic` 遇到空目标语言声明时保留整个页尾，其他整理步骤照常执行。
-- 只读审计 `src/tools/audit_langlinks.py`：en 非重定向页 → zh 同名页 → 最终目标，与 zh 源码首个匹配的 `[[en:...]]` 双向比对，不用派生 `langlinks` 表。两侧都先列标题再核对修订正文；注释、nowiki 等禁用区和行内冒号链接不作声明。报告另列错链、重复声明、重定向链和未解析目标；双向统计可能重叠。2026-08-08 复核的 1852 个 en 正文页中，1850 个一致；首页的空目标 `[[en:]]` 不被正则识别，另一个例外是上述合并页。新结果须重新核实，不把历史例外当作通用豁免。
+- `src/tools/audit_langlinks.py` 只读核对两站主空间标题与修订正文。正向从 en 非重定向页经 zh 同名页追到终点，反向查 zh 源码首个有效 `[[en:...]]`，不用派生 `langlinks` 表。禁用区、行内冒号链接和空目标不作条目声明。错链、重复认领、重定向链和未解析目标可能涉及同一页，不能直接相加；首页和合并页按实际用途复核，不作通用豁免。
 
 ## 跨站分类同步
 
@@ -62,10 +65,5 @@
 
 ## 状态页与其他入口
 
-`User:IchiSanNi/jobs` 手工维护，与 `src/jobs/jobs.py` 的任务对应，不是运行监控。用粗体任务名和一句话描述，不列命令行或「最后检查于」。
-
-`User:IchiSanNi/reports` 先转置任务失败清单 `User:IchiSanNi/errors`，再转置各任务最近完整检查中的待办。标题随转置内容显隐，子报告缺页显示「尚无完整报告」，不能当作没有待办。点节标题查看单页详情。说明、空分组、按规则跳过的消歧义页和已核对的跨语言冲突放在 `noinclude` 内，只在单页展示。各页独立更新，不能用总览的修订时间推断任务是否运行。只修来源、映射或规则，不在报告页勾销。
-
-`category` 用主空间非重定向页源码和 en 终态快照同时刷新分类、重复认领及总览结构。即使中文站已有同名重定向、`transferbot` 无缺页，重复认领仍会列出。建页限制、词干重定向、多重重定向与损坏重定向各有独立写入者，通过子页组合，不能整页覆盖其他任务的结果。报告的调度与失败边界见 `docs/pywikibot-scripts.md`。
-
-译名维护见 `AGENTS.md`；`as-is` 的适用范围见 `docs/pywikibot-scripts.md`，fork 实现见 **pywikibot-update**。
+- `User:IchiSanNi` 下的任务说明、失败清单、总览与子页见[维护报告与状态页](maintenance-reports.md)。
+- 译名维护见 `AGENTS.md`；`as-is` 的适用范围见[脚本速查](pywikibot-scripts.md#文本替换与译名上线)，实现见 [fork 定制行为](pywikibot-fork.md#文本替换与格式整理)。

@@ -40,9 +40,8 @@ TABBER_REGEX = re.compile(r"<tabber>.*?</tabber>", re.DOTALL)
 def find_en_title(text: str) -> str | None:
     """从源码解析 [[en:...]] 语言链接（纯函数，可离线测试）。
 
-    不用 iterlanglinks——langlinks 是 Fandom 派生表，2026-08-08 观测过返回
-    源码史上不存在的值与漏报（AGENTS.md 坑节）；源码才是权威。「摘链退出
-    同步」语义不变：源码无活跃 en 链接（注释/nowiki 内不算）即返回 None。
+    摘链即退出同步：源码无有效 en 链接（注释/nowiki 内不算）就返回 None。
+    不用 iterlanglinks，派生表与源码可能不符，见 docs/wiki-api.md「源码、登记与显示」。
     """
     return en_title(text)
 

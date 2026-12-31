@@ -1,6 +1,6 @@
 # 图片同步实测记录
 
-本文保存图片下载/上传方案的实测证据；当前执行规则见 `../SKILL.md` 的「图片下载与上传」节。
+图片下载、上传与故障恢复见 [wiki-access 的图片同步流程](../.agents/skills/wiki-access/references/image-sync.md)。以下观测只代表各次对照的样本和条件。
 
 ## static CDN 403 与客户端对照（2026-11-02）
 
@@ -12,10 +12,9 @@
   仍间歇失败。`curl_cffi` 0.17.0 一次返回 200 后连续返回 403，也不稳定。
 - `images.wikia.com` 使用相同路径与 `format=original`。默认 curl 与默认 pywikibot
   在 10 轮密集 + 5 轮每分钟对照中均 **15/15** 返回正确原图；三张实际待同步 PNG
-  亦逐张校验 SHA-1 一致。实现保留原 `FilePage.download()` 的 25×读限速与 SHA-1 校验。
+  亦逐张校验 SHA-1 一致。
 - `vignette.wikia.nocookie.net` 的默认客户端表现与 static 相同，没有收益。
-- 全新 headless Edge 等 30 秒仍未通过挑战；headful Edge 能取到原图且 SHA-1 一致，
-  但需要可见浏览器，不适合作为当前常驻方案。
+- 当次全新 headless Edge 等 30 秒仍未通过挑战；headful Edge 能取到原图且 SHA-1 一致。
 
 ## 两个 CDN 主机都返回验证页（2026-12-26）
 
@@ -43,8 +42,6 @@
   下载体在 SOI 后直接出现量化表，缺失的是标准 18 字节 JFIF APP0 段。
 - 按 JFIF 版本、单位与常见 DPI 候选补回 APP0，并逐个计算 SHA-1，两个文件都能与
   API 的原始 SHA-1 **精确匹配**：一例为 1×1，另一例为 96×96 DPI。
-- 合规修复只能接受「补回候选段后 SHA-1 与 API 完全一致」的结果；不能放宽成
-  尺寸一致、大小只差 18 字节就通过。候选未命中时仍应响亮失败。
 
 ### images 别名旧缓存与 `cb`（2026-12-16）
 
@@ -54,8 +51,6 @@
   `revision/latest?format=original` 返回旧版 1114×1600，且字节与 zh 现有旧版
   完全一致。static 同刻返回正确新版；images 补上 en API 的 `cb` 后也返回正确新版，
   SHA-1 匹配。
-- 因此使用 images 别名时也必须按文件修订时间戳补 `cb`，不能把 host 替换等同于
-  完整保留原 imageinfo URL 的版本语义。
 
 ## 上传的 Cloudflare 内容误报（2026-12-16）
 
@@ -71,8 +66,6 @@
   `<?=` 的过滤。
 - 简单分成前后两块不能保证绕过：包含完整触发序列的前半块仍被 403。按已知
   序列特调分块边界属于个案补丁，不应作为常驻通用方案。
-- 输出必须使用同目录独占临时文件，避免覆盖同批已有的 `.recompressed.png`
-  原图；仅接受 IHDR 位深为 8 的静态 PNG，其他位深与 APNG 响亮失败。
 - Pillow 无损解码/重编码后的 PNG 逐像素一致，sRGB/gAMA/DPI 保持不变，且通过
   同一无效 token 预检（正常返回 `badtoken`）。代价是文件压缩字节与 en 不再一致。
 - 正式实跑已用该兜底成功上传上述 Episode 图片；zh 重编码文件为 724513 字节，

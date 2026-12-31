@@ -1,18 +1,13 @@
-# Fandom 的 HTTP 429：诊断与限速
+# Fandom 的 HTTP 429：限速机制与实测
 
-运行约束见 `AGENTS.md`「读写 wiki」，实际读写间隔见 `user-config.py`，轮间休眠见 `main.py` 的 `CYCLE_SLEEP`。下列数据来自 rezero.fandom.com 的特定负载，不是 Cloudflare 公布的配额或稳定阈值。
-
-## 先确认哪一层在等待
-
-1. 看失败请求的主机、HTTP 方法、状态码、`Retry-After` 和响应类型。Cloudflare 拦截页（HTTP 429、页面错误码 1015 等）、MediaWiki JSON 的 `ratelimited` 和本地 throttle 等待不是同一件事。不要记录 cookie、令牌或登录表单。
-2. 核对 `user-config.py`、并发进程、单轮请求量与连续运行时间。常驻循环和临时全站扫描可能叠加。减小请求量、避免任务重叠，尊重服务端退避，不以重启或删文件代替等待。
-3. 恢复时用**同一通路的只读请求**验证。若失败的是 POST，先在允许请求后用最小 POST 查询 `siteinfo`，再核对原业务的只读路径；GET 成功不能证明 POST 恢复。写操作是否成功另查目标修订，不能盲重发。
+运行约束见 `AGENTS.md`「读写 wiki」，实际读写间隔见 `user-config.py`，轮间休眠见 `main.py` 的 `CYCLE_SLEEP`。故障排查与复验见[限速诊断与恢复](../.agents/skills/wiki-access/references/session.md#限速诊断与恢复)。下列数据来自 rezero.fandom.com 的特定负载，不是 Cloudflare 公布的配额或稳定阈值。
 
 ## 客户端机制
 
 - `pwb/pywikibot/comms/http.py` 的 `request()` 从响应头更新 `site.throttle.retry_after`，无该头时按 0 处理。`throttle.py` 的 `Throttle.get_delay()` 将 `retry_after` 与常规延迟取较大值；`maxthrottle` 只钳制常规延迟。`waittime()` 再扣除已经过去的时间。
 - `Waiting … before retrying` 属于 API 重试退避；`Sleeping for …` 表示 throttle 等待，需结合响应头判断是否由 `Retry-After` 引起。默认值按所用 fork 的 `pwb/pywikibot/config.py` 核对，读写的 `read_maxlag`、`write_maxlag` 分开。
 - `retry_after` 是进程内状态。`throttle.ctrl` 用于协调并发进程，不持久化服务端处罚。2026-08-10 实测新进程首发仍可收到 429；删除 `throttle.ctrl` 不能解除服务端限流。
+- 翻译和巡查的只读请求复用 [src/wiki_http.py](../src/wiki_http.py)。服务端要求的等待超过本轮退避预算时中止本轮，不截短等待。项目通过减少请求量和保留轮间休眠控制负载，不给 fork 加缩短 `retry_after` 的补丁。
 
 ## 客户端差异与归因边界
 
@@ -58,9 +53,3 @@
   不是多线程并发写，写仍然排队逐个发。
 - 后台保存仍走 `site.throttle`。读写锁分离，写只等 `last_write`，读参考 `last_read` 和 `last_write` 中较晚者，所以写可以紧接着读发出。不同站点的 Throttle 和其他进程还会影响同一主机的合计负载。
 - 异步并发探测样本中，主线程预载 2000 页与 80 次异步沙盒写交叠，结束时 `retry_after=0`。这个终值不能排除中途出现过退避。
-
-## 执行与验证
-
-- 优先使用 pywikibot、`site.simple_request` 和批量预取。减少单轮请求数、保留轮间休眠，不能靠缩短 `retry_after` 治理限流；不为此给 fork 加钳制补丁。
-- 裸请求须显式设置 UA，间隔不低于项目配置，遵守各动作限额和 `Retry-After`。翻译和巡查的只读请求复用 `src/wiki_http.py`，超过本轮退避预算时中止，不把长等待截短后提前重发。诊断工具的登录 POST 不自动重试，失败后先核对状态和服务端退避。
-- `src/tools/test_pwb_throttle.py` 默认只预载最多 100 页。仅获准测试写入时加 `--apply`，向 zh 沙盒追加一次并独立回读。`ALL CHECKS PASSED` 不能替代检查 429、退避日志和持续负载。
