@@ -11,15 +11,7 @@
 - `main.py` 以单个正式子任务为边界，与独立 LLM 发布、修正和打标共用 `.cache/wiki-write.lock`。同一检出内，预载、写入及异步保存结束后才允许另一方写入。锁不覆盖模拟、轮间休眠、其他检出或直接调用的 pwb 脚本；不要并行手动编辑相同目标。
 - 任务名不一定是脚本名。`transferbot`、`category`、`image`、`fixing-redirects` 分别运行同名的 `re0_*` 入口（连字符换成下划线）。`re0_transferbot` 按缺页和 en 链接覆盖情况只建新正文或重定向；自带 `transferbot` 不接受 `-always`，`-overwrite` 才允许覆盖。
 
-## [维护报告](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/reports)
-
-- 手动整理入口：`uv run python -m src.tools.maintenance_review` 列出各子页待办和待整理分类成员的当前修订。链接检查、分类软重定向、按修订修复锚点和出队见 `--help` 及 **maintenance-review**。不传 `--apply` 不写入。
-- `interwiki` 的多候选冲突默认待核。仅当中文页、冲突语种及候选与 [已核对清单](interwiki-reviewed.toml) 相符时，才批量回读中文页源码；全部语言直链也一致才移出总览。候选和直链忽略顺序，保留标题大小写、章节和重复项。仅影响报告展示，不放行同步；`--interwiki` 仍追溯单页上的全部多候选冲突。
-- `main.py` 的正式任务经 `src/jobs/report_job.py` 装载，只接受登记的完整参数。`src/jobs/jobs.py` 的 `REPORT_PAGES` 指定哪些任务另采集全量问题清单；`category` 和 `tab-sync` 自带全量取数，直接使用同一保存接口。模拟不发布。
-- `User:IchiSanNi/errors` 由调度器持写锁按任务更新，覆盖循环和点名执行。启动失败或非零退出登记，成功只移除本任务，重复失败不重复编辑。手动中断和直接跑 pwb 脚本不更新此页。图片 CDN 验证由 `image` 专用退出码标明，其他异常通过本次独占的临时文件传递类型或 HTTP 状态；没有分类时只报退出码。报告本身更新失败记本地日志，不改变任务结果。
-- 在作出跳过决定的位置记录标题与原因，不解析日志。网络重试、外站匿名提示、凭据、异常原文、翻译输入和巡查内容不进报告。新任务只写 `src/reports/` 登记的中文站用户子页，独占一份快照；跨任务组合与入口见 `docs/wiki-structure.md`。
-- 未完成遍历、读取缺批或图片 CDN 中断时保留旧报告。完整扫描中的单项失败可写报告，任务原有失败状态仍向上传播。完整空结果移除旧问题；未变化不编辑。总览不替代进程退出码、断点或投递回执。
-- `fix:heading` 和 `fix:para` 检查实际应用规则后的残留，不另扫站。只报 Note(s) 与「注释」并存、应删而保留的信息框参数、书籍字段中能确认有多个已知语种的堆积；不把分册换行当成多语种。`nekoquote` 在状态锁内从已落账月表、未决 ID 和仍适用的翻译隔离记录重算，不触发补译或重投。视频待核项的处理见 **wiki-access**。
+失败清单和完整检查的刷新条件、各任务负责的子页见[维护报告](maintenance-reports.md)。手动整理待办用 [maintenance-review](../.agents/skills/maintenance-review/SKILL.md)。
 
 ## 常见任务选用
 

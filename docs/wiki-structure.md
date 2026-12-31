@@ -65,10 +65,5 @@
 
 ## 状态页与其他入口
 
-`User:IchiSanNi/jobs` 手工维护，与 `src/jobs/jobs.py` 的任务对应，不是运行监控。用粗体任务名和一句话描述，不列命令行或「最后检查于」。
-
-`User:IchiSanNi/reports` 先转置任务失败清单 `User:IchiSanNi/errors`，再转置各任务最近完整检查中的待办。标题随转置内容显隐，子报告缺页显示「尚无完整报告」，不能当作没有待办。点节标题查看单页详情。说明、空分组、按规则跳过的消歧义页和已核对的跨语言冲突放在 `noinclude` 内，只在单页展示。各页独立更新，不能用总览的修订时间推断任务是否运行。只修来源、映射或规则，不在报告页勾销。
-
-`category` 用主空间非重定向页源码和 en 终态快照同时刷新分类、重复认领及总览结构。即使中文站已有同名重定向、`transferbot` 无缺页，重复认领仍会列出。建页限制、词干重定向、多重重定向与损坏重定向各有独立写入者，通过子页组合，不能整页覆盖其他任务的结果。报告的调度与失败边界见 `docs/pywikibot-scripts.md`。
-
-译名维护见 `AGENTS.md`；`as-is` 的适用范围见 `docs/pywikibot-scripts.md`，fork 实现见 **pywikibot-update**。
+- `User:IchiSanNi` 下的任务说明、失败清单、总览与子页见[维护报告与状态页](maintenance-reports.md)。
+- 译名维护见 `AGENTS.md`；`as-is` 的适用范围见[脚本速查](pywikibot-scripts.md#文本替换与译名上线)，实现见 [fork 定制行为](pywikibot-fork.md#文本替换与格式整理)。

@@ -1,6 +1,6 @@
 # 维护报告验收
 
-报告归属与刷新条件见 [维护报告](../../../../docs/pywikibot-scripts.md#维护报告)。处理报告里的条目用 **maintenance-review**，不手改自动报告。
+报告归属与刷新条件见[维护报告与状态页](../../../../docs/maintenance-reports.md)。处理报告里的条目用 **maintenance-review**，不手改自动报告。
 
 ## 发布与回读
 

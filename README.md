@@ -15,7 +15,7 @@
 
 ## Deployment
 
-- **本项目**：`git clone --recurse-submodules https://github.com/re0wiki/wiki-bot.git`（`pwb/` 是 submodule，指向 re0wiki 的定制 fork，必须拉下来）
+- **本项目**：`git clone --recurse-submodules https://github.com/re0wiki/wiki-bot.git`（`pwb/` 是 submodule，指向 re0wiki 的[定制 fork](docs/pywikibot-fork.md)，必须拉下来）
 - **Python**：最低 3.14；解释器版本由 `.python-version` 选定，用 [uv](https://docs.astral.sh/uv/) 安装依赖：`uv sync`
 - **图片同步**：Windows 使用已安装的 Microsoft Edge；其他系统运行 `uv run playwright install chromium` 安装浏览器（Linux 缺系统依赖时加 `--with-deps`）。下载时自动使用独立无头会话，不需要打开浏览器或登录个人账号。
 - [机器人密码 | Re:从零开始的异世界生活 Wiki | Fandom](https://rezero.fandom.com/zh/wiki/Special:BotPasswords)
@@ -39,7 +39,7 @@
 
 ## Status
 
-[维护总览](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/reports) 只列待办，[执行失败的任务](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/errors) 排在最前。通过 `main.py` 正式重跑成功后，该任务会从失败清单移除。各子页保留最近一次完整检查的结果，包括[按规则跳过的页面](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/move)和[已核对的跨语言冲突](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/interwiki)。检查中断不清空旧结果，模拟不更新报告。任务说明见 [User:IchiSanNi/jobs](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/jobs)。
+[维护总览](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/reports) 只列待办，[执行失败的任务](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/errors) 排在最前。通过 `main.py` 正式重跑成功后，该任务会从失败清单移除。各子页保留最近一次完整检查的结果，包括[按规则跳过的页面](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/move)和[已核对的跨语言冲突](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/interwiki)。检查中断不清空旧结果，模拟不更新报告。详见[报告归属与刷新规则](docs/maintenance-reports.md)。任务说明见 [User:IchiSanNi/jobs](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/jobs)。
 
 ## For AI agents
 

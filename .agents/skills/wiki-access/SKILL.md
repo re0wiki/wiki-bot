@@ -24,7 +24,7 @@ if page.exists():
 
 - 缺页读 `page.text` 也是空串，重定向返回自身源码。`isRedirectPage()` 为真才调 `getRedirectTarget()`；`#重定向` 可能漏判，须核对源码。
 - 历史正文须传 `content=True`。查截至某时的最近一版用 `page.revisions(starttime=…, total=1, content=True)`，不用 `query_pages`。
-- 优先 pywikibot，其次 `site.simple_request(...).submit()`。裸 GET 用 `src/wiki_http.py` 的 `get_json`，带 User-Agent，遵守 `user-config.py` 间隔及[退避要求](../../../docs/cloudflare-429.md)。POST 不套用只读重试。
+- 优先用 pywikibot 批量预取，其次用 `site.simple_request(...).submit()`。裸请求显式设置 User-Agent，GET 用 `src/wiki_http.py` 的 `get_json`，POST 不套用只读重试。请求间隔不低于 `user-config.py` 配置，遵守动作限额和 `Retry-After`。
 - 判跨站用 `pywikibot.Link(title, site).parse_site(resolve=False) != (site.family.name, site.code)`；默认解析和 `isInterwikiLink()` 可能访问外站。
 
 ### 先选证据
@@ -80,12 +80,13 @@ def save_sandbox(site, base, text):
 
 - [图片下载上传、外部视频导入与待核恢复](references/image-sync.md)：`image -s` 跳过下载，直接调用导入函数不等于模拟。
 - [图库正文同步、回放与恢复](references/gallery-sync.md)。
+- [信息框参数改名](references/template-params.md)：临时兼容、`fix:para` 迁移与渲染验收。
 - [维护报告生成、复现与验收](references/reports.md)：只授权用户子页时不跑会改内容页的正式任务。整理待办用 **maintenance-review**。
 
 ### 译名批次对账
 
 `move` → `fix:translation`、日志审查和 `MediaWiki:Conversiontable` 维护先读 [译名与转换表](references/translation.md)。移动跳过冲突不阻止正文改链，须分别验收。
 
-### 跨站任务报 `assertuserfailed`
+### 会话与限速
 
-验证凭据、测试节流、排查跨站会话、复验编辑冲突或回放 `interwiki` 前读 [会话诊断](references/session.md)。底层用 `http.request(site, ...)`，裸 `http.fetch(url)` 不按站点隔离 Cookie。重登不能替代写后回读。
+遇到 HTTP 429、`ratelimited`、`assertuserfailed`，或要验证凭据、测试节流、复验编辑冲突、回放 `interwiki` 时，先读[会话与限速诊断](references/session.md)。底层用 `http.request(site, ...)`，裸 `http.fetch(url)` 不按站点隔离 Cookie。重登不能替代写后回读。

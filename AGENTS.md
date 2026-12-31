@@ -5,14 +5,15 @@ Re:Zero Fandom Wiki（<https://rezero.fandom.com/zh>）的维护机器人，基�
 
 ## 知识归处
 
-- 在本仓库或 wiki 上验证的知识随 git 提交：数据、决策、实测与代码消费的文档归 `docs/`，流程归 `.agents/skills/`。即使是看似通用的 pywikibot、Fandom 或 Cloudflare 经验，也不复制到 profile skill 或全局记忆。跨仓库流程只在 profile 里保留通用方法和入口。
+- 在本仓库或 wiki 上验证的知识随 git 提交。`docs/` 存放项目数据、行为约定、决策、实测和代码直接读取的文档；`.agents/skills/` 按任务组织操作步骤、判断顺序和验收方法，引用依据，不重复维护。
+- 项目经验（含 pywikibot、Fandom 和 Cloudflare）不复制到 profile skill 或全局记忆。跨仓库流程只在 profile 里保留通用方法和入口。
 - 项目技能由主 agent 用文件工具维护，不用 `skill_manage`；只有记忆和技能工具的后台审查跳过仓库知识。新 clone 的技能信任步骤见 `README.md`；未索引时直接读 `.agents/skills/<名称>/SKILL.md`。
 - 文档写现行规则、原因和不变量。仓库变更查 git；外部系统实测与 wiki 侧决策可留日期。跨任务待办归 `docs/todo.md`，完成后只留仍有用的结论。
 
 ## 环境与验证
 
 - 在仓库根用 `uv run python …`，不依赖 PATH 上的解释器。pywikibot 从仓库根发现 `user-config.py`。
-- `pwb/` 是定制 fork 子模块，更新前加载 **pywikibot-update**；push 由用户执行。
+- `pwb/` 是定制 fork 子模块，行为清单见 `docs/pywikibot-fork.md`。更新前加载 **pywikibot-update**；push 由用户执行。
 - 离线验证：`uv run pytest tests/`、`uv run ruff check`、`uv run ruff format --check`、`uv run ty check`。检查范围含 `src/oneoff/`，不要手动扩大到 `pwb/`、`logs/`。新增带 shebang 的脚本注意 Linux 可执行位（Windows 可用 `git update-index --chmod=+x`）。
 - `user-password.py` 与 `secrets.json` 由程序自行加载，勿读、勿打印、勿提交。
 
@@ -20,7 +21,7 @@ Re:Zero Fandom Wiki（<https://rezero.fandom.com/zh>）的维护机器人，基�
 
 - 自有代码统一放 `src/`，不增加顶层目录。多模块功能放 `src/<feature>/`，常驻工具放 `src/tools/`，只保留仍需复跑的专项检查在 `src/oneoff/`，已完成迁移由 Git 留档。工具导入和 `--help` 不访问站点、不读写运行状态；测试写入必须显式选择。`src/scripts/` 只放 pwb 按名查找的 `re0_*` 入口，`user_script_paths` 不递归。
 - `scratch/` 放临时探索脚本和一次性产物；`logs/` 只放可再生成的输出；`.cache/` 放跨运行状态、队列和昂贵缓存。状态路径是接口，迁移须保证断点连续。代码不放后两者，文档不依赖本地临时产物。
-- `uv run python main.py -h` 列任务。运行任务默认会写入 wiki。用稳定任务名指定顺序，失败即停；**不指定任务会无限循环**，单项失败继续本轮。失败清单与完整检查报告分开刷新；排查用法错误还要看输出。
+- `uv run python main.py -h` 列任务。运行任务默认会写入 wiki。用稳定任务名指定顺序，失败即停；**不指定任务会无限循环**，单项失败继续本轮。失败清单与完整检查报告分开刷新，见 `docs/maintenance-reports.md`；排查用法错误还要看输出。
 - 标准批量操作（移动、模板替换、分类调整等）的现成脚本及参数见 `docs/pywikibot-scripts.md`。干跑明确指定已核验的任务。`-s` 下 `nekoquote` 整项跳过；其他任务的裸请求和独立子进程也须单独核实模拟边界。
 - 巡查与翻译的 cron 入口见 `README.md`，排期和投递目标以任务配置为准。巡查按脚本注入的 `docs/recent-changes.md` 执行。
 - 翻译管线的正常 tick 按 `prepare` 注入的规则执行。隔离项保留现场，不自行重排或手删工作文件；人工恢复见 `docs/llm-translation.md`。管线内的自主登记权限不外推至普通核查。
@@ -36,7 +37,7 @@ Re:Zero Fandom Wiki（<https://rezero.fandom.com/zh>）的维护机器人，基�
 
 - **红线**：写入测试只允许在 zh 站的测试页面——`User:IchiSanNi` 的所有子页面，或任意命名空间的 `Sandbox`/`沙盒` 页及其子页面；正式批量写入需用户明确指示；**绝不写 zh 以外的语言站**。
 - **门规**：读写 re0 wiki 或编写任何 wiki 交互代码前（含临时脚本和裸 API）加载 **wiki-access**。
-- `user-config.py` 只给 zh 配账号，外站匿名读，避免会话互踢。保持 `minthrottle >= 0.25`、`put_throttle >= 2` 和轮间休眠；限速与恢复验证见 `docs/cloudflare-429.md`。批量写前干跑审查，获准后按实际目标回读验证。
+- `user-config.py` 只给 zh 配账号，外站匿名读，避免会话互踢。保持 `minthrottle >= 0.25`、`put_throttle >= 2` 和轮间休眠；限速实测见 `docs/cloudflare-429.md`，恢复验证见 **wiki-access**「会话与限速」。批量写前干跑审查，获准后按实际目标回读验证。
 
 ## GitHub Issues
 

@@ -22,10 +22,7 @@
 - **信息框不声明 previous/next**（含 bd）。系列跳转用 `Tab/*`，`fix:para` 只清除信息框的直接参数，`name_ja_romaji` 只在 `Infobox character` 清除。按活动源码核对完整值，连同值内多行链接和嵌套模板删除，遇同行下一参数或外层 `}}` 即停；接在上一参数后的字段保留行尾。覆盖、活链接中的自身条目和拆分对应须分别验证，流程见 **series-nav-sync**。
 - `fix:navbox` 只按页级模板调用的名称清理导航，不根据参数、注释或示例里的关键词判断。删参或删模板的范围不明确时，保留原文人工核对。
 - **书目参数按语言分列**：`fix:para` 只拆 `Infobox book` 的 `pages_ja` / `date_ja` / `isbn_ja`。`<br>` 分段须都带已知语言括注，归一后含 `ja`。多语种按语言聚合，同语种分册、纸本和电子版保序保标注；单语种多段不拆。已有目标参数时保留人工值；日期段可转成 ISO 格式。`JP`/`Japenese`/`Potuguese` 等写法由 `user-fixes.py` 的 `CRAM_LANGS` 归并；该表与 `Module:Infobox book` 的 `languages` 要同步维护。
-- **参数改名**：先按大小写区分旧名与合法同名字段，再检查 `nocase` 的实际命中、嵌套表格、空值、同行闭合和不在任务范围的调用。`fix:para` 用 `generator_more`，不含 User 等空间；其标签例外为 `keep` 和 `interwiki`，并不默认跳过 `<pre>` 或 `<nowiki>`。
-  1. 取样本页渲染基线，必要时给模板准备临时「新名 source + `<default>{{{旧名|}}}</default>`」过渡；模板改动也需获准。
-  2. 用 `uv run python main.py fix:para -s` 审查整批 diff，确认范围后才正式执行。验证删行只影响目标参数，尤其是空值的下一行和文末。
-  3. 复扫真实调用与范围外页面，另核模板体、`/doc` 示例和 TemplateData 键。确认调用方已迁完再移除 fallback，同步文档，复查残留与渲染等价。对比时只归一预期的 `data-source` 改名、无关注释和随机 tab id。
+- **匹配范围**：`fix:para` 用 `generator_more`，不含 User 等空间；其标签例外为 `keep` 和 `interwiki`，并不默认跳过 `<pre>` 或 `<nowiki>`。兼容过渡、批量迁移与渲染验收见[信息框参数改名](../.agents/skills/wiki-access/references/template-params.md)。
 
 ### 转置与分类
 
