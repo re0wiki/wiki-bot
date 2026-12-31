@@ -294,15 +294,25 @@ def test_agent_rules_injectable():
 
 
 def test_agent_rules_discover_candidates_before_name_counting():
-    """表外专名先走跨语料发现，再沿用精确计数与人工裁决登记。"""
-    section = lt.agent_rules()
+    """普通查名也使用注入的取证步骤，不继承管线的自主登记权限。"""
+    pipeline, heading, section = lt.agent_rules().partition("### 译名取证")
+    assert heading
+    assert "自行裁决并登记" in pipeline and "自行裁决并登记" not in section
     discovery = section.index("scripts/find_translation.py")
     counting = section.index("scripts/count_names.py")
     assert discovery < counting
-    assert "--direction en:zh-CN" in section
-    assert "--direction en:zh-TW" in section
+    assert section.index("--direction ja:zh-CN") < section.index("--direction en:zh-CN")
+    for language in ("ja", "en"):
+        assert f"--direction {language}:zh-TW" in section
     for authority in ("official", "official-derived", "fan-translation"):
         assert f"--target-authority {authority}" in section
+    command = section[discovery:].split("`", 1)[0]
+    assert "--offline" not in command
+    assert "logs/translation-runtime.json" in section[:discovery]
+    assert "--offline" in section and "无需重复授权" in section
+    assert all(term in section for term in ("拆词", "系列名", "副标题"))
+    states = ("no-source-hit", "no-target", "target-not-missing")
+    assert all(state in section for state in states)
     assert "官方简体（天闻角川） > 官方繁体（青文） > 民间译名" in section
     assert "不替代计数与裁决" in section
 

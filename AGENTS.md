@@ -47,6 +47,8 @@ Re:Zero Fandom Wiki（<https://rezero.fandom.com/zh>）的维护机器人，基�
 
 ## 译名维护工作流
 
+普通译名核查、拟名和翻译管线共用[译名取证](docs/llm-translation.md#译名取证)。缺名时先用 `re0-corpus` 的 `find_translation.py` 查候选，优先日文原名，整名查不到再拆词。普通核查只取证，不继承管线的登记和发布权限。
+
 1. 译名选择见 wiki `ReZero Wiki:译名表`（官方简中 > 官方繁体 > 民间 > 保留英文）；翻译管线缺名裁决按其专项规则。已有条目的标题和正文即为用例，不逐条同步 wiki 清单。译名提议走 GitHub Issues，不手工全站替换或移动。
 2. 译名数据唯一来源是 `translations.py` 的 `ENTRIES`，字段与排序见文件头。姓与名分记，不同日文真名、旧名、称呼不互转。
 3. 异写与防误伤条件写入 `aliases`，用 wiki 源码验证正反例。官方语料零命中不能证明保护条件多余。模板结构替换归 `user-fixes.py` 的 `translation_manual`。
