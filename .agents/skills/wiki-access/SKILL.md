@@ -8,7 +8,7 @@ version: 1.0.0
 
 按 `AGENTS.md`「读写 wiki」核对授权。**只写 re0:zh，外站匿名读。** 测试只用规定的 zh 测试页；正式批量写入须先干跑、逐页审查并获明确授权。凭据由库加载，不读或输出凭据文件、Cookie、令牌。
 
-在仓库根用 `uv run python …`，优先查[现成脚本](../../../docs/pywikibot-scripts.md)。按任务先读对应的 `references/`，不必全读。
+在仓库根用 `uv run python …`。按任务先读对应的 `references/`，不必全读。
 
 ## 读
 
