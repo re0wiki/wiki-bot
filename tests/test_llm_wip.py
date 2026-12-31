@@ -308,8 +308,9 @@ def test_agent_rules_discover_candidates_before_name_counting():
         assert f"--target-authority {authority}" in section
     command = section[discovery:].split("`", 1)[0]
     assert "--offline" not in command
-    assert "logs/translation-runtime.json" in section[:discovery]
-    assert "--offline" in section and "无需重复授权" in section
+    assert "logs/translation-runtime.json" not in section
+    assert "核对授权" not in section and "--offline" in section
+    assert "缓存缺失" in section and "先对账" in section
     assert all(term in section for term in ("拆词", "系列名", "副标题"))
     states = ("no-source-hit", "no-target", "target-not-missing")
     assert all(state in section for state in states)

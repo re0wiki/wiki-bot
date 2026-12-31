@@ -101,13 +101,13 @@
 
 ### 译名取证
 
-普通核查、拟名和管线共用以下步骤。查名沿用语料库的现行授权，不授予登记或发布权限。
+普通核查、拟名和管线共用以下步骤。查名只提供候选，不授予登记或发布权限。
 
 1. **确定所指。** 查 `translations.py` 的 `std`、`ja`、`en`、`aliases`，对照 wiki 目标页、`name_ja` 和上下文。只核实已有中文写法时直接做最后一步；缺少目标版本的译名时先查候选，再考虑拟名。以下命令在 `../re0-corpus` 根运行。
-2. **先核对授权，再查候选。** 按 `docs/translation-discovery-runtime.md` 核对 `logs/translation-runtime.json` 的有效期、方向、目标层、源名和资源，以及托管向量和 LLM 各自的外发范围与剩余额度。现有授权（含长期授权）覆盖本批就用默认命令，无需重复授权。优先用 `uv run python scripts/find_translation.py --direction ja:zh-CN --target-authority official 源名…`；没有可靠日文原名或证据不足时用英文 `--direction en:zh-CN` 补查。明确要求离线、只验缓存或授权不明、不足时才加 `--offline`，不得自行签发或扩大授权。
+2. **按原名查候选。** 直接运行 `uv run python scripts/find_translation.py --direction ja:zh-CN --target-authority official 源名…`；没有可靠日文原名或证据不足时用英文 `--direction en:zh-CN` 补查。脚本复用缓存，缺项按项目配置调用外部模型并可能计费，无需逐批请示。仅在明确要求离线或只验缓存时加 `--offline`。环境与外发范围见语料库的 `docs/translation-discovery-runtime.md`。
 3. **按来源分查。** 同语种源名去重后分批查天角、青文转简（`--target-authority official-derived`）和民汉（`--target-authority fan-translation`）。青文原繁用 `--direction ja:zh-TW` 或 `--direction en:zh-TW`，只选 `official-derived`；原繁和转简同源，不重复计票。
 4. **整名查不到再拆词。** 人名分查姓、名，用全名消歧；作品分查系列名、副标题和核心词，去掉分篇标记补查，注意原文标点。日文长短词分批查，同批长词可能使其内部的短词被判为歧义。保留各词与原题的对应关系，不能把局部命中拼成官方全题。新卷和未收录短篇另查发行资料、民译和站内用例；歌曲、专辑核对官网，编辑性标题核对所指。
-5. **判读结果。** 退出码为零才读本批五列 TSV，保留末尾空列，按 `docs/translation-audit.md`「单命令直接查名」解码。`target-not-missing` 表示表中已有目标，`no-source-hit` 是源名未命中，`no-target` 是同作品缺目标资源。以上状态、歧义、空候选和占位零都不证明中文零命中。离线缺缓存不表示缺授权；未限定离线且授权覆盖时，用默认命令补查未完成项。已派发但结果不明时先对账，不盲目重发；不能续跑的单列并转本地核查。
+5. **判读结果。** 退出码为零才读本批五列 TSV，保留末尾空列，按 `docs/translation-audit.md`「单命令直接查名」解码。`target-not-missing` 表示表中已有目标，`no-source-hit` 是源名未命中，`no-target` 是同作品缺目标资源。以上状态、歧义、空候选和占位零都不证明中文零命中。缓存缺失只表示无法完整回放，未限定离线时用默认命令补查未完成项。已派发但结果不明时先对账，不盲目重发；不能续跑的单列并转本地核查。
 6. **回原文核实。** 候选**不替代计数与裁决**。用 `uv run python scripts/count_names.py 写法…` 批量核对官方简中的候选、wiki 写法和异写；青文和民汉分层看 `target_count` 及分资源明细。用 `scripts/search.py` 查上下文，青文和民汉须按语言、来源筛选并加 `--all-editions` 才能覆盖非首选版。排除不同实体、称谓和长名内的子串。**官方简体（天闻角川） > 官方繁体（青文） > 民间译名**；官方简中有异写时按同一称谓的可比用例取出现最多者，保留分布和其他版本的差异。
 
 ## 运行与署名
