@@ -13,7 +13,8 @@
 
 - `pywikibot/bot.py`：`handle_args(init_site=False)` 只解析全局参数，不隐式构造默认 Site；自定义脚本通过 `src/wiki_cli.py` 先校验目标和脚本参数。`_save_page` 即使允许跳过单页拒编，也要向外传播被 `OtherPageSaveError` 包装的站点异常，不能把服务端失败计作成功。见 `tests/test_wiki_cli.py`、`tests/test_fork_maintenance.py`。
 - `pywikibot/maintenance.py`：调用方显式采集的任务级诊断。`interwiki` 的强制中止与最终组装冲突、`redirect` 的不可修复链、`cosmetic_changes` 忽略的单方法失败、`bot._save_page` 跳过的单页拒编要在决定点发结构化事件，不串任务、不存异常正文。`replace` 把规则处理后的源码交给本次回调检查（含无改动页），不缓存正文。只有完整遍历、异步写入已确认才标完成，批缺口不能由后续完成信号抹去。主仓的[报告归属与刷新条件](maintenance-reports.md#完整检查与归属)见 `src/jobs/report_job.py`、`tests/test_reports.py`、`tests/test_fork_redirect.py`。
-- `pywikibot/pagegenerators/_factory.py`：多个 `-start` 取并集，不能只扫首个命名空间；同时保留 `-start` 与 `-until` 的配对语义。主仓 `src/jobs/starts.py` 依赖此行为。
+- `pywikibot/pagegenerators/_factory.py`：多个 `-start` 默认取并集，不能只扫首个命名空间。`-start` 与 `-until` 配对后按首个边界的参数位置参与合并；`interwiki -restore` 清空原来源时也要丢弃待构建的区间。见 `src/jobs/starts.py`。
+- `pywikibot/pagegenerators/_factory.py`、`pywikibot/tools/itertools.py`：`-ns` 对所有来源生效，分类查询不能清空共享条件。`-limit` 在并集去重或取交集后、其他过滤与预载前统一截断；轮询到量即停，不预取本轮余项。不能用总上限覆盖来源自身的条数限制。见 `tests/test_fork_pagegenerators.py`。
 - `scripts/listpages.py`：`-notitle`（含 `-format:` 空值）抑制标题后 `treat()` 不再 pop 空 `output_list`——上游 bug：非 preloading 且无 `-tofile` 时逐页 `pop()`，首页即 IndexError 崩溃。
 
 ## 链接与页面操作
