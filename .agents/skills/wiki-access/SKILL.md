@@ -88,4 +88,4 @@ def save_sandbox(site, base, text):
 
 ### 跨站任务报 `assertuserfailed`
 
-验证凭据、排查跨站会话、复验编辑冲突或回放 `interwiki` 前读 [会话诊断](references/session.md)。底层用 `http.request(site, ...)`，裸 `http.fetch(url)` 不按站点隔离 Cookie。重登不能替代写后回读。
+验证凭据、测试节流、排查跨站会话、复验编辑冲突或回放 `interwiki` 前读 [会话诊断](references/session.md)。底层用 `http.request(site, ...)`，裸 `http.fetch(url)` 不按站点隔离 Cookie。重登不能替代写后回读。
