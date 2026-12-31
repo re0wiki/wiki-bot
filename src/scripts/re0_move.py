@@ -4,11 +4,9 @@
 三类规则，依次尝试：
 1. 整题模式规则 TITLE_PATTERNS：en 站模式化标题（卷/话/子页后缀）→ zh 命名，
    模式本身即前缀映射，不受「伪命名空间前缀变化」守卫限制；
-2. translation 规则：标题命中译名表的页面移到简体标准名（留重定向）。
-   与 replace -fix:translation 共用 user-fixes.py 的同一张译名表，译名表更新时
-   无需两边同步。正文替换与标题均一律归一到简体（标题惯例只认简体，前缀同理，
-   见 AGENTS.md）：含繁体字的标题做纯繁简移动（否则 fixing-redirects 解析到
-   繁体存储标题，与 fix:translation 来回拉锯）；
+2. translation 规则：与 fix:translation 共用 translations.py 的译名数据。
+   标题（含前缀）整题转简，即使只有繁简差异也移动；正文译名仅有繁简差异时
+   不改写，见 AGENTS.md「译名维护工作流」；
 3. 前缀归位：主空间无伪前缀、非子页、带 en 链接的非重定向页 → 按 en 站页面
    分类（prop=categories，含模板带入的类型分类）映射到对应伪前缀
    （角色/术语/小说/漫画/动画/游戏/音乐，见 classify_prefix），en 链接目标经

@@ -1,20 +1,15 @@
-# pywikibot 自带脚本速查
+# Pywikibot 脚本速查
 
-原则：**能直接用 `pwb/scripts/` 里的现成脚本就别手写**。手写只用于现成脚本确实覆盖不了的场景（如 `src/scripts/re0_*.py` 那几个）。
-
-运行方式（仓库根目录）：
-
-```bash
-uv run python pwb/pwb.py <script> [生成器] [脚本选项] [-simulate]
-```
+移动、模板替换、分类调整等标准批量操作，在筛选范围、保护条件和写入行为都符合需求时复用现成脚本。仓库根目录调用格式：`uv run python pwb/pwb.py 脚本名 [生成器] [脚本选项] -simulate`。具体参数见当前 `pwb/scripts/` 对应脚本的 `-help`。
 
 - 写入边界与测试页范围见 `AGENTS.md`「读写 wiki」。默认目标是 zh，其他语言站只匿名读；跨站脚本另核写入目标，不能只看 `-lang:`。先用 `-simulate` 审查将要操作的页面与 diff。它拦截当前进程的 pywikibot 写请求，不保证裸请求或独立子进程无副作用。
-- `main.py` 是主仓入口，不是 pwb 脚本。任务和参数见 `src/jobs/jobs.py`、`src/jobs/run_job.py`：模拟追加 `-simulate`；正式 `interwiki` 追加 `-auto -force`，其他任务追加 `-always`。后两者是脚本选项，不是所有脚本都支持的全局开关。
+- `main.py` 运行项目任务，默认正式执行。**干跑用 `uv run python main.py 任务名 -s`，不要省略任务名**。模拟时 `nekoquote` 整项跳过，其余任务追加 `-simulate`；正式 `interwiki` 追加 `-auto -force`，其他任务追加 `-always`。这些自动确认选项不是全局开关。见 `src/jobs/jobs.py` 和 `src/jobs/run_job.py`。
 - 自定义 `re0_*` 脚本在脚本名后也接受 `-s` / `--simulate`；不支持的参数、目标站或账号会报错退出。自带脚本的模拟参数用 `-simulate`，不要套用短选项。
+- Windows 管道依赖 `src/jobs/run_job.py` 的 `PYTHONIOENCODING=utf-8` 和 UTF-8 解码；传正则须核对当前 shell 的引号和转义。
 - `redirect-do` 拉直以普通页面为终点的多重重定向。`redirect-br` 保留 `-delete`：沿移动日志与现存跳转查找同站同命名空间的有效终点并修复；只在移动链上始终是缺页、链尾无移动记录，且复核源修订与目标未变时自动删除。环、跨界、现存重定向指向缺页、结果不明或修复失败均不转删。删除接口不能像编辑一样绑定修订号。
-- `interwiki` 正式运行保留异步写入，退出前等待保存结果。中断或失败把待处理和未确认的源标题写入 `data/interwiki-dumps/` 并非零退出。核查失败原因、实际页面与断点后用 `-localonly -restore` 恢复；常规调度不会自动消费断点，模拟不改断点文件。
+- `interwiki` 在本站限定 `-localonly`，只给 zh 配账号。正式运行保留异步写入，退出前等待保存结果。中断或失败把待处理和未确认的源标题写入 `data/interwiki-dumps/` 并非零退出。核查失败原因、实际页面与断点后用 `-localonly -restore` 恢复；常规调度不会自动消费断点，模拟不改断点文件。
 - `main.py` 以单个正式子任务为边界，与独立 LLM 发布、修正和打标共用 `.cache/wiki-write.lock`。同一检出内，预载、写入及异步保存结束后才允许另一方写入。锁不覆盖模拟、轮间休眠、其他检出或直接调用的 pwb 脚本；不要并行手动编辑相同目标。
-- 任务名不是脚本名。`transferbot`、`category`、`fixing-redirects` 分别跑 `re0_transferbot`、`re0_category`、`re0_fixing_redirects`。自带 `transferbot` 不接收 `-always`，默认跳过已存在的目标页，`-overwrite` 才允许覆盖。自定义入口按缺页及 en 链接覆盖情况建正文或重定向，使用 create-only。
+- 任务名不一定是脚本名。`transferbot`、`category`、`image`、`fixing-redirects` 分别运行同名的 `re0_*` 入口（连字符换成下划线）。`re0_transferbot` 按缺页和 en 链接覆盖情况只建新正文或重定向；自带 `transferbot` 不接受 `-always`，`-overwrite` 才允许覆盖。
 
 ## [维护报告](https://rezero.fandom.com/zh/wiki/User:IchiSanNi/reports)
 
@@ -28,54 +23,28 @@ uv run python pwb/pwb.py <script> [生成器] [脚本选项] [-simulate]
 
 ## 常见任务选用
 
-| 任务 | 脚本 | 说明与示例 |
+| 操作 | 自带脚本 | 选用边界 |
 |---|---|---|
-| 指定页面改名 | `movepages` | 可重复 `-from:X -to:Y`。`-pairsfile:文件` 按 `[[旧名]] [[新名]]` 交替读链接；无链接时每行一个标题，每两行一对，不是单行 TSV。先核对配对、目标站和冲突。按需用 `-noredirect`、`-notalkpage`、`-nosubpages`。`-prefix:角色:` 直接拼接前缀，伪命名空间不等于真实 namespace。 |
-| 批量在页首/页尾加文字 | `add_text` | `-text:"..."`（`\n` 表换行）或 `-textfile:路径`；`-up` 加到页首；`-create` 页面不存在则创建；`-createonly` 只建不改。例：给某分类所有页页首补模板：`add_text -cat:某分类 -text:"{{某模板}}" -up -simulate` |
-| 批量删除 / 恢复页面 | `delete` | `-summary:` 给出原因，`-undelete` 恢复。`-isorphan` 配合交互检查链入，`-always` 会跳过提示。删模板先走 **template-usage-audit**。 |
-| 解除链接 | `unlink` | `unlink "页面名" -namespace:0 -simulate` 检查主空间；按链入表发现，不能保证覆盖信息框等源码链接。 |
-| 分类整理 | `category` | `add`、`remove`、`move`、`tidy`、`tree`、`listify`、`clean` 等。受管分类改映射而非手改成员，先查 `docs/wiki-structure.md`。 |
-| 模板盘点 | `templatecount` | `-count` 统计或 `-list` 列出转置页，配 `-namespace:0` 过滤。不能单独判定零引用。 |
-| 页面盘点 | `listpages` | `-format:3` 输出纯标题，`-tofile:文件` 写标题清单，`-save:目录` 逐页保存正文；`-put:` 会写 wiki。 |
-| 图片替换/移除 | `image` | `image 旧图名 新图名` 全站换图；只给一个名字 = 移除。`-loose` 宽松匹配。 |
-| 从文本文件批量建页/覆盖页 | `pagefromfile` | UTF-8 文件，`-begin:`/`-end:` 标记页边界，`-notitle` + `-titlestart:`/`-titleend:` 指定标题来源。大批量导入翻译稿时可用。 |
-| 回退近期编辑 | `revertbot` | `-username:X`、`-limit:n` 限定检查的账号和贡献数；`-rollback` 改用服务器回退。不是按批次或指定 revid 撤销。 |
-| 保护/解除保护 | `protect` | 需管理员。`-unprotect`、`-edit:autoconfirmed` 等。 |
-| 死链检查 | `weblinkchecker` | 用 `-notalk` 禁止向讨论页报告。结果存于 `deadlinks/`，对照历史再次确认。 |
-| 交互式消歧义 | `solve_disambiguation` | 人工逐个选目标链接，交互式，不适合无人值守。 |
-| 沙盒复位 | `clean_sandbox` | `-text:"..."` 重置沙盒内容，`-hours:x` 周期运行。 |
+| 移动 | `movepages` | 可重复 `-from:X -to:Y`。`-pairsfile:` 交替读 `[[旧名]] [[新名]]`；无链接时每两行一对，不是单行 TSV。核对配对、冲突、留链、讨论页与联动子页。`-prefix:` 直接拼接，不创建命名空间。 |
+| 替换、追加 | `replace`、`template`、`add_text` | 文本与模板替换见下文。追加时 `-create` 允许新建，`-createonly` 只建不改。 |
+| 导入文本 | `pagefromfile` | 已有页默认跳过，`-force` 可覆盖。不替代[翻译管线](llm-translation.md)的基线检查、发布和核验。 |
+| 删除、恢复、保护 | `delete`、`protect` | `delete -undelete` 恢复页面。`-always` 会跳过交互提示，不能靠 `-isorphan` 确认安全；删模板先走 **template-usage-audit**。 |
+| 回退近期编辑 | `revertbot` | `-username:` 和 `-limit:` 限定账号与贡献数，不锁定批次或修订。见[失败与回退](#失败与回退)。 |
+| 分类 | `category` | 与跨站同步任务不同。[受管分类](wiki-structure.md#跨站分类同步)改映射，不手改成员行。`remove -from:Sandbox` 操作整个分类，不是沙盒页；保留分类页用 `-nodelete`。 |
+| 枚举与引用 | `listpages`、`templatecount`、`unlink` | `listpages -format:3` 列标题，`-put:` 会写 wiki。登记转置或链入不能证明源码覆盖，`unlink` 会漏信息框等链接。 |
+| 换图、移图 | `image` | 只给旧图名是移除，不是查询。en→zh 文件与外部视频同步用 `re0_image`，见 **wiki-access**。 |
+| 外部死链、消歧义 | `weblinkchecker`、`solve_disambiguation` | 前者用 `-notalk` 禁止向讨论页报告，后者需人工选目标。 |
+| 沙盒复位 | `clean_sandbox` | 用 `-page:` 指定获准的 zh 测试页；省略生成器会尝试从 Wikibase 定位，`-hours:` 会周期运行。 |
 
-图片和外部视频的 en→zh 同步用 `re0_image`，见 **wiki-access**。依赖 Wikibase 或 Commons 的脚本不适用于本站的常规维护。
+## 页面生成器
 
-## 页面生成器（pagegenerators）速查
+支持 `pagegenerators` 的脚本一般合并多个来源，`-intersect` 改取交集。完整选项见 `pwb/pywikibot/pagegenerators/__init__.py`；可用范围以脚本实际解析为准。
 
-所有带 `&params;` 的脚本都吃这套参数，可叠加（默认并集；加 `-intersect` 取交集）：
-
-| 参数 | 作用 |
-|---|---|
-| `-page:"标题"` | 单个页面 |
-| `-file:路径` | 有 `[[标题]]` 时按链接提取，否则按行读标题；核对跨站前缀 |
-| `-cat:分类名` / `-catr:` | 分类成员（`-catr` 递归子分类） |
-| `-start:!` / `-start:某标题` | 字典序下界，不限标题前缀；上界用 `-until:`。多命名空间见 `src/jobs/starts.py` |
-| `-prefixindex:前缀` | 标题以某前缀开头的所有页（整理 `角色:` 等伪命名空间时最顺手） |
-| `-transcludes:模板名` | 引用了某模板的所有页 |
-| `-links:页面` / `-ref:页面` | 按登记关系查链出 / 链入，查源码字面用法另扫正文 |
-| `-search:"关键词"` | 渲染文本搜索，限制见 `docs/wiki-search.md` |
-| `-newpages:x` / `-recentchanges:x` | 最新 x 个新页面 / 最近改动 |
-| `-random:x` / `-randomredirect:x` | 随机页面 / 随机重定向 |
-| `-lonelypages:x` / `-unusedfiles:x` / `-uncat` | 孤立页 / 未使用文件 / 未分类页 |
-| `-wantedpages:x` | 登记为缺失的目标；本站含模板存在性探测，实际显示红链用 `src/tools/redlinks_audit.py`（ns 0/4/10/14 的非重定向页；失败轮只写 `.partial` 报告） |
-| `-usercontribs:用户名` | 某用户编辑过的页面 |
-| `-withoutinterwiki` | 缺跨语言链接的页 |
-
-过滤器（与生成器叠加）：
-
-- `-ns:0,10` / `-ns:not:2` — 按命名空间过滤
-- `-grep:正则` / `-grepnot:正则` — 按正文过滤
-- `-titleregex:正则` / `-titleregexnot:` — 按标题过滤
-- `-limit:n` — 只取前 n 个
-- `-redirect` / `-redirect:false` — 只要 / 排除重定向
-- `-subpage:n` — 最大子页深度为 n（含更浅页面）
+- **限定范围**：少量目标用 `-page:`；`-file:` 有 `[[标题]]` 时按链接提取，否则按行读标题，核对跨站前缀。`-catr:` 比 `-cat:` 多递归子分类。
+- **前缀**：`-prefixindex:角色:` 限前缀，`-start:` 只是字典序下界，上界用 `-until:`。多命名空间起点见 `src/jobs/starts.py`。
+- **数量与命名空间**：不要用 `-limit:` 保证写入上限或与 `-ns:` 组合圈定授权范围。当前 fork 的 `GeneratorFactory` 在合并前逐个限量，部分生成器还会丢失命名空间过滤。离线实测 `-page:A -page:B -ns:10` 返回空，加 `-limit:1` 反而返回 A、B 两个主空间页。写前按实际生成的标题和命名空间逐项对账。
+- **登记与源码**：`-transcludes:` 查转置，`-links:` / `-ref:` 查链出 / 引用，不等于源码字面用法。`-search:` 只找线索，见[搜索限制](wiki-search.md)。
+- **可见红链**：`-wantedpages:` 包含模板存在性探测。查实际显示用 `src/tools/redlinks_audit.py`（ns 0/4/10/14 的非重定向页；失败轮只写 `.partial` 报告）。
 
 ## 常用配方
 
@@ -94,26 +63,13 @@ uv run python pwb/pwb.py replace -automaticsummary -simulate \
 - `-exceptinsidetag:` 指定 textlib 异常类别，`-exceptinside:` 指定内部排除模式；`-regex` 下替换串可用 `\1`。删参数时须检查 diff 的完整上下文，避免跨行误删。
 - `<!--as-is-->…<!--/as-is-->` 只保护显式启用 `keep` 的规则，不是全局保护区。`fix:translation` 启用了它；`cosmetic_changes` 各方法自选异常，`noreferences` 的默认 `removeDisabledParts()` 也不含 `keep`。按实际任务验证，不能由一种 fix 推断其他脚本。
 
-### Tab 与导航
+### 模板与导航
 
-系列挂载及缺项按 **series-nav-sync** 审计。改模板名用 `template`，`-links:` 取的是链出页，不是转置页；不能对整批链出页面无条件追加 Tab。改模块后先核对实际引用和缓存，需要刷新时再按批准范围处理。
-
-### template 脚本进阶
-
-- 多对一次跑：`template "Re:Zero Ex Manga" "Infobox book" "Re:Zero Daisanshou Manga" "Infobox book" ...`
-- 多 `-page:` 限定页面集合（拆季替换 Tab/Anime → Tab/Anime S1/S2/S3 就是这么干的）。
-- `-titleregex:'第1章'` 按标题过滤引用页。
-- `-subst 模板名` 展开给定模板；`-assubst` 则先替换为指定的新模板再展开。
-- `-remove` 在选定范围移除模板调用，不等于删除模板页。
+- 系列挂载及缺项按 **series-nav-sync** 审计。`-links:` 取链出页，不是应挂 Tab 的页面集合。改模块后核对实际引用和缓存，需要刷新时只处理批准范围。
+- `template` 可一次给多对旧名、新名，用多个 `-page:` 指定页面或用 `-titleregex:` 过滤。`-remove` 移除调用，不删除模板页；`-subst` 展开原模板，`-assubst` 先替换再展开。
 
 ### 失败与回退
 
 `pwb.py` 某些用法错误只显示帮助就返回 0。核对脚本名、参数、实际遍历范围、保存回执与最终页面；不能把进程成功当成编辑成功。
 
 若结果异常，先停止后续写入，按日志和修订历史列出本批实际修改的页面、前后 revid、移动及联动子页，核对有无后续编辑。`revertbot -limit:N` 查的是用户最近的贡献，可能混入其他任务，也不会反向执行页面移动。仅在确认回退范围并获准后处理，保留他人后续编辑，逐页回读并复核重定向。
-
-## 运行注意
-
-- `category remove -from:Sandbox` 的目标是整个 Sandbox 分类而非沙盒页面。明确成员范围，保留分类页时加 `-nodelete`；清空不等于获准删页。
-- `interwiki` 在本站限定 `-localonly`。只给 zh 配账号，外站匿名读，避免跨站会话互踢。
-- Windows 管道依赖 `src/jobs/run_job.py` 的 `PYTHONIOENCODING=utf-8` 和 UTF-8 解码；传正则须核对当前 shell 的引号和转义。

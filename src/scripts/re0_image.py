@@ -1,20 +1,12 @@
 """图片差量同步（en → zh，只增不删）。
 
-2026-08-13 重写：原实现两侧全量 FilePage + calc_diff 里 latest_file_info
-逐页懒加载（history=True，每张共有图两侧各 1-2 次请求，总计 ~2N 次）。
-现改为：两侧 list=allimages&aiprop=timestamp 各 500/批（时间戳随列表同批
-返回，列表上限匿名即 500，不依赖登录——Fandom 会话不稳定，见 AGENTS.md
-坑节），内存比对差量；缺失或过时才下载/上传（差量通常很小）。
+两站用 list=allimages 分页取时间戳、MIME 和可用的 SHA-1，在内存比对，
+仅下载缺失或过时的普通图片。模拟只核对差量，不下载、上传或导入。
 
-2026-09-11：aiprop 加 mime。mime=video/youtube 的不是真实文件，是 Fandom
-从 YouTube 导入的外部视频（无扩展名的伪文件：FilePage 构造直接 ValueError，
-「下载」只能拿到缩略图）。按名称差量改用站内端点
-wikia.php?controller=Fandom\\Video\\IngestionController&method=uploadVideo
-从 YouTube 重新导入（videoId 取自 en 侧 imageinfo metadata；该端点即
-Special:NewFiles「添加视频」按钮的前端调用，是 Nirvana 内部接口，不走
-api.php 上传）。创建的文件页标题与正文自动取自 YouTube 当前值。
-视频标题保持 en 侧原名（外语原文），不做译名归一——re0_move 对 File
-空间无有效扩展名的标题有硬性跳过。
+video/youtube 是外部视频，下载只能得到缩略图。按 en 的 imageinfo metadata
+取 videoId，走 Fandom「添加视频」的 uploadVideo 端点，不走普通文件上传。
+标题和简介由 YouTube 当前值决定，不保证与 en 页同名（见 docs/wiki-api.md
+「外部视频导入」）。re0_move 跳过无有效扩展名的 File 标题。
 
 同步约束：
 - 下载/上传按项绑定独占本地路径，不按标题重建路径：as_filename 会合并
@@ -133,8 +125,7 @@ def calc_diff(
     普通文件比时间戳（ISO 字典序即时间序）；视频只补缺失——导入端点
     不能更新已有视频。这里按 en 名称筛出候选缺失视频，导入前再由
     import_videos 按 videoId 对 zh 实际已有视频（含轮换标题与 -2 页）查重。
-    只增不删：en 侧删除/改名的图片不会在 zh 侧清理——残留无害，删除还要
-    同步更新引用，不值得（2026-07-31 已决策维持，见 docs/todo.md）。
+    不因 en 删除或改名而清理 zh 旧文件，见 docs/wiki-structure.md「页首与图库」。
     """
     normal = [
         t

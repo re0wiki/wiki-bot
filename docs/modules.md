@@ -14,25 +14,11 @@ Scribunto 自动在代码上方渲染模块的 `/doc`，不靠 `{{Documentation}
 - 解析缓存可能陈旧；连续两次结果相同不能证明基线新鲜。优先在允许的沙盒对照，必要时按批准范围刷新缓存并重取。不要为取基线擅自回退线上模块。
 - **post-expand include size 按整页聚合**。2026-08 语录实测：同页多次调用合计超过 2 MB 时出现 `template omitted, post-expand include size too large`，拆成同页多个调用无效。相同样本裸 `#invoke` 为 22.6 KB，经一、两层模板为 45.2、67.8 KB。接近上限时查实际展开量，优先分页或减少包装；样本倍数不是所有模板的通式。
 
-## 引用量快照（embeddedin，全命名空间，2026-07-31）
+## 引用与依赖
 
-下表是当时的依赖规模，不是现役模块名单。语录引用数对应旧模块，不能套用到 NekoQuote 月表。
-
-| Module | 引用 | 说明 |
-|---|---|---|
-| Init / Title | 2209 | 每篇文章经 `{{Init}}` 间接引用 |
-| Tab | 2404 | Init 依赖 + `{{Tab}}` 直接使用 |
-| Interwiki | 2198 | 信息框英文名/英译 |
-| Infobox book | 719 | |
-| ~~Character image~~ | — | 2026-08-08 随角色介绍图自动列举机制移除而删除，见 `templates.md` |
-| Kana2Romaji | 260 | |
-| 鼠色猫语录 | 207 | |
-| Auto ruby | 149 | 经 `{{R}}` |
-| Bili | 24 | 经 `{{BV}}` |
-| NoteTA / WikitextLC | 1 | 仅 `Template:NoteTA`（该模板本身 2 引用） |
-| Sandbox | 0 | 空沙盒模块（2026-07-30 后新建），按沙盒惯例保留 |
-
-排查消费者时，查模块间 `require` 和各相关命名空间源码的 `#invoke:`，并核对别名、动态拼接与实际展开。本站 `insource:` 不能代替扫源码，见 `docs/wiki-search.md`。`src/tools/dump_modules.py` 按标题核对修订和正文，排除 `/doc`；变更内容另存，整批就绪后原子替换 `manifest.json`，再清理过期顶层 `.lua`。中断时以清单为准，重跑可清理未引用的文件；`logs/modules/new/` 等子目录与非 `.lua` 文件始终保留。按 `logs/modules/manifest.json` 的 `modules` 映射从模块短名定位文件，勿按标题猜文件名。核对清单、空内容、文档调用和抓取失败；不能以快照 grep 无命中判定零引用。
+- `Page.embeddedin()` 查当前转置，不能替代依赖核查。按相关命名空间扫 `#invoke:` 和模块间 `require`，核对别名、动态拼接、文档调用与实际展开。注意间接入口，如 `{{Init}}` 对 Title、Tab 的依赖，`{{R}}`、`{{BV}}` 对 Auto ruby、Bili 的调用。`Module:Sandbox` 即使零引用也按沙盒惯例保留。
+- `src/tools/dump_modules.py` 按标题核对修订和正文，排除 `/doc`。按 `logs/modules/manifest.json` 的 `modules` 映射定位文件，不按标题猜文件名。核对清单、抓取失败和空内容；快照或[站内搜索](wiki-search.md)零命中不能证明没有依赖。
+- 变更内容另存，整批就绪后原子替换清单，再清理过期的顶层 `.lua`。中断时以清单为准，重跑可清理孤立文件；`logs/modules/new/` 等子目录及非 `.lua` 文件保留。
 
 ## 维护约定
 
