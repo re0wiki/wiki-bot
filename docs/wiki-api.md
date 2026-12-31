@@ -4,6 +4,7 @@
 
 ## 分页与正文完整性
 
+- 模板用量复核中，`generator=allpages` 配 `gapnamespace=*` 返回 `badvalue`；多页查询指定历史修订参数 `rvlimit`、`rvdir=newer` 曾返回 `invalidparammix`。逐个命名空间取最新正文；首版另按单页查询，见[查询配方](../.agents/skills/wiki-access/references/query.md)。
 - `generator=allpages` 配 `rvprop=content` 曾仅取到 253/2227 页正文。2026-08-18 复测 `api.QueryGenerator` 取齐 10157/10157 页；手工设 `gaplimit=500` 时某批没有 `continue`，只取到 764/2206 页。库会限制内容批大小，但不能据此断定所有生成器都会漏页、已找到唯一诱因，或没有游标就代表全量取齐。
 - `titles` 请求 50 个标题曾收到 HTTP 400 空响应体，拆成两批各 25 个后均成功。这不证明 25 是固定上限。2026-08-13 跨站读取时，依赖登录高限额的 500 标题请求间歇报 `toomanyvalues`。列表分页上限和一次可查的标题数不能混用。
 - `backlinks(total=3)` 曾实际返回 31 条；`RecentChangesPageGenerator` 曾重复返回同一编辑。进入统计前要区分生成器产出数、不同页面数和不同编辑数。
