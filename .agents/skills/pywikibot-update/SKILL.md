@@ -38,6 +38,7 @@ git grep -n '^import re$' main -- '*.py' ':!scripts/i18n'
 
 - 每个旧提交都要有去向，每项定制行为都要有证据。允许一项对应多个提交（如 regex 导入和依赖）。对照双方从旧基点起的改动，重点查重叠文件和相邻逻辑，逐项复核 `!`、新增和消失的提交。上游已等价实现时核实行为再去掉冗余补丁；不能仅凭无冲突或提交数相同验收。
 - 对提交树而非工作树检查 `^import re$`，避免 CRLF 漏报；应只剩 `setup.py`。新增导入同样处理，并核对 `requirements.txt`。逐条确认其余定制点，`keep` 与快速路径用主仓 `tests/test_fork_keep.py` 和 `tests/test_fork_replaceexcept.py` 验证。
+- 核对[页面生成器](../../../docs/pywikibot-scripts.md#页面生成器)时用 `tests/test_fork_pagegenerators.py` 检查实际输出、预载范围和轮询停止位置。`tests/test_wiki_cli.py` 的任务参数测试在枚举前就停止，不能证明遍历范围。
 
 返回主仓根目录验证。凭据检查会登录并读取 wiki，按 **wiki-access** 执行：
 
