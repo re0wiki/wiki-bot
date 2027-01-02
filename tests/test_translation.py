@@ -43,12 +43,7 @@ def test_no_duplicate_names():
 
 
 def test_standard_names_stable_under_full_rule_chain():
-    """标准名在完整规则链下必须幂等。
-
-    不幂等意味着另一条规则（通常是 manual 表）把该标准名又改掉了——
-    此时主表条目是误导性的死规则（如「贝阿托莉丝」曾被 manual 表
-    覆盖为「碧翠丝」），应删除或改为注释说明。
-    """
+    """标准名不能在标题规则链中被其他名字或别名二次改写。"""
     bad = [(n, normalize(n)) for _, n in translation_name_rules]
     bad = [(std, out) for std, out in bad if out != std]
     assert not bad, f"以下标准名会被规则链二次改写（死规则）: {bad}"
@@ -149,7 +144,7 @@ def test_nekoquote_aliases_normalize():
     assert normalize("贝阿子") == "贝亚子"
     assert normalize("貝亞子") == "贝亚子"
     assert normalize("记忆的回廊") == "记忆回廊"
-    assert normalize("地狱狙击") == "地狱·狙击"
+    assert normalize("地狱狙击") == "Hell's snipe"
 
 
 translations = load_module("translations", "translations.py")
@@ -175,6 +170,14 @@ def test_reconciled_names_keep_source_identity():
         ("Alviero", "アルビエロ"): "阿尔比埃罗",
         ("Holstoy", "ホルストイ"): "霍尔斯特",
         ("Fondalfon", "フォンダルフォン"): "冯达尔枫",
+        ("Lyulyre", "リュリーレ"): "留利来",
+        ("Rental Goa", "レンタル・ゴーア"): "租借的·戈亚",
+        ("Create Ice Road", "くりえいと・あいすろーど"): "Create ice road",
+        ("Hell's Snipe", "ヘルズ・スナイプ"): "Hell's snipe",
+        ("Dimension Gate", "ディメンジョン・ゲート"): "Dimension gate",
+        ("Jesus Scissors Hellfire-form", "ジーザス・シザース・ヘルファイアフォーム"): (
+            "圣人巨钳地狱火形态"
+        ),
     }
     assert {key: names[key] for key in expected} == expected
 
@@ -208,6 +211,80 @@ def test_character_names_keep_source_text():
     assert apply_translation("霍基·马尔修波") == "霍吉·马尔修波"
     text = "Reborn was reborn. [[en:Reborn]]\n| name_ja = リボーン"
     assert apply_translation(text) == text
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("流丽连", "留利来"),
+        ("琉璃泪", "留利来"),
+        ("流丽丽", "留利来"),
+        ("租借·唤火", "租借的·戈亚"),
+        ("创造·冰之道路", "Create ice road"),
+        ("地狱·狙击", "Hell's snipe"),
+        ("地狱狙击", "Hell's snipe"),
+        ("地狱•狙击", "Hell's snipe"),
+        ("圣钳·地狱火形态", "圣人巨钳地狱火形态"),
+    ],
+)
+def test_term_aliases_in_titles_and_prose(old, new):
+    for variant in {old, s2t(old)}:
+        assert mv.resolve_move(f"术语:{variant}") == (f"术语:{new}", None)
+        assert apply_translation(variant) == new
+    assert apply_translation(new) == new
+    assert mv.resolve_move(f"术语:{new}") == (None, None)
+
+
+def test_term_aliases_keep_other_meanings_and_long_names():
+    text = (
+        "唤火、乌尔·唤火、阿尔·唤火、戈亚、冰道、冰之道路、次元之门、维度门、大钳、巨钳。"
+        "无限地狱狙击、无限地狱·狙击、無限地獄狙擊、Infinite hell's snipe、Infinite Hell's Snipe。"
+        "无限·地狱·狙击、Infinite Hells snipe、[[File:DimensionGate.png]]、"
+        "[[File:Shaula - Infinite Hell's Snipe.gif]]、<!--as-is-->琉璃泪<!--/as-is-->"
+    )
+    assert apply_translation(text) == text
+    for term in ("无限地狱狙击", "无限地狱·狙击", "Infinite hell's snipe", "次元之门"):
+        assert mv.resolve_move(f"术语:{term}") == (None, None)
+    assert apply_translation("技能名Hells snipe、空间扭曲的名称DimensionGate。") == (
+        "技能名Hell's snipe、空间扭曲的名称Dimension gate。"
+    )
+    other = "OtherDimensionGate、DimensionGateway"
+    assert apply_translation(other) == other
+
+
+def test_english_terms_keep_japanese_but_not_repeated_ruby(monkeypatch):
+    from src.tools.audit_translation_log import _build_replay
+
+    src = (
+        "{{R|创造·冰之道路|Create·Ice·Road|くりえいと·あいすろーど||}}，"
+        "[[角色:夏乌拉#能力|{{R|地狱·狙击|Hell's Snipe|ヘルズ·スナイプ|Heruzu Sunaipu}}]]，"
+        "{{R|租借·唤火|Rental Goa}}，{{R|流丽丽||リュリーレ|}}"
+    )
+    want = (
+        "{{R|Create ice road||くりえいと·あいすろーど||}}，"
+        "[[角色:夏乌拉#能力|{{R|Hell's snipe||ヘルズ·スナイプ|Heruzu Sunaipu}}]]，"
+        "{{R|租借的·戈亚|Rental Goa}}，{{R|留利来||リュリーレ|}}"
+    )
+    actual, _ = _real_bot_translate(monkeypatch, src)
+    assert actual == want
+    replay = _build_replay()
+    assert replay(src) == replay(want) == want
+    other = "{{R|Create ice road|Ice Road|くりえいと}} {{R|Elf|Elf|エルフ|}}"
+    assert replay(other) == other
+
+
+def test_spell_apostrophe_survives_lua_quotes(monkeypatch):
+    from src.nekoquote.lua_table import field_value, parse_table
+    from src.nekoquote.pull_wiki import rule_only_tq_replay
+
+    src = (
+        "local p = {}\np.list = { { jt = 'ヘルズ・スナイプ', jq = '地狱狙击', "
+        "t = '地狱·狙击', q = \"地狱狙击\", src = '2026-04-29' } }\nreturn p\n"
+    )
+    actual, _ = _real_bot_translate(monkeypatch, src, title="Module:NekoQuote/2026-04")
+    fields, _ = parse_table(actual)[0]
+    assert field_value(fields, "t") == field_value(fields, "q") == "Hell's snipe"
+    assert rule_only_tq_replay(src, actual)
 
 
 QUALIFIED_NAMES = [

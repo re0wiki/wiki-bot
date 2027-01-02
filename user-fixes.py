@@ -17,7 +17,11 @@ from src.jobs.starts import MEDIAWIKI_JS
 from src.jobs.starts import starts_base as generator_base
 from src.jobs.starts import starts_more as generator_more
 from src.media_protection import is_tabber_label_pos, overlaps_filename
-from src.translation_protection import LUA_JA_FIELD_EXCEPTION, in_structural_target
+from src.translation_protection import (
+    LUA_JA_FIELD_EXCEPTION,
+    in_structural_target,
+    quote_lua_translation,
+)
 from src.wiki_text import active_text
 
 # 伪命名空间登记前缀（唯一权威清单）：主空间文章页靠标题前缀分类，
@@ -717,7 +721,12 @@ def _build_translation_rules(entries):
     """构建名字规则、单趟替换项与标题别名对；结果与条目顺序无关。"""
     # std 需转义后才可作 pattern（罗兹瓦尔·L.梅札斯 的句点不能退化成通配符）；
     # p2st 对 \X 原样透传，简繁展开不受影响。模板条目不生成名字规则。
-    name_rules = [(re.escape(e.std), e.std) for e in entries if "{{" not in e.std]
+    # 英文标准名不借全局 nocase 改写英文原文或长名的一部分；异写须显式登记。
+    name_rules = [
+        (f"(?-i:{re.escape(e.std)})" if e.std.isascii() else re.escape(e.std), e.std)
+        for e in entries
+        if "{{" not in e.std
+    ]
     # 长匹配优先；等长按规则与目标排序，不让数据顺序成为隐式优先级。
     name_rules.sort(key=lambda r: (-len(r[1]), r[0], r[1]))
     name_items = [(len(n), p2st(pat), n) for pat, n in name_rules]
@@ -777,6 +786,7 @@ class _AltSub:
         # （聖域/神龍/加護/王選 等整类）。恒等命中也走此分支（只消耗文本保长匹配）。
         if t2s(m.group()) == target:
             return m.group()
+        target = quote_lua_translation(m.string, m.start(), target)
         self._pairs.add((m.group(), target))
         return target
 
@@ -787,7 +797,7 @@ class _AltSub:
 
 
 class _TemplateTargetSub:
-    """manual 中产出模板的替换：链接目标/模板名位置跳过，其余位置照常替换。"""
+    """模板结构替换：链接目标/模板名位置跳过，其余位置照常替换。"""
 
     def __init__(self, target):
         self._target = target
@@ -822,6 +832,19 @@ translation_manual = [  # 手动添加的替换组（模板替换；译名规则
     ),
     ("妖精", "{{Yousei or Elf}}"),
     (r"(?<=半)\{\{(Seirei|Yousei) or Elf\}\}", "{{Elf}}"),
+    # 中文版直接用英文时，{{R}} 只清空同名英文上标，保留日文和罗马字的参数位置。
+    *[
+        (
+            r"(?<=\{\{R\|)"
+            + re.escape(e.std)
+            + r"\|"
+            + "[ ·]".join(map(re.escape, e.en.split()))
+            + r"(?=\||\}\})",
+            e.std + "|",
+        )
+        for e in translations.ENTRIES
+        if e.std.isascii() and e.std.casefold() == e.en.casefold()
+    ],
 ]
 
 user_fixes["translation"] = base | {
@@ -879,10 +902,7 @@ user_fixes["translation"] = base | {
         ],
     },
     "replacements": [(_alt_pattern, _alt_sub)]
-    + [
-        (old, _TemplateTargetSub(new) if "{{" in new else new)
-        for old, new in translation_manual
-    ],
+    + [(old, _TemplateTargetSub(new)) for old, new in translation_manual],
 }
 # endregion
 

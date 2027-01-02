@@ -17,6 +17,7 @@ class Entry(NamedTuple):
     en: str = ""  # 英文写法（无需对应 en 站条目）
     aliases: tuple[str, ...] = ()  # 显式别名：写法或正则形式（含 guard/字符类）
     note: str = ""  # 注释（分类/全名/称呼关系等自由文本，不进任何消费链）
+    split_ja: bool = True  # 语录译名提示能否拆出独立名段；复合术式只认整名
 
 
 ENTRIES: list[Entry] = [
@@ -596,6 +597,14 @@ ENTRIES: list[Entry] = [
         note="角色；全名 克莱因·多纳修；与 克雷茵·尤克历乌斯 的官简全名 克莱因·尤克历乌斯 撞名，勿互转；官方语料 1 处",
     ),
     Entry(
+        std="Create ice road",
+        ja="くりえいと・あいすろーど",
+        en="Create Ice Road",
+        aliases=("创造·冰之道路",),
+        note="爱蜜莉雅的术式；天闻角川第 19 卷 p.136",
+        split_ja=False,
+    ),
+    Entry(
         std="克罗姆威尔",
         ja="クロムウェル",
         en="Cromwell",
@@ -685,6 +694,14 @@ ENTRIES: list[Entry] = [
         ja="ディドリー",
         en="Didorii",
         aliases=("迪多莉",),
+    ),
+    Entry(
+        std="Dimension gate",
+        ja="ディメンジョン・ゲート",
+        en="Dimension Gate",
+        aliases=("(?<![A-Za-z])DimensionGate(?![A-Za-z])",),
+        note="普勒阿得斯监视塔外扭曲空间的机关；天闻角川第 22 卷 p.32",
+        split_ja=False,
     ),
     Entry(
         std="神龙",
@@ -1483,10 +1500,16 @@ ENTRIES: list[Entry] = [
         note="角色；全名 海伦·盖特尼斯",
     ),
     Entry(
-        std="地狱·狙击",
-        ja="ヘルズ·スナイプ",
+        std="Hell's snipe",
+        ja="ヘルズ・スナイプ",
         en="Hell's Snipe",
-        aliases=("地狱狙击",),
+        aliases=(
+            "(?<!无限[·•]?)地狱[·•]狙击",
+            "(?<!无限[·•]?)地狱狙击",
+            "(?<![A-Za-z])(?<!Infinite )Hells snipe(?![A-Za-z])",
+        ),
+        note="夏乌拉的狙击术式，不含无限地狱狙击；天闻角川第 22 卷 p.32",
+        split_ja=False,
     ),
     Entry(
         std="黑塔罗",
@@ -1667,6 +1690,14 @@ ENTRIES: list[Entry] = [
         ja="ジョズロ",
         en="Jawsrough",
         note="角色",
+    ),
+    Entry(
+        std="圣人巨钳地狱火形态",
+        ja="ジーザス・シザース・ヘルファイアフォーム",
+        en="Jesus Scissors Hellfire-form",
+        aliases=("圣钳·地狱火形态",),
+        note="昴为红蝎的招式所取的名字；天闻角川第 25 卷 p.263",
+        split_ja=False,
     ),
     Entry(
         std="吉姆拉克",
@@ -2000,6 +2031,13 @@ ENTRIES: list[Entry] = [
         ja="リネック",
         en="Lynek",
         note="角色",
+    ),
+    Entry(
+        std="留利来",
+        ja="リュリーレ",
+        en="Lyulyre",
+        aliases=("琉璃泪", "流丽连", "流丽丽"),
+        note="莉莉安娜的弦乐器；天闻角川第 16 卷 p.93",
     ),
     Entry(
         std="马卡利斯特",
@@ -2890,6 +2928,14 @@ ENTRIES: list[Entry] = [
         en="Remendis",
         aliases=("雷玫迪斯",),
         note="卡罗尔/芙拉姆/格拉希丝·莱蒙蒂斯",
+    ),
+    Entry(
+        std="租借的·戈亚",
+        ja="レンタル・ゴーア",
+        en="Rental Goa",
+        aliases=("租借·唤火",),
+        note="昴借用由里乌斯的准精灵时使用的咒语；天闻角川第 9 卷 p.183",
+        split_ja=False,
     ),
     Entry(
         std="再现者",
@@ -4254,10 +4300,6 @@ ENTRIES: list[Entry] = [
         std="王选前日谈",
         aliases=("王选前日谭",),
         note="EX4 目录",
-    ),
-    Entry(
-        std="琉璃泪",
-        aliases=("流丽连",),
     ),
     Entry(
         std="百人一太刀",

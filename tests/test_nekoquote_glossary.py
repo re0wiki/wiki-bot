@@ -47,6 +47,26 @@ def test_glossary_no_hit():
     assert glossary_lines(["今日は良い天気ですね"]) == ""
 
 
+def test_compound_spells_do_not_claim_individual_words():
+    glossary = llm._build_glossary()
+    assert glossary["レンタル・ゴーア"] == "租借的·戈亚"
+    assert glossary["ゴーア"] == "戈亚"
+    assert glossary["ディメンジョン・ゲート"] == "Dimension gate"
+    assert glossary["ヘルズ・スナイプ"] == "Hell's snipe"
+    for word in ("レンタル", "ゲート", "シザース", "くりえいと", "スナイプ"):
+        assert word not in glossary
+
+
+def test_compound_spells_mask_only_their_own_span():
+    spells = "ジーザス・シザース・ヘルファイアフォームとレンタル・ゴーア"
+    out = glossary_lines([spells])
+    assert "ジーザス・シザース・ヘルファイアフォーム = 圣人巨钳地狱火形态" in out
+    assert "レンタル・ゴーア = 租借的·戈亚" in out
+    assert "\nイア = " not in out and "\nゴーア = " not in out
+    mixed = glossary_lines([spells + "とゴーア", "イア"])
+    assert "\nイア = 依亚\n" in mixed and "\nゴーア = 戈亚\n" in mixed
+
+
 def test_glossary_order_independent(monkeypatch):
     """任意条目排列都生成完全相同的注入词典（含迭代顺序）。"""
     expected = list(llm._build_glossary().items())

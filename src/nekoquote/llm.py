@@ -53,7 +53,7 @@ def _segment_surfaces(entry):
 def _add_segment_surfaces(surf, exact, entries):
     # 再分段：不覆盖已有精确归属
     for e in entries:
-        if not e.ja:
+        if not e.ja or not e.split_ja:
             continue
         for s in _segment_surfaces(e):
             if s in exact:
@@ -65,7 +65,7 @@ def _add_segment_surfaces(surf, exact, entries):
 
 
 def _build_glossary() -> dict[str, str]:
-    """ja 面形态 -> 标准中文名。面形态 = ja 全文 + 按空格/中点切分的各段。
+    """ja 面形态 -> 标准中文名。全文精确登记，只对允许拆分的条目补充名段。
 
     冲突裁决：ja 全文精确相等者优先于「别的条目 ja 的段」（ロズワール → 罗兹瓦尔
     精确命中，压过 罗兹瓦尔·K.梅札斯 ja=ロズワール·K·メイザース 的段）；仍歧义（多名共用）的不注入。
@@ -81,12 +81,22 @@ def _build_glossary() -> dict[str, str]:
 
 def glossary_lines(texts: list[str]) -> str:
     """texts 中出现的实体的译名对照块（无命中返回空串）。"""
+    import translations
+
     global _GLOSSARY
     if _GLOSSARY is None:
         _GLOSSARY = _build_glossary()
     hits = {}
+    # 不可拆分的术式先匹配整名，避免把ヘルファイアフォーム中的イア当成人名。
+    # 隔开各条推文和已匹配的位置，不影响同批其他位置独立出现的短名。
+    text = "\0".join(texts)
+    whole = (e.ja.strip() for e in translations.ENTRIES if not e.split_ja)
+    for surface in sorted(whole, key=len, reverse=True):
+        if surface in _GLOSSARY and surface in text:
+            hits[surface] = _GLOSSARY[surface]
+            text = text.replace(surface, "\0")
     for surface, zh in _GLOSSARY.items():
-        if any(surface in t for t in texts):
+        if surface in text:
             hits[surface] = zh
     if not hits:
         return ""

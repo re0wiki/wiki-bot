@@ -15,14 +15,28 @@ from src.wiki_text import active_text
 # jt/jq 字段值支持单/双引号短字符串（含反斜杠转义，不跨未转义换行，未闭合不吞后续行）
 # 与任意等号数的长括号 [=*[...]=*]（按等号数配对闭合，跨行也不误挡相邻字段）。
 # 字段名边界排除 myjt、jqx 与 obj.jt 等非本字段写法；中文 t/q 字段不在其中。
+_LUA_SINGLE_QUOTED = r"'(?:[^'\\\r\n]|\\[\s\S])*'"
 LUA_JA_FIELD_EXCEPTION = (
     r"(?<![A-Za-z0-9_.])(?:jq|jt)[ \t]*=[ \t]*"
     r"(?:"
     r'"(?:[^"\\\r\n]|\\[\s\S])*"'
-    r"|'(?:[^'\\\r\n]|\\[\s\S])*'"
+    rf"|{_LUA_SINGLE_QUOTED}"
     r"|\[(=*)\[(?:(?!\]\1\])[\s\S])*\]\1\]"
     r")"
 )
+_LUA_SINGLE_TQ = re.compile(
+    r"(?<![A-Za-z0-9_.])[tq][ \t]*=[ \t]*" + _LUA_SINGLE_QUOTED, re.I
+)
+
+
+def quote_lua_translation(text: str, start: int, target: str) -> str:
+    """只在语录 t/q 的单引号短串内转义译名中的撇号，保留原定界符。"""
+    if "'" in target and any(
+        m.start() <= start < m.end() for m in _LUA_SINGLE_TQ.finditer(text)
+    ):
+        return target.replace("'", r"\'")
+    return target
+
 
 # 注释整体跳过，避免注释内的假 [[ / {{ / | 扰乱后续真实结构配对。
 _TOKEN_RE = re.compile(r"<!--[\s\S]*?-->|\[\[|\]\]|\{\{|\}\}|\||\n")

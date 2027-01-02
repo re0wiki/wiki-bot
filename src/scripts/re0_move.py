@@ -56,7 +56,6 @@ from pywikibot.fixes import (
     SEASONS,  # ty: ignore[unresolved-import]
     p2st,  # ty: ignore[unresolved-import]
     t2s,  # ty: ignore[unresolved-import]
-    translation_manual,  # ty: ignore[unresolved-import]
     translation_name_rules,  # ty: ignore[unresolved-import]
     translation_pairs,  # ty: ignore[unresolved-import]
 )
@@ -67,14 +66,10 @@ from src.wiki_cli import script_args, zh_site
 from src.wiki_read import fetch_categories
 from src.wiki_text import en_title, normalize
 
+# 标题只消费译名和别名；translation_manual 专用于正文模板结构。
 RULES = (
     [(re.compile(o, re.IGNORECASE), n) for o, n in translation_pairs if "{{" not in n]
     + [(re.compile(p2st(pat), re.IGNORECASE), n) for pat, n in translation_name_rules]
-    + [
-        (re.compile(o, re.IGNORECASE), n)
-        for o, n in translation_manual
-        if "{{" not in n  # 产出模板调用的规则不能用于标题
-    ]
     + [(re.compile(o, re.IGNORECASE), n) for o, n in translation_pairs if "{{" not in n]
 )
 ILLEGAL_TITLE_CHARS = re.compile(r"[#<>\[\]{}|]")

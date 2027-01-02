@@ -46,8 +46,8 @@ def test_t2s_only_prefix_change_is_allowed():
 
 
 def test_rules_exclude_template_producing_entries():
-    """产出模板调用的规则（manual 或模板目标的别名对）不能用于标题。"""
-    assert all("{{" not in name for _, name in mv.RULES)
+    """模板调用或参数分隔符都不能由标题规则生成。"""
+    assert all("{{" not in name and "|" not in name for _, name in mv.RULES)
 
 
 def test_prefix_change_is_skipped():
