@@ -1,5 +1,5 @@
 name: 新增译名
-description: 某事物尚无中文译名，提议新增译名。
+description: 为本站尚未确定用名的事物提议译名。
 title: "`Emilia` -> `爱蜜莉雅`"
 labels: [ "新增译名" ]
 body:
@@ -7,12 +7,13 @@ body:
     id: new_src
     attributes:
       label: 新译名来源
-      description: "本站的译名优先级为 `官方简体中文译名` > `官方繁体中文译名` > `民间中文译名`，详见 [译名选取规则](https://rezero.fandom.com/zh/wiki/ReZero_Wiki:%E8%AF%91%E5%90%8D%E8%A1%A8#%E9%80%89%E5%8F%96%E8%A7%84%E5%88%99)。"
+      description: "按实际采用该名称的版本选择。中文版采用的英文或中英混合名称也算该版用名。详见 [译名选取规则](https://rezero.fandom.com/zh/wiki/ReZero_Wiki:%E8%AF%91%E5%90%8D%E8%A1%A8#%E9%80%89%E5%8F%96%E8%A7%84%E5%88%99)。"
       multiple: true
       options:
-        - 官方简体中文译名
-        - 官方繁体中文译名
-        - 民间中文译名
+        - 官方简体中文版用名
+        - 官方繁体中文版用名
+        - 民间中文版用名
+        - 英文站用名
     validations:
       required: true
   - type: textarea

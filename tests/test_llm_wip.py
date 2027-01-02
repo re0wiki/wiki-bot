@@ -314,7 +314,9 @@ def test_agent_rules_discover_candidates_before_name_counting():
     assert all(term in section for term in ("拆词", "系列名", "副标题"))
     states = ("no-source-hit", "no-target", "target-not-missing")
     assert all(state in section for state in states)
-    assert "官方简体（天闻角川） > 官方繁体（青文） > 民间译名" in section
+    assert "官方简体中文版（天闻角川） > 官方繁体中文版（青文） > 民间中文版" in section
+    assert "英文或中英混合名称" in section and "仅作对照" in section
+    assert "按规则保留的英文名称不算英文残留" in pipeline
     assert "不替代计数与裁决" in section
 
 
