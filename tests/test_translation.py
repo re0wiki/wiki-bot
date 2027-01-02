@@ -334,7 +334,9 @@ QUALIFIED_TITLES = [
     for suffix in ("", "/图库", "/猫语")
 ]
 
-QUALIFIED_LINKS = [
+QUALIFIED_PROSE = [
+    ("大罪司教，代表贪欲", "大罪司教，代表强欲"),
+    ("大罪司教，代表貪欲", "大罪司教，代表强欲"),
     ("[[角色:米尔多|米尔多]]", "[[角色:米尔德|米尔德]]"),
     ("[[角色:米尔德|米尔多]]", "[[角色:米尔德|米尔德]]"),
     ("[[角色:米爾多/图库]]", "[[角色:米尔德/图库]]"),
@@ -348,8 +350,8 @@ QUALIFIED_LINKS = [
 ]
 
 
-@pytest.mark.parametrize(("old", "new"), QUALIFIED_LINKS)
-def test_link_disambiguates_short_display(old, new):
+@pytest.mark.parametrize(("old", "new"), QUALIFIED_PROSE)
+def test_context_disambiguates_alias_in_prose(old, new):
     assert apply_translation(old) == new
     assert apply_translation(new) == new
 
@@ -380,6 +382,7 @@ def test_mild_and_milde_do_not_steal_each_others_links():
 def test_aliases_respect_word_boundaries_and_protected_text():
     text = (
         "格林童话、格林、法先；想办法先走，按老方法先做。请他提比较好。"
+        "安娜塔西亚无尽的贪欲、大罪司教的贪欲。"
         "不可视的手掌、不可视的手臂、眼睛看不见的手、像被看不见的手推动。\n"
         "| name_ja = 格林·法先\n"
         "<!--as-is-->米爾黛·阿拉姆、格林·法先、最優紀行<!--/as-is-->\n"
@@ -484,7 +487,7 @@ def standalone_forms(alias, std):
             continue
         assert any(
             match.group() == form and std in new
-            for old, new in QUALIFIED_NAMES + QUALIFIED_LINKS + QUALIFIED_TITLES
+            for old, new in QUALIFIED_NAMES + QUALIFIED_PROSE + QUALIFIED_TITLES
             for match in re.finditer(alias, old)
         ), (alias, form, std)
 

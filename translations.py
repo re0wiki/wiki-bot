@@ -671,6 +671,13 @@ ENTRIES: list[Entry] = [
     ),
     Entry(std="亚人战争", ja="亜人戦争", en="Demi-Human War", note="术语。官方：42 处"),
     Entry(
+        std="鬼菜刀",
+        ja="鬼包丁",
+        en="Demon Cleavers",
+        aliases=("鬼庖丁",),
+        note="库尔干的武器。天角语料 36 处，青文与 wiki 作「鬼庖丁」",
+    ),
+    Entry(
         std="蒂亚朵菈",
         ja="ディアドラ",
         en="Diadora",
@@ -900,6 +907,12 @@ ENTRIES: list[Entry] = [
         ja="エミリア陣営",
         en="Emilia Camp",
         note="术语。官方：42 处",
+    ),
+    Entry(
+        std="帝国",
+        ja="帝国",
+        en="Empire",
+        note="佛拉基亚帝国的简称。天角第8卷及 EX3 均有独立用例",
     ),
     Entry(
         std="恩狄米翁",
@@ -1212,6 +1225,13 @@ ENTRIES: list[Entry] = [
         note="角色；全名 葛利奇·法布雷斯",
     ),
     Entry(
+        std="贾古拉",
+        ja="ガークラ",
+        en="Garkla",
+        aliases=("卡库拉", "盖库拉", "加克拉", "葛克拉"),
+        note="佛拉基亚的要塞都市。天角第8卷 1 处；青文转简「盖库拉」10 处，民汉第8卷「葛克拉」1 处。wiki 标题「卡库拉」，正文另见「盖库拉」「加克拉」",
+    ),
+    Entry(
         std="加洛",
         ja="ガロ",
         en="Garo",
@@ -1351,6 +1371,13 @@ ENTRIES: list[Entry] = [
         note="角色",
     ),
     Entry(std="大魔兽", ja="大魔獣", en="Great Witchbeast", note="术语。官方：24 处"),
+    Entry(
+        std="强欲",
+        ja="強欲",
+        en="Greed",
+        aliases=("(?<=大罪司教，代表)贪欲",),
+        note="大罪司教罪名。天角语料中「大罪司教」后紧接引号内的「强欲」13 处。wiki 另见「贪欲」，限罪名语境以免误改普通名词",
+    ),
     Entry(
         std="翠绿美人",
         en="Green Beauty",
