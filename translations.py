@@ -265,6 +265,18 @@ ENTRIES: list[Entry] = [
         note="术语；en-wiki 造事件名。语料无据，wiki 既有写法",
     ),
     Entry(
+        std="艾黑亚湿地带攻防战",
+        ja="アイヒア湿地帯攻防戦",
+        en="Battle of Aihiya Swamp",
+        note="战役；天闻角川 EX3 p.208",
+    ),
+    Entry(
+        std="卡什采尔平原之战",
+        ja="カスツール平原の戦い",
+        en="Battle of Castour Field",
+        note="战役；天闻角川 EX2 p.30",
+    ),
+    Entry(
         std="特利亚斯之战",
         ja="トリアス領の戦い",
         en="Battle of the Trias Domain",
@@ -364,6 +376,12 @@ ENTRIES: list[Entry] = [
         ja="氷結の絆",
         en="Bonds of Ice",
         note="作品名（前日谭）。官方：9 处",
+    ),
+    Entry(
+        std="睿智之书",
+        ja="叡智の書",
+        en="Book of Wisdom",
+        note="术语；天闻角川第 11 卷 p.167，区别于福音书",
     ),
     Entry(
         std="波尔多",
@@ -1795,6 +1813,12 @@ ENTRIES: list[Entry] = [
         note="术语。LLM 自拟，语料无据（候选 库格尔施赖伯/库格尔施赖布/库格尔施雷伯/库格尔施莱伯/库格施赖伯/库格施雷伯/库格施莱伯/库格鲁施赖伯/库格鲁施雷伯/库格鲁施莱伯/库盖尔施赖伯/库盖尔施雷伯/库盖尔施莱伯/圆珠笔城/圆珠笔城堡 均 0）",
     ),
     Entry(
+        std="廓尔喀刀",
+        ja="ククリナイフ",
+        en="Kukri Knives",
+        note="艾尔莎的武器；天闻角川第 1 卷 p.108",
+    ),
+    Entry(
         std="库娜",
         ja="クーナ",
         en="Kuna",
@@ -2008,6 +2032,12 @@ ENTRIES: list[Entry] = [
         ja="マゴージ",
         en="Magoji",
         note="角色；姓：利夫坦",
+    ),
+    Entry(
+        std="玛娜",
+        ja="マナ",
+        en="Mana",
+        note="术语；天闻角川 EX1 p.49",
     ),
     Entry(
         std="曼内斯库",
@@ -3833,6 +3863,17 @@ ENTRIES: list[Entry] = [
         note="术语。官方语料 1350 处；en 站现称 Witchbeast（旧称 Demon Beast）",
     ),
     Entry(std="大罪魔女", ja="大罪魔女", en="Witches", note="术语。官方语料 5 处"),
+    Entry(
+        std="沃尔加姆",
+        ja="ウルガルム",
+        en="Wolgarm",
+        note="魔兽；天闻角川第 3 卷 p.145",
+    ),
+    Entry(
+        std="沃尔加姆事件",
+        en="Wolgarm Incident",
+        note="英文站标明为非官方事件名，沿用本站条目「术语:沃尔加姆事件」",
+    ),
     Entry(
         std="八重",
         ja="ヤエ",
